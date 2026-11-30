@@ -687,7 +687,7 @@ parent 非空的子会话仍不由 sweep 补登记。全部日志数、非子会
 
 CLI、IDE、T3 的插件使用 `integrations/agy/hooks.json` 的三个事件。首个 PreInvocation 取得明确身份后，在模型调用前注入 brief。恢复会话已有 `SYSTEM_MESSAGE` 中的 `<agentbrain-brief>` 时跳过重复注入。
 
-钩子启动器先在调用方 `PATH` 中找可执行的 Node，再检查 `/opt/homebrew/bin/node` 和 `/usr/local/bin/node`。macOS GUI 的 `/usr/bin:/bin:/usr/sbin:/sbin` 找不到 Node 时会走绝对路径。AGY 和 Pi 的 `ab` 子进程优先搜索 `~/.local/bin`、`/opt/homebrew/bin` 和 `/usr/local/bin`，然后搜索调用方目录和保底系统目录。重复目录保留第一次出现的位置。
+钩子启动器先在调用方 `PATH` 中找可执行的 Node，再检查 `/opt/homebrew/bin/node` 和 `/usr/local/bin/node`。macOS GUI 的 `/usr/bin:/bin:/usr/sbin:/sbin` 找不到 Node 时会走绝对路径。AGY 和 Pi 保留调用方的非系统目录及其相对顺序，在四个系统默认目录之前补齐 `~/.local/bin`、`/opt/homebrew/bin` 和 `/usr/local/bin`。重复目录保留第一次出现的位置。
 
 AGY、Pi、Codex、Claude Code 的钩子故障保持对宿主放行。AGY 返回 `{}`，各端按原协议继续对话。启动缺失、超时、非零退出、坏 JSON 和入口异常追加到 `hook-errors.jsonl`。路径依次取 `AB_HOME`、`AGENTBRAIN_HOME`、`~/.agentbrain`。每行记时间、宿主、事件、会话 id、原因和最多 240 字的单行脱敏摘要。超过 256 KiB 时保留末尾约 128 KiB 的完整行。账本写入失败也继续对话。
 
@@ -3234,6 +3234,8 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 ---
 
 ## 21. 修订记录
+
+- 2026-11-30 AGY 和 Pi 保留调用方的非系统目录顺序，只将四个系统默认目录移到末尾。这样既能避开 ApacheBench，也不会让 Homebrew 抢在用户原有的 Python 等工具前面。
 
 - 2026-11-30 AGY 和 Pi 的钩子路径优先搜索本地安装目录，避免 macOS 把 `ab` 解析为 ApacheBench。检测到 `~/.local/bin/ab` 时，Pi 扩展加载时也更新 Pi 进程的 `PATH`，让内置 bash 工具从 GUI 启动后仍能找到 agentbrain 和 Homebrew Node。
 

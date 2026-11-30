@@ -8,6 +8,8 @@ const REASONS = ["missing_node", "missing_ab", "timeout", "exit", "bad_json", "e
 const LOG = "hook-errors.jsonl";
 const MAX_BYTES = 262_144;
 const KEEP_BYTES = 131_072;
+const SYSTEM_BINS = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] as const;
+const SYSTEM_SET = new Set<string>(SYSTEM_BINS);
 
 export type HookHost = (typeof HOSTS)[number];
 export type HookReason = (typeof REASONS)[number];
@@ -19,11 +21,9 @@ export function agentbrainHome(): string {
 }
 
 export function hookPath(): string {
-  const inherited = process.env.PATH;
+  const custom = (process.env.PATH ?? "").split(":").filter((dir) => dir && !SYSTEM_SET.has(dir));
   return [...new Set([
-    join(homedir(), ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
-    ...(inherited ? inherited.split(":") : []),
-    "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+    ...custom, join(homedir(), ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", ...SYSTEM_BINS,
   ])].join(":");
 }
 

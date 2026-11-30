@@ -12,7 +12,7 @@
 - 会话状态：`recall --hook` 仅在 `want_session_state:true` 时新增 `agentbrain.session`，包含 `worker` 三态和独立的 `brief_present`。已注入 brief 只从 SYSTEM_MESSAGE 的 content 判断。先读头部 262,144 字节，超长文件未命中时补读同样大小的尾部。截断的头部末行仍先确认 type。先规范完整版路径，不把用户正文里的标签当注入。环境兜底补 transcript；stdin id 覆盖环境 id 时重新定位，冲突保持 null。
 - 路径固定：agy 的 upsert 在短写事务内返回 `new`、`touched` 或 `conflict`。空路径首次补齐，同根 touch / Stop 更新；异根或多根完整版冲突不改任何会话字段、不启动 work。合法提示指向未落盘的另一根也不能换路径。引用扫描使用登记路径，无基线时只补找唯一合法来源；Codex 换文件语义不变。
 
-- macOS GUI 最小 `PATH` 下，插件启动器用 Homebrew 或 `/usr/local` 的绝对 Node 路径。`ab` 子进程优先搜索 `~/.local/bin`、`/opt/homebrew/bin` 和 `/usr/local/bin`，然后搜索调用方目录和保底系统目录。启动或执行失败时返回 `{}`，错误进入 `hook-errors.jsonl`。
+- macOS GUI 最小 `PATH` 下，插件启动器用 Homebrew 或 `/usr/local` 的绝对 Node 路径。`ab` 子进程保留调用方的非系统目录顺序，在系统默认目录之前补齐 `~/.local/bin`、`/opt/homebrew/bin` 和 `/usr/local/bin`。启动或执行失败时返回 `{}`，错误进入 `hook-errors.jsonl`。
 
 ## How to get to it (user POV)
 - CLI、IDE 共用一份插件：`agy plugin install "$PWD/integrations/agy"`（只装到 `$HOME/.gemini/config/plugins/`，不认 `GEMINI_HOME`）。在已登记仓库里用 agy，每轮结束后台抽取，`ab search` 看到 `[未确认·自动沉淀]`

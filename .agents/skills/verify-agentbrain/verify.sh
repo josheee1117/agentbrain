@@ -49,6 +49,7 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFile
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { hookPath } from "./integrations/agy/hook-errors.ts";
 
 const sid = "01a22bed-0000-7000-8000-000000000001";
 const cwd = join(process.env.HOME, "Pi 关停 \"会话\"");
@@ -88,6 +89,11 @@ unlinkSync(ab);
 const missing = await execRunner(args, input, 3000, cwd);
 console.log({ missing });
 assert.deepEqual(missing, { ok: false, reason: "missing" });
+
+process.env.PATH = "/custom/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+const customPath = hookPath();
+console.log({ customPath });
+assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`);
 '
     step cli-agy-roots node --test src/agy-roots.test.ts
     step cli-agy-status node --test src/status-agy.test.ts
