@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = resolve(import.meta.dirname, "../../..");
 const CLI = join(ROOT, "src/cli.ts");
 const HOSTS = ["claude", "codex", "pi", "opencode"] as const;
-const CODEX_MODEL = "gemini-3.8-flash-high";
+const CODEX_MODEL = "group/gpt-6.2-sol";
 /** 第一次 chat 请求回一个工具调用，之后全部 429：稳定造出“有进度、然后模型失败”的轮。 */
 const MOCK_PROVIDER = `import { createServer } from "node:http";
 import { writeFileSync } from "node:fs";
@@ -46,7 +46,7 @@ type Expected = { status: "used" | "unused" | "unreported"; queried: number; id?
 export function hostEnv(overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   assert.ok(overrides.AB_HOME && overrides.AB_REGISTRY, "测试库和 registry 必须显式指定");
   const env = { ...process.env };
-  for (const key of ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_HOME", "PI_SESSION_ID", "PI_SESSION_FILE", "PI_CODING_AGENT_SESSION_DIR", "OPENCODE_SESSION_ID", "AGENTBRAIN_REVIEWER"]) delete env[key];
+  for (const key of ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_HOME", "PI_SESSION_ID", "PI_SESSION_FILE", "PI_CODING_AGENT_SESSION_DIR", "OPENCODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_APP_DATA_DIR", "GEMINI_HOME", "AGENTBRAIN_REVIEWER"]) delete env[key];
   return { ...env, ...overrides };
 }
 
@@ -183,7 +183,7 @@ function main() {
         const prompt = `这是 agentbrain 的隔离闭环验证，只使用当前测试库，不改任何文件或配置。不要执行 ab brief。\n${c.prompt}`;
         const args = host === "claude" ? ["-p", "--setting-sources", "", "--settings", claudeSettings, "--strict-mcp-config", "--tools", "Bash", "--allowedTools", "Bash(ab:*)", "--session-id", sid, "--output-format", "json", prompt]
           : host === "codex" ? ["exec", "--dangerously-bypass-hook-trust", "--json", prompt]
-          : host === "pi" ? ["-p", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--no-prompt-templates", "--model", "cpa/gemini-3.8-flash-high", "--session-id", sid, "-e", piExtension, "--tools", "bash", "--mode", "json", prompt]
+          : host === "pi" ? ["-p", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--no-prompt-templates", "--model", "magpie/auto/deepseek-v4.1-flash", "--session-id", sid, "-e", piExtension, "--tools", "bash", "--mode", "json", prompt]
           : ["run", "--standalone", "--format", "json", prompt];
         console.log(`${host}/${c.name} 开始`);
         const r = run(host, args, childEnv);
@@ -206,16 +206,41 @@ function main() {
           log(`${host}-${c.name}-sql.json`, { session_id: found[0], reports, ids, runs, deliveries });
           assertScenario(r.status, reports, ids, c.expected);
           if (c.name === "search-used") assert.ok(deliveries.some((d) => d.path === "search" && String(d.prop_id).startsWith(pit)));
-          if (c.name === "empty-search") assert.equal(deliveries.length, 0);
+          if (c.name === "empty-search") assert.equal(deliveries.filter((d) => d.path === "search").length, 0);
           results.push({ host, scenario: c.name, status: "PASS", session_id: found[0] });
           console.log(`${host}/${c.name} PASS`);
         } catch (e) {
-          const blocked = /401|usage limit|rate.limit|429|quota|not logged in/i.test(output);
+          const blocked = /401|usage limit|rate.limit|429|quota|not logged in|OAuth session expired|Failed to authenticate|Model is unavailable/i.test(output);
           failed ||= !blocked;
           results.push({ host, scenario: c.name, status: blocked ? "BLOCKED" : "FAIL", reason: String(e), sessions: found });
           console.log(`${host}/${c.name} ${blocked ? "BLOCKED" : "FAIL"}: ${String(e)}`);
           break;
         }
+      }
+    }
+    // 真实多轮会话验证（Pi）：第 1 轮注入偏好并记 cite=1，第 2 轮同会话常规追问保持静默（cite=0，不再重复注入偏好）
+    if (selected.includes("pi")) {
+      const msid = randomUUID();
+      sessions.add(msid);
+      const piArgs = (msg: string) => ["-p", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--no-prompt-templates", "--model", "magpie/auto/deepseek-v4.1-flash", "--session-id", msid, "-e", piExtension, "--tools", "bash", "--mode", "json", msg];
+      try {
+        const t1 = run("pi", piArgs("不要使用工具，只回答收到并写记忆：本轮未用"), env);
+        assert.equal(t1.status, 0, t1.stderr || t1.stdout.slice(-1000));
+        const t2 = run("pi", piArgs("继续，不要使用工具，只回复明白"), env);
+        assert.equal(t2.status, 0, t2.stderr || t2.stdout.slice(-1000));
+        log("pi-multiturn.log", t1.stdout + "\n=== TURN 2 ===\n" + t2.stdout);
+        const runs = db.prepare("SELECT cite, outcome FROM recall_runs WHERE host='pi' AND session_id=? ORDER BY id").all(msid);
+        const prefsDeliveries = db.prepare("SELECT path, prop_id FROM inject_log WHERE host='pi' AND session_id=? AND path='prefs'").all(msid);
+        log("pi-multiturn-sql.json", { session_id: msid, runs, prefsDeliveries });
+        assert.equal(runs.length, 2, "两轮均经过 recall --hook");
+        assert.deepEqual(runs.map((r) => r.cite), [1, 0], "第 1 轮记 cite=1，第 2 轮静默记 cite=0");
+        assert.equal(prefsDeliveries.length, 1, "整个多轮会话偏好仅在第 1 轮注入 1 次");
+        results.push({ host: "pi", scenario: "turn2-silent", status: "PASS", session_id: msid });
+        console.log("pi/turn2-silent PASS");
+      } catch (e) {
+        failed = true;
+        results.push({ host: "pi", scenario: "turn2-silent", status: "FAIL", reason: String(e) });
+        console.log(`pi/turn2-silent FAIL: ${String(e)}`);
       }
     }
     // 进度 + 工具 + 模型失败：真实提供商造不出可重复的错误，用本机 mock 提供商跑 Pi，确认这一轮不结算。
@@ -260,16 +285,29 @@ function main() {
   } finally {
     db.close();
     const production = join(realHome, ".agentbrain/store.db");
-    // 没有正式库（新机器）就谈不上泄漏
+    // 没有正式库（新机器）就谈不上泄漏；正式库在 WAL 模式下复制到 scratch 只读查，不动原库也不受 sqlite3 -readonly 权限限制
     if (!existsSync(production)) log("production-isolation.json", { production, sessions: [...sessions], skipped: "正式库不存在" });
     else {
-    const sqlIds = [...sessions].map((id) => `'${id.replaceAll("'", "''")}'`).join(",");
-    const tables = run("sqlite3", ["-readonly", production, "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('events','inject_log','recall_runs','capture_sessions','memory_queries','memory_reports','memory_report_ids','cite_scan');"]);
-    assert.equal(tables.status, 0, tables.stderr);
-    const sql = tables.stdout.trim().split("\n").filter(Boolean).map((table) => `SELECT '${table}',count(*) FROM ${table} WHERE session_id IN (${sqlIds || "NULL"});`).join("\n");
-    const check = run("sqlite3", ["-readonly", production, sql]);
-    log("production-isolation.json", { command: "sqlite3 -readonly", production, sessions: [...sessions], sql, code: check.status, output: check.stdout, error: check.stderr });
-    if (check.status !== 0 || !check.stdout.trim() || check.stdout.trim().split("\n").some((line) => !line.endsWith("|0"))) failed = true;
+      const prodCopyDir = join(scratch, "prod-ro");
+      mkdirSync(prodCopyDir, { recursive: true });
+      for (const suf of ["", "-wal", "-shm"]) {
+        if (existsSync(production + suf)) copyFileSync(production + suf, join(prodCopyDir, "store.db" + suf));
+      }
+      const prodDb = new DatabaseSync(join(prodCopyDir, "store.db"), { readOnly: true });
+      try {
+        const tables = (prodDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('events','inject_log','recall_runs','capture_sessions','memory_queries','memory_reports','memory_report_ids','cite_scan')").all() as { name: string }[]).map((r) => r.name);
+        const counts: Record<string, number> = {};
+        const placeholders = sessions.size ? [...sessions].map(() => "?").join(",") : "NULL";
+        const params = sessions.size ? [...sessions] : [];
+        for (const table of tables) {
+          const row = prodDb.prepare(`SELECT count(*) AS n FROM ${table} WHERE session_id IN (${placeholders})`).get(...params) as { n: number };
+          counts[table] = Number(row?.n ?? 0);
+        }
+        log("production-isolation.json", { production, sessions: [...sessions], counts });
+        if (!tables.length || Object.values(counts).some((n) => n !== 0)) failed = true;
+      } finally {
+        prodDb.close();
+      }
     }
     log("summary.json", { status: failed ? "FAIL" : results.some((r) => (r as { status: string }).status === "BLOCKED") ? "PASS_WITH_BLOCKED" : "PASS", results });
     console.log(`证据 ${ev}`);
