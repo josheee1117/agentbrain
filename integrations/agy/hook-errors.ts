@@ -19,7 +19,12 @@ export function agentbrainHome(): string {
 }
 
 export function hookPath(): string {
-  return [process.env.PATH, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].filter(Boolean).join(":");
+  const inherited = process.env.PATH;
+  return [...new Set([
+    join(homedir(), ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
+    ...(inherited ? inherited.split(":") : []),
+    "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+  ])].join(":");
 }
 
 export function execFailure(error: unknown): { reason: "missing_ab" | "timeout" | "exit"; detail: string } {

@@ -42,8 +42,9 @@ console.log("verify-agentbrain feature map sync ok:", actual.length, "files");
 '
     step unit npm test
     step typecheck npm run typecheck
-    step cli-pi-shutdown node --input-type=module -e '
+    step cli-pi-shutdown env PATH=/usr/bin:/bin:/usr/sbin:/sbin "$(command -v node)" --input-type=module -e '
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -59,6 +60,9 @@ writeFileSync(transcript, JSON.stringify({ type: "session", version: 3, id: sid,
 const ab = join(bin, "ab");
 symlinkSync(join(process.cwd(), "src/cli.ts"), ab);
 const { execRunner } = await import("./integrations/pi/agentbrain-recall.ts");
+const shellAb = execFileSync("/bin/bash", ["-c", "command -v ab"], { encoding: "utf8" }).trimEnd();
+console.log({ shellAb });
+assert.equal(shellAb, ab);
 const input = { session_id: sid, transcript_path: transcript, cwd, ephemeral: false, hook_event_name: "SessionEnd" };
 const args = ["capture", "--hook", "--host", "pi"];
 const trace = join(process.env.HOME, "pi-hook-ppid");

@@ -22,7 +22,9 @@ type HookEvent = keyof typeof CAPTURE_EVENTS;
 // 宿主 PATH 不一定有 ab 和 Node ≥ 24（integrations/README.md）。本机装法存在时用绝对路径，否则退回 PATH。
 const NODE = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].find(existsSync);
 const AB = join(homedir(), ".local/bin/ab");
-const CMD: [string, string[]] = existsSync(AB) ? [NODE ?? process.execPath, [AB]] : ["ab", []];
+const hasLocalAb = existsSync(AB);
+if (hasLocalAb) process.env.PATH = hookPath();
+const CMD: [string, string[]] = hasLocalAb ? [NODE ?? process.execPath, [AB]] : ["ab", []];
 
 /** ab 调用结果：出错和"没输出"分开（以前出错也当空字符串，状态栏分不出没命中还是坏了）。 */
 export type AbResult = { ok: true; out: string } | { ok: false; reason: "timeout" | "missing" | "exit" };
