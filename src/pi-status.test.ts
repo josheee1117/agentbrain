@@ -2,10 +2,15 @@
  * Pi 扩展状态栏逻辑（§11.7）：出错与没命中分开、0 段隐藏、刷新失败保留旧值、子代理不设状态。
  * 运行：node --test src/pi-status.test.ts（ab 用假 runner，不起子进程）
  */
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { realpathSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+
+const ledgerHome = realpathSync(mkdtempSync(join(tmpdir(), "ab-pi-status-")));
+process.env.AB_HOME = ledgerHome;
+after(() => rmSync(ledgerHome, { recursive: true, force: true }));
 
 type R = { ok: true; out: string } | { ok: false; reason: "timeout" | "missing" | "exit" };
 const extPath = join(import.meta.dirname, "../integrations/pi/agentbrain-recall.ts");

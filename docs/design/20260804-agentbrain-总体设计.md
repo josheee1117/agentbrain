@@ -687,6 +687,10 @@ parent 非空的子会话仍不由 sweep 补登记。全部日志数、非子会
 
 CLI、IDE、T3 的插件使用 `integrations/agy/hooks.json` 的三个事件。首个 PreInvocation 取得明确身份后，在模型调用前注入 brief。恢复会话已有 `SYSTEM_MESSAGE` 中的 `<agentbrain-brief>` 时跳过重复注入。
 
+钩子启动器先在调用方 `PATH` 中找可执行的 Node，再检查 `/opt/homebrew/bin/node` 和 `/usr/local/bin/node`。macOS GUI 的 `/usr/bin:/bin:/usr/sbin:/sbin` 找不到 Node 时会走绝对路径。AGY 和 Pi 为 `ab` 子进程保留原 `PATH`，并补齐 Homebrew 和系统目录。
+
+AGY、Pi、Codex、Claude Code 的钩子故障保持对宿主放行。AGY 返回 `{}`，各端按原协议继续对话。启动缺失、超时、非零退出、坏 JSON 和入口异常追加到 `hook-errors.jsonl`。路径依次取 `AB_HOME`、`AGENTBRAIN_HOME`、`~/.agentbrain`。每行记时间、宿主、事件、会话 id、原因和最多 240 字的单行脱敏摘要。超过 256 KiB 时保留末尾约 128 KiB 的完整行。账本写入失败也继续对话。
+
 brief 状态与现有 prompt 去重状态分开。插件在自己的数据目录按“规范应用根 + 会话 id”保存 pending/done 标记，不存正文、不加配置键。ab 返回非空 brief 且插件成功输出后才置 done；失败或空输出保留 pending，下一次 PreInvocation 重试，不能被 prompt 已 seen 的提前返回挡住。同一 prompt 的 pending 重试只读取会话状态，不再次 capture，也不再次注入 recall 的偏好和提醒。恢复时即使标记丢失，转录中的已注入块也能判 done。插件不自行解析 JSONL。
 
 共用判断由 ab 完成。agy 插件的 `recall --hook` 传 `session_id`、`transcript_path` 和 `want_session_state:true`，返回除原有上下文外的 `agentbrain.session` 元数据，包含 `worker`（true、false 或待定 null）与 `brief_present`。这不是配置键，也不落库；未请求的调用输出不变。插件据它选择 `brief --worker` 或 `brief`，待定时不注主会话规则。先取得身份和状态，再输出本次 brief 与偏好，不复写一份解析器到 `.mjs`。`brief_present` 只检查 SYSTEM_MESSAGE 的 content，不在 USER_INPUT 或整份原文里搜索；先读头部 262,144 字节。普通 JSONL 超过上限且头部未命中时，再读尾部 262,144 字节，丢弃起始残行。最后一行截断时，先确认行首对象的 type 为 SYSTEM_MESSAGE，再检查已读到的注入标签。身份与 brief 状态分别判断，均使用准入后的完整版路径。
@@ -772,6 +776,8 @@ T3 输入按以下顺序处理，读取和来源展开共用结果：
 ```
 
 **切片 3 落地（2026-10-12）**。intake 只存坐标，所以"持久化前脱敏"落在送模型前与写 L1 前两处：会话正文从不写进 agentbrain 自己的库，进 L1 的只有抽取出的记忆正文（已二次脱敏）和引文的 sha256。实现见 `src/{transcript,sanitize,intake,extract,work}.ts`。
+
+向量服务不可用时，后台抽取改用 FTS 查近邻。候选通过原校验后，按规范化标题和正文去掉同窗重复项。用目标项目与全局的 active 条目做词法复查，将高重合且关系未解释的候选标为 `unreconciled`。窗口照常完成，记忆立即可全文检索。后续 `ab work` 在向量服务恢复时补齐索引并运行第 2 层关系判定。
 
 ### 8.2 来源和默认写权
 
@@ -2833,7 +2839,7 @@ Capability-limited actors：各宿主的主 Agent 和子代理。它们不会因
 ### 14.1 可以显式降级的优化
 
 - reranker 不可用 → hybrid/lexical；
-- embedding 不可用（无 key、网络失败、超时）→ 纯 FTS，`ab status` 报告降级原因，不阻塞 remember/brief（§12.2）；
+- embedding 不可用（未配置、无 key、网络失败、超时、非限流服务错误）时，记忆检索与后台抽取使用纯 FTS（§8.1、§12.2）。`ab work` 报告降级原因并保留有效候选，`ab status` 显示向量可用性和已索引数量。`http_429` 仍延后窗口且不计失败次数。
 - 索引 stale → 返回旧 view 并标记 stale；
 - 非关键 telemetry 失败 → 记录 best-effort 诊断。
 
@@ -2861,6 +2867,7 @@ Capability-limited actors：各宿主的主 Agent 和子代理。它们不会因
 - purge 进度和派生物残留；
 - schema migration readiness；
 - 最近 capture、projection 和 retrieval degradation；
+- `ab status` 和 `ab doctor` 将最近 24 小时的钩子错误置于「要处理」首条。显示次数、宿主分布、最新错误和账本路径。检查已安装的 AGY 插件是否仍裸调 `node` 且缺少绝对路径回退。
 - **共存态**：本机当前有几套记忆系统在消费 `agent_end`、在注入 prompt、在持有 authority（§7.4；共存期最危险的状态是静默双活）；
 - **Unreconciled 积压**：当前有多少条 proposition 处于 Unreconciled 状态（§9.4.4）。因为 INV-INVISIBILITY 禁止把它们做成常驻待办列表，doctor 是唯一的可见性入口——否则积压完全不可见；
 - **Ephemeral 证据量**：有多少证据来自 Ephemeral Session 因而默认不投影（§9.5）；
@@ -3227,6 +3234,8 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 ---
 
 ## 21. 修订记录
+
+- 2026-11-30 用户授权四端钩子和后台抽取故障修复。AGY 在 GUI 最小 `PATH` 下可启动。四端钩子继续放行并持久记录异常，状态报告显示近期错误。embedding 服务故障时使用 FTS 保留有效抽取结果，后续运行补齐向量。数据库版本、表和配置键保持原有合同。
 
 - 2026-11-30 修正 Claude 首轮斜杠命令的转写判断。命令 XML 和本地命令输出不算正常提问，下一轮正常提问仍能收到偏好。统一合成错误时间戳格式，防止重复补发。
 

@@ -164,5 +164,5 @@ test("宿主验证只有一个技能驱动，驱动的结果断言拒绝错误�
   assert.throws(() => assertScenario(0, [{ ...reports[0], queried: 0 }], ids, expected));
   assert.throws(() => assertScenario(0, reports, [{ ...ids[0], verified: 0 }], expected));
   assert.throws(() => assertScenario(0, [], [], expected));
-  assert.ok(readFileSync(path, "utf8").includes('"-readonly"'));
+  assert.ok(readFileSync(path, "utf8").includes('new DatabaseSync(join(prodCopyDir, "store.db"), { readOnly: true })'));
 });

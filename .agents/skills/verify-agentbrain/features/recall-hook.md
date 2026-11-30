@@ -6,7 +6,7 @@
 - 文本检索保留：`ab recall <文本>` 仍支持按关键词和向量召回记忆（供手动查或对照评测使用）
 - 钩子由 Claude Code、Codex、Pi、opencode 和 agy 调用。
 - 钩子按需生成 `<agentbrain-recall>` 和 `<agentbrain-prefs>`。`want_count` 已废弃。
-- 容灾与静默退出机制：未命中、超时或内部异常时自动接住，以退出码 0 静默退出，绝不阻断宿主正常对话
+- 正常未命中时保持静默。AGY、Pi 的钩子调用失败和 Claude Code、Codex 的 CLI 钩子内部异常追加到 `hook-errors.jsonl`，对话继续。Pi 状态栏同时提示调用失败。
 
 ## How to get to it (user POV)
 - 用户在宿主（Claude Code、Pi、Codex）中发送消息时，宿主钩子自动以 stdin 管道调用 `ab recall --hook`，将常驻偏好与按需查询提醒注入系统提示或上下文区
@@ -17,7 +17,7 @@
 - `cli-recall-review` 核对 Pi、Codex 无转写子代理保持静默、斜杠开场后的首次交付（含 Claude 两种命令 XML 顺序和仅本地输出）、静态转写重复调用、后续命中时 SQLite 的 `cite=1` 和 `ab view` 的采用统计。
 
 ## Gotchas
-- 钩子内部必须自我 swallow 异常，异常逃逸会导致宿主阻断，因此必须保证 exit code 0
+- 四端钩子入口须保留宿主继续执行的协议。`status` 和 `doctor` 会显示最近 24 小时账本错误。
 - Pi 扩展的异步回调（状态栏刷新）拿到的 ctx 可能在 newSession / reload 后失效，读 sessionManager 要包 try/catch，否则整个 Pi 进程崩掉
 - 钩子不再自动检索历史坑与规则；模型遇到陌生模块、踩坑或需查历史决定时，由模型主动调用 `ab search` 或 `ab get` 查询
 - 斜杠命令（以 `/` 开头）与审稿子进程环境下钩子静默不输出

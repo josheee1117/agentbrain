@@ -350,6 +350,58 @@ db.close();
     # 摘要库给 status 提供 cwd；登记来自上面的钩子。
     agy_summaries "$FAKE_HOME/.gemini/antigravity-cli" "$ASID" "$REPO"
     step cli-agy-cli-capture drive_agy_capture
+    step cli-agy-gui-hook node --input-type=module -e '
+import assert from "node:assert/strict";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+const [root, tmp, repo, registry] = process.argv.slice(1);
+const plugin = join(root, "integrations/agy"), cli = join(root, "src/cli.ts");
+const home = join(tmp, "gui-home"), store = join(tmp, "gui-store");
+const sid = "51a6e100-1111-2222-3333-444444444444";
+const logs = join(home, ".gemini/antigravity/brain", sid, ".system_generated/logs");
+const full = join(logs, "transcript_full.jsonl");
+const ledger = join(store, "hook-errors.jsonl");
+const env = { HOME: home, AB_HOME: store, AB_REGISTRY: registry, PLUGIN_DATA: join(tmp, "gui-plugin"), PATH: "/usr/bin:/bin", AGENTBRAIN_AB: cli };
+const run = (cmd, args, cwd, label, input, extra = {}) => {
+  const r = spawnSync(cmd, args, { env: { ...env, ...extra }, cwd, input, encoding: "utf8", timeout: 15000 });
+  console.log(JSON.stringify({ label, status: r.status, stdout: r.stdout, stderr: r.stderr }));
+  if (r.status !== 0) throw new Error(label + " 退出码 " + r.status);
+  return r.stdout;
+};
+const ab = (...args) => run(process.execPath, [cli, ...args], repo, "ab " + args[0]);
+const manifest = JSON.parse(readFileSync(join(plugin, "hooks.json"), "utf8"));
+const cmd = manifest.agentbrain.PreInvocation[0].command;
+const invoke = (lastUserInput, extra) => run("/bin/sh", ["-c", cmd], plugin, "PreInvocation", JSON.stringify({
+  hookEventName: "PreInvocation", conversationId: sid, cwd: repo,
+  transcriptPath: join(logs, "transcript.jsonl"), lastUserInput,
+}), extra);
+mkdirSync(logs, { recursive: true });
+const firstPrompt = "设计租约续期校验";
+writeFileSync(full, JSON.stringify({ type: "USER_INPUT", step_index: 0, content: firstPrompt }) + "\n");
+ab("remember", "--confirmed", "--global", "--kind", "rule", "--summary", "验收规则", "--text", "写入后回读 fence_version");
+ab("setup", "--cite", "on");
+const first = JSON.parse(invoke(firstPrompt)).injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+appendFileSync(full, JSON.stringify({ type: "SYSTEM_MESSAGE", content: first }) + "\n");
+const second = JSON.parse(invoke("把上一句缩短"));
+const db = new DatabaseSync(join(store, "store.db"), { readOnly: true });
+const cites = db.prepare("SELECT cite FROM recall_runs WHERE host=? AND session_id=? ORDER BY id").all("agy", sid).map(({ cite }) => cite);
+const captured = db.prepare("SELECT transcript FROM capture_sessions WHERE host=? AND session_id=?").get("agy", sid)?.transcript;
+db.close();
+console.log(JSON.stringify({ path: env.PATH, command: cmd, captured, cites, second, ledger: existsSync(ledger) }));
+assert.deepEqual([first.includes("<agentbrain-brief>"), first.includes("<agentbrain-recall>"), second, cites, captured, existsSync(ledger)], [true, true, {}, [1, 0], full, false]);
+const fault = JSON.parse(invoke("模拟 ab 路径缺失", { AGENTBRAIN_AB: "/nonexistent/ab" }));
+const errors = readFileSync(ledger, "utf8").trim().split("\n").map(JSON.parse);
+const installed = join(home, ".gemini/config/plugins/agentbrain");
+mkdirSync(installed, { recursive: true });
+writeFileSync(join(installed, "hooks.json"), JSON.stringify({ agentbrain: { PreInvocation: [{ command: "node ./agentbrain-agy.mjs" }] } }));
+const warnings = [ab("status"), ab("doctor")];
+console.log(JSON.stringify({ fault, errors }));
+assert.deepEqual([fault, errors.map(({ host, event, session_id, reason }) => [host, event, session_id, reason]), warnings.every((out) =>
+  out.split("\n")[1].includes("近 24 小时钩子错误 1 次（agy 1），最新 agy/PreInvocation/missing_ab") && out.includes(ledger) && out.includes("agy 钩子仍裸调 node"))],
+  [{}, [["agy", "PreInvocation", sid, "missing_ab"]], true]);
+' "$ROOT" "$S" "$REPO" "$AB_REGISTRY"
     step cli-agy-cli-registered node -e "
 const { DatabaseSync } = require('node:sqlite');
 const db = new DatabaseSync('$AB_HOME/store.db', { readOnly: true });

@@ -11,6 +11,7 @@ import { opencodeDbPath, recentOpencodeSessions } from "./opencode.ts";
 import { listBackups } from "./admin.ts";
 import { agyDiscover, agyRoots } from "./agy.ts";
 import { staleWarning } from "./visibility.ts";
+import { recentHookErrors } from "../integrations/agy/hook-errors.ts";
 
 export interface AgyRootStatus {
   label: string;
@@ -19,6 +20,14 @@ export interface AgyRootStatus {
   registered: number;
   source: "sweep" | "plugin";
   problem?: "no_summaries" | "missing_meta" | "unreadable" | "conflict";
+}
+
+function agyLegacyHookWarning(file: string): string[] {
+  let hooks: Record<string, unknown> | undefined;
+  try { hooks = JSON.parse(readFileSync(file, "utf8"))?.agentbrain; } catch { return []; }
+  const commands = Object.values(hooks ?? {}).flatMap((group) => Array.isArray(group) ? group : []);
+  return commands.some((entry) => typeof entry?.command === "string" && /^\s*node\s/.test(entry.command) && !entry.command.includes("/opt/homebrew/bin/node"))
+    ? [`agy 钩子仍裸调 node，GUI 最小 PATH 无法启动：更新 ${file}`] : [];
 }
 
 function agyStatus(store: Store, ctx: StatusContext): { lines: string[]; todo: string[] } {
@@ -34,6 +43,8 @@ function agyStatus(store: Store, ctx: StatusContext): { lines: string[]; todo: s
   const conflictIds = new Set(discovered.conflicts.map((c) => c.id));
   const sessions = intake.sessions(store.workDb).filter((s) => s.host === "agy" && !conflictIds.has(s.session_id));
   const todo = discovered.conflicts.map((c) => `agy 会话 ${c.id} 在多处有完整日志，已跳过：${c.roots.join("，")}`);
+  const plugins = [join(ctx.userHome, ".gemini"), ...roots.filter((root) => root.kind === "t3").map((root) => root.root)];
+  for (const root of plugins) todo.push(...agyLegacyHookWarning(join(root, "config/plugins/agentbrain/hooks.json")));
   const labels = new Map(roots.map((r) => [r.root, r.kind === "t3" ? `T3 ${r.instance!.slice(0, 8)}` : r.kind.toUpperCase()]));
   for (const p of discovered.problems) {
     if (p.kind === "no_summaries") continue;
@@ -184,6 +195,17 @@ function containsBrief(file: string): boolean {
   }
 }
 
+function hookErrorWarning(ctx: StatusContext): string {
+  const { file, rows } = recentHookErrors(ctx.storeHome, ctx.now);
+  if (!rows.length) return "";
+  const counts: Record<string, number> = {};
+  const latest = rows.reduce((last, row) => {
+    counts[row.host] = (counts[row.host] ?? 0) + 1;
+    return Date.parse(row.ts) >= Date.parse(last.ts) ? row : last;
+  }, rows[0]);
+  return `近 24 小时钩子错误 ${rows.length} 次（${fmtCounts(counts)}），最新 ${latest.host}/${latest.event}/${latest.reason} ${latest.detail}；账本 ${file}`;
+}
+
 export function statusReport(store: Store, ctx: StatusContext): string {
   const { cwd } = ctx;
   {
@@ -257,6 +279,7 @@ export function statusReport(store: Store, ctx: StatusContext): string {
     const stale = all.filter(p => p.state === "active" && staleWarning(p)).length;
     const due = reviewList(all, store.usage(), ctx.now, sourceClock()).length;
     const todo = [
+      hookErrorWarning(ctx),
       ...agy.todo,
       schema.readOnly ? `库版本 ${schema.version} 比代码支持的 ${schema.supported} 新：这份代码只能读不能写，先更新 ab 的代码` : "",
       proj.unknown ? `库里有 ${proj.unknown} 条这份代码不认识的事件，它们没有生效：更新 ab 的代码` : "",

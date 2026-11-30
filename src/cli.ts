@@ -15,7 +15,7 @@ import { checkAnchors, parseAnchor, type Alternative, type Host, type PropKind, 
 import { embed, loadEmbedConfig, readKey } from "./embed.ts";
 import { expandImport, expandSource, latestAnchor } from "./source.ts";
 import { firstLine, LINK_LABEL, linkIndex, linkSummary, stateMark as linkState } from "./links.ts";
-import { detectHost, locateTranscript } from "./host.ts";
+import { ancestors, detectHost, locateTranscript, pickHost } from "./host.ts";
 import type { Detection } from "./host.ts";
 import { isRegistryHome, loadRegistry, registryDir, resolveProject, type RegistryEntry } from "./registry.ts";
 import { chatChain, chatClient, loadChatConfig, type Chat } from "./llm.ts";
@@ -48,6 +48,7 @@ import { fmtCounts, statusLine, statusReport } from "./status.ts";
 import { confirmedLine, disputed, KIND_LABEL, quoteLines, searchDetail, short, trustMark, writtenLine } from "./present.ts";
 import { execFileSync } from "node:child_process";
 import { displayPath, importPensieve, planImport, type PlanInput } from "./pensieve.ts";
+import { agentbrainHome as home, recordHookError, type HookReason, type HookSite } from "../integrations/agy/hook-errors.ts";
 
 const RECALL_EMBED_TIMEOUT_MS = 3000;
 const GET_MAX_NEIGHBORS = 3;
@@ -66,10 +67,6 @@ const SCOPE_LABEL = (p: Proposition, names: Map<string, string>) =>
 function die(msg: string): never {
   console.error(msg);
   process.exit(1);
-}
-
-function home(): string {
-  return process.env.AB_HOME || join(homedir(), ".agentbrain");
 }
 
 function open(): Store {
@@ -269,6 +266,40 @@ function readStdin(): Promise<string> {
   });
 }
 
+function recordCliHookFailure(command: "recall" | "capture", host: Host | undefined, raw: Record<string, unknown>, reason: HookReason): void {
+  let detected: ReturnType<typeof pickHost> = null;
+  try { if (!host) detected = pickHost(ancestors(process.ppid), process.env); } catch { /* 无会话坐标时仍记错误。 */ }
+  const source = host ?? detected?.host ?? "unknown";
+  if (source === "opencode") return;
+  const event = typeof raw.hook_event_name === "string" ? raw.hook_event_name : command === "recall" ? "UserPromptSubmit" : "capture";
+  const site: HookSite = { host: source, event, session_id: raw.session_id ?? detected?.session_id };
+  recordHookError(site, reason, reason === "bad_json" ? `${command} 钩子输入无效 JSON 对象` : `${command} 钩子执行异常`);
+}
+
+async function runCliHook(command: "recall" | "capture", host: Host | undefined, run: (raw: Record<string, unknown>) => void | Promise<void>): Promise<void> {
+  if (process.env[REVIEWER_ENV]) return;
+  let raw: Record<string, unknown> = {};
+  let reason: HookReason = "exception";
+  try {
+    const text = await readStdin();
+    reason = "bad_json";
+    const input: unknown = JSON.parse(text);
+    if (!input || typeof input !== "object" || Array.isArray(input)) throw new SyntaxError();
+    raw = input as Record<string, unknown>;
+  } catch {
+    recordCliHookFailure(command, host, raw, reason);
+    return;
+  }
+  try { await run(raw); } catch { recordCliHookFailure(command, host, raw, "exception"); }
+}
+
+function recallFromHook(raw: Record<string, unknown>, t0: number): void {
+  if (typeof raw.prompt !== "string") return;
+  const cwd = typeof raw.cwd === "string" && raw.cwd ? raw.cwd : process.cwd();
+  const store = open();
+  try { recallHook(store, raw, raw.prompt, cwd, t0); } finally { store.close(); }
+}
+
 async function cmdRecall(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -276,29 +307,18 @@ async function cmdRecall(argv: string[]): Promise<void> {
     strict: true,
     allowPositionals: true,
   });
-  let query: string;
-  let cwd: string;
-  const t0 = performance.now();
-  let hookRaw: Record<string, unknown> | null = null;
   if (values.hook) {
-    if (process.env[REVIEWER_ENV]) return; // 审稿子进程不注入召回
-    const raw = JSON.parse(await readStdin()) as Record<string, unknown>;
-    hookRaw = raw;
-    if (typeof raw.prompt !== "string") return;
-    query = raw.prompt;
-    cwd = typeof raw.cwd === "string" && raw.cwd ? raw.cwd : process.cwd();
-  } else {
-    query = positionals.join(" ");
-    cwd = process.cwd();
-    if (!query.trim()) return;
+    const t0 = performance.now();
+    return runCliHook("recall", undefined, (raw) => recallFromHook(raw, t0));
   }
+  const query = positionals.join(" ");
+  if (query.trim()) await recallManually(query);
+}
+
+async function recallManually(query: string): Promise<void> {
+  const cwd = process.cwd();
   const store = open();
   try {
-    if (hookRaw) {
-      recallHook(store, hookRaw, query, cwd, t0);
-      return;
-    }
-
     // 手动调用：ab recall <文本> 保留检索（评测 A 组用旧提交）
     const used: string[] = [];
     const stale: string[] = [];
@@ -1617,12 +1637,10 @@ function spawnWork(key: string): void {
 }
 
 /**
- * hook 热路径：只登记坐标（不读 transcript），任何错误都吞掉、不写 stdout/stderr，宿主这一轮照常进行。
+ * hook 热路径只登记坐标。入口记录异常，宿主这一轮照常进行。
  * stdin 是宿主给的 JSON：session_id、transcript_path、cwd、hook_event_name；Pi 扩展额外可给 ephemeral。
  */
-async function captureHook(host: Host): Promise<void> {
-  if (process.env[REVIEWER_ENV]) return; // 审稿子进程的会话不登记、不抽取
-  const raw = JSON.parse(await readStdin()) as Record<string, unknown>;
+function captureHook(host: Host, raw: Record<string, unknown>): void {
   const given = typeof raw.transcript_path === "string" && raw.transcript_path ? raw.transcript_path : null;
   let ephemeral = raw.ephemeral === true;
   let sessionId = typeof raw.session_id === "string" && raw.session_id ? raw.session_id : null;
@@ -1645,7 +1663,11 @@ async function captureHook(host: Host): Promise<void> {
     cwd = session.directory;
     ephemeral = !!session.parent_id;
   }
-  const event = raw.hook_event_name;
+  recordCapture({ host, session_id: sessionId, transcript, cwd, ephemeral }, raw.hook_event_name);
+}
+
+function recordCapture(coords: Omit<intake.Registration, "ended" | "via">, event: unknown): void {
+  const { host, session_id: sessionId, cwd, ephemeral } = coords;
   const ended = event === "SessionEnd";
   // 话题结束触发（§8.6）只在开关打开时生效；关着时压缩事件什么都不做，下一轮也不判断静置
   const topic = topicEnabled(home());
@@ -1659,7 +1681,7 @@ async function captureHook(host: Host): Promise<void> {
     const before = intake.sessions(store.workDb, { host, session_id: sessionId })[0];
     // 候选 B：下一轮进来时距上次登记已超过 20 分钟，上一个话题多半结束了，拉起 ab work 去看（真正的边界由 transcript 里的时间差决定）
     if (topic && !ended && !compact && before && now.getTime() - Date.parse(before.last_touch) >= TOPIC_IDLE_MS) idle = true;
-    const result = intake.upsertSession(store.workDb, { host, session_id: sessionId, transcript, cwd, ended, ephemeral, via: "hook" }, () => {
+    const result = intake.upsertSession(store.workDb, { ...coords, ended, via: "hook" }, () => {
       project = cwd ? (resolveProject(cwd)?.name ?? null) : null;
       return project;
     }, now);
@@ -1689,16 +1711,16 @@ async function cmdCapture(argv: string[]): Promise<void> {
     allowPositionals: true,
   });
   if (values.hook) {
-    if (!values.host || !HOSTS.includes(values.host as Host)) return;
-    try {
-      await captureHook(values.host as Host);
-    } catch {
-      // 登记失败不能让宿主这一轮失败；ab work --sweep 的扫描会补上
-    }
-    return;
+    const host = values.host as Host;
+    if (!values.host || !HOSTS.includes(host)) return;
+    return runCliHook("capture", host, (raw) => captureHook(host, raw));
   }
   if (!positionals[0]) die("用法: ab capture <claude|codex|pi|opencode|agy>:<session_id> [--transcript <路径>] [--cwd <目录>] [--end]");
-  const key = parseSessionKey(positionals[0], "会话必须写成 claude|codex|pi|opencode|agy:<session_id>");
+  captureManually(positionals[0], values);
+}
+
+function captureManually(input: string, values: { transcript?: string; cwd?: string; end?: boolean }): void {
+  const key = parseSessionKey(input, "会话必须写成 claude|codex|pi|opencode|agy:<session_id>");
   const located = !values.transcript && key.host === "agy" ? agyLocate(key.session_id, { appDataDir: process.env.ANTIGRAVITY_APP_DATA_DIR, geminiHome: process.env.GEMINI_HOME }) : null;
   if (located?.conflict.length) die(`agy 会话 ${key.session_id} 在多处有完整日志，已跳过：${located.conflict.map((root) => root.root).join("，")}`);
   const found = values.transcript ?? (located ? located.path : locateTranscript(key.host, key.session_id));

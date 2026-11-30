@@ -6,6 +6,7 @@
 - 会话静置与结束抽取：基于 LLM（DashScope `qwen-plus`）提取候选命题，引文逐字核对，两次脱敏
 - 代码只读核验与转正 (`ab work --sweep`)：只读检查代码仓库，验证未确认的坑与事实是否属实，对得上则自动转正
 - 话题模式与断点续抽 (`ab work --session ... [--redo]`, `ab work --runs`, `ab work --undo`)
+- 普通抽取窗口遇到非限流的 embedding 故障时，用 FTS 查近邻，按规范化标题和正文去重。有效候选入库后立即可搜，窗口完成。后一次 `ab work` 在服务恢复时补向量并继续关系判定。
 - 额度限流自恢复：抽取、embedding、代码核验撞上 429/quota/rate limit 按 Retry-After 延后，不算失败尝试，额度恢复后接着做。单次延后最多 1 小时，历史上被写成几天后的 429 行也按延后满 1 小时算到期。单会话 hook 拉起的 `ab work` 顺带重试别的会话已到期的延后窗口
 - 过期延后行退出：进度已越过 `to_anchor` 的 deferred 行标 `failed` / `superseded`（不删，到期由 prune 清）。清理在短写事务里复核租约并重读当前进度，旧进程被接管后恢复时不会误标别人的正常排队行；它不算抽取失败（`report.windows.failed`、`ab status` 的「失败」与 `status --line` 的 `work_failed` 都排除 `error_code='superseded'`，但「未完成原因」照常列出）。Codex 换了 transcript 文件、旧数字进度不在新文件里、且新文件第一轮 ordinal 更大时，从第一轮接着切，窗口 `from` 仍是旧进度
 - 换文件后的重放不重记证据：用户编辑 Codex 旧消息也会换文件，新文件首轮会把已抽过的原话再送一遍。给已有条目追加来源时，同宿主同会话里 `quote_sha256` 已经记过的证据跳过；整条来源都跳掉就不写事件。跨会话同原话照常追加（那是印证，有意义）
@@ -27,6 +28,7 @@
 - `env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" node src/cli.ts work --session opencode:ses_verify1 --dry-run`（verify.sh 里 `cli-opencode-work`）
 - 压缩会话：隔离 HOME 放 `~/.codex/sessions/…/rollout-…-<id>.jsonl.zst`，`capture --hook --host codex` 不带 transcript 也能登记，`work --session codex:<id> --dry-run` 报出待处理窗口（verify.sh 里 `cli-codex-zst-capture`、`cli-codex-zst-work`，读时解压、不开盘缓存）
 - `cli-citations-before-lifecycle` 在隔离库从转写回读一条引用，再用 SQLite 和投影核对两个 CLI 入口都保留了对应规则。
+- 真服务故障恢复验收。隔离 HOME、库和项目清单，配置实际抽取模型。把临时 `embedding.json` 指向本机未监听端口，执行 `ab capture --hook --host claude` 和 `ab work --session claude:<id>`。回读窗口为 `done`、L1 有本会话的新条目，`ab search --project` 立即搜到。恢复原 embedding 地址，再跑同一条 `ab work`，核对向量补齐、关系判定执行且窗口未重复抽取。`verify.sh run` 的离线校验不调用真实模型。
 
 ## Gotchas
 - 会话一律写成 `host:<session_id>`，首个冒号之后整段都算 session id（子代理 id 带冒号也能用）；`capture` / `work --session` / `remember --from-worker` 各自的报错文案不同，都不接受未知宿主或空 id

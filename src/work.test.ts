@@ -395,7 +395,7 @@ test("未静置、未结束的会话不处理；SessionEnd 后立即处理；结
   assert.equal(chat.calls.length, 1);
 });
 
-test("模型未配置：窗口延后且不消耗重试次数；embedding 故障按退避重试，用完转失败并跳过该窗口", async () => {
+test("模型未配置时窗口延后且不计次，embedding 故障时窗口完成并可全文检索", async () => {
   const e = env();
   e.register("s1", e.transcript("s1", [user("u1", "以后 hook 命令都写 node 绝对路径")]));
   const r = await runWork(e.deps(null), { sweep: false, dryRun: false });
@@ -406,15 +406,22 @@ test("模型未配置：窗口延后且不消耗重试次数；embedding 故障�
   const broken: Embedder = Object.assign(async () => {
     throw new Error("503");
   }, { model: "fake-embed" });
-  let t = Date.now();
-  const deps = e.deps(fakeChat(() => json({ candidates: [] })), { embedder: broken, now: () => new Date(t) });
-  for (let i = 0; i < intake.MAX_ATTEMPTS; i++) {
-    t += 3 * 3_600_000;
-    await runWork(deps, { sweep: false, dryRun: false });
-  }
+  const source = { host: "claude" as const, session_id: "older", transcript: null, anchor: null, summary: "旧会话" };
+  e.store.remember(null, null, false, { kind: "rule", text: RULE.text.replace("node", "Node"), why: RULE.why, confirmed: true, source });
+  const chat = fakeChat(() => json({ candidates: [RULE, { ...RULE, text: RULE.text.replace("node", "ＮＯＤＥ") }] }),
+    relateReply([{ id: "q1", relation: "unrelated", reason: "两端接线各自处理" }]));
+  const done = await runWork(e.deps(chat, { embedder: broken, now: () => new Date(Date.now() + 3 * 3_600_000) }), { sweep: false, dryRun: false });
   const w2 = { ...e.store.workDb.prepare("SELECT state,error_code FROM capture_windows").get() };
-  assert.deepEqual(w2, { state: "failed", error_code: "embed_unavailable" });
-  assert.equal(intake.sessions(e.store.workDb)[0].processed_anchor, "u1", "毒化窗口不卡住后续内容");
+  assert.deepEqual(w2, { state: "done", error_code: null });
+  assert.equal(done.receipt.merged, 1);
+  const [newProp] = e.store.search("绝对路径", { projects: [e.pid], includeGlobal: false });
+  assert.equal(e.store.project().props.get(newProp.id)?.unreconciled, true);
+  assert.equal(e.store.vectorStatus().embedded, 0);
+  assert.match(done.problems.join("\n"), /向量降级.*503/);
+  const recovered = await runWork(e.deps(chat), { sweep: false, dryRun: false });
+  assert.equal(e.store.vectorStatus().embedded, 2);
+  assert.equal(recovered.relate.unrelated, 1);
+  assert.equal(intake.sessions(e.store.workDb)[0].processed_anchor, "u1");
 });
 
 test("限流 429 延后；日用量只记录不拦截；旧的 budget_exhausted 延后立即重做", async () => {

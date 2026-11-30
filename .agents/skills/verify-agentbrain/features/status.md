@@ -6,6 +6,7 @@
 - 宿主与清单接线自检、向量与抽取模型连通诊断 (`ab doctor`)
 - 单行 JSON 状态输出供宿主状态栏使用 (`ab status --line`)
 
+- 最近 24 小时的有效钩子错误出现在「要处理」首条，列出总次数、宿主分布、最新错误与 `hook-errors.jsonl` 路径。AGY 的旧插件命令仍裸调 `node` 时也会告警。
 - 开头是「要处理」清单（没有就写「要处理: 没有要处理的事」）：库比代码新、不认识的事件、抽取模型不可用、近 7 天失败窗口、备份缺失或超过 48 小时、代码有未提交文件、冲突、到期待复审、向量不可用、钩子漏登记
 - `代码:` 提交号、分支、未提交文件数（只看 src、integrations、package.json）；`库:` 版本、事件数、不认识的事件数；`备份:` 最近一次和份数；`失败窗口:` 最近 5 个失败或延后窗口的时间、宿主、错误码、字数和原因
 - 孤立项目超过 3 个折成一行
@@ -18,6 +19,7 @@
 - `env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" node src/cli.ts status`
 - `env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" node src/cli.ts status --line`
 - Proof: 退出码 0，输出包含 active 计数和诊断行，`status --line` 输出合法的单行 JSON
+- `cli-agy-gui-hook` 用缺失的 `AGENTBRAIN_AB` 触发真实钩子错误，回读账本并核对 `status`、`doctor` 的首条告警。隔离 HOME 中安装一份旧清单，核对裸 `node` 告警。
 
 ## Gotchas
 - 空库输出 "active: 无" 属于预期状态

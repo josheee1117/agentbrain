@@ -2,17 +2,39 @@
 // agy 从 stdin 给驼峰 JSON（hookEventName、conversationId、cwd、lastUserInput …），从 stdout 读
 // {"injectSteps":[{"systemMessage":{"systemMessage":"…"}}]}。任何失败都回答 {}，不挡 agy。
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
+import { execFailure, hookPath, recordHookError } from "./hook-errors.ts";
 
 const AB = process.env.AGENTBRAIN_AB || join(homedir(), ".local/bin/ab");
-const ab = (args, hook, env, input = "") => {
+const deadline = performance.now() + 8000;
+const logError = (hook, reason, detail) => recordHookError({ host: "agy", event: hook.hookEventName, session_id: hook.conversationId }, reason, detail);
+
+function ab(args, hook, env, input = "") {
+  const timeout = Math.min(5000, Math.floor(deadline - performance.now()));
+  if (timeout <= 0) {
+    logError(hook, "timeout", `${args[0]} 耗尽钩子时间`);
+    return "";
+  }
   try {
-    return execFileSync(process.execPath, [AB, ...args], { cwd: hook.cwd, env, input, encoding: "utf8", timeout: 5000, stdio: ["pipe", "pipe", "ignore"] }).trim();
-  } catch { return ""; }
-};
+    return execFileSync(process.execPath, [AB, ...args], { cwd: hook.cwd, env, input, encoding: "utf8", timeout, stdio: ["pipe", "pipe", "ignore"] }).trim();
+  } catch (e) {
+    const { reason, detail } = execFailure(e);
+    logError(hook, reason, `${args[0]}：${detail}`);
+    return "";
+  }
+}
+
+function readAbReply(raw, hook) {
+  if (!raw) return;
+  try {
+    const reply = JSON.parse(raw);
+    if (reply && typeof reply === "object" && !Array.isArray(reply)) return reply;
+  } catch { /* 账本只记阶段，避免记录回包原文。 */ }
+  logError(hook, "bad_json", "recall 返回无效 JSON 对象");
+}
 const inject = (text) => (text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {});
 const readMarker = (file) => existsSync(file) ? readFileSync(file, "utf8") : "";
 
@@ -44,7 +66,7 @@ function recall(hook, root, env) {
     capture(hook, "UserPromptSubmit", env);
   }
   const raw = ab(["recall", "--hook"], hook, env, JSON.stringify({ prompt, cwd: hook.cwd, session_id: hook.conversationId, transcript_path: hook.transcriptPath, want_session_state: true }));
-  const reply = raw ? JSON.parse(raw) : null;
+  const reply = readAbReply(raw, hook);
   const session = reply?.agentbrain?.session;
   const additionalContext = isNewPrompt && reply?.hookSpecificOutput?.additionalContext;
   const context = typeof additionalContext === "string" ? additionalContext : "";
@@ -63,20 +85,41 @@ function capture(hook, event, env) {
   ab(["capture", "--hook", "--host", "agy"], hook, env, JSON.stringify({ session_id: hook.conversationId, transcript_path: hook.transcriptPath, cwd: hook.cwd, hook_event_name: event }));
 }
 
+function readHook() {
+  const hook = JSON.parse(readFileSync(0, "utf8"));
+  if (!hook || typeof hook !== "object" || Array.isArray(hook)) throw new SyntaxError();
+  return hook;
+}
+
+function runHook(hook) {
+  if (process.env.AGENTBRAIN_REVIEWER || !hook.conversationId) return { text: "" };
+  const isRecall = hook.hookEventName === "PreInvocation" && typeof hook.lastUserInput === "string" && hook.lastUserInput;
+  const isStop = hook.hookEventName === "Stop" && hook.continuationActive !== true;
+  if (!isRecall && !isStop) return { text: "" };
+  try {
+    accessSync(resolve(hook.cwd || process.cwd(), AB), constants.R_OK);
+  } catch (e) {
+    logError(hook, e.code === "ENOENT" ? "missing_ab" : "exception", "ab 入口无法读取");
+    return { text: "" };
+  }
+  const root = appRoot(hook);
+  const env = { ...process.env, PATH: hookPath(), ANTIGRAVITY_CONVERSATION_ID: hook.conversationId, ...(root ? { ANTIGRAVITY_APP_DATA_DIR: root } : {}) };
+  if (isRecall) return recall(hook, root, env);
+  capture(hook, "SessionEnd", env);
+  return { text: "" };
+}
+
+let hook = { hookEventName: process.argv[2] };
 let result = { text: "" };
 try {
-  const hook = JSON.parse(readFileSync(0, "utf8"));
-  if (!process.env.AGENTBRAIN_REVIEWER && (hook.hookEventName === "PreInvocation" || (hook.hookEventName === "Stop" && hook.continuationActive !== true))) {
-    const root = appRoot(hook);
-    const env = { ...process.env, ANTIGRAVITY_CONVERSATION_ID: hook.conversationId, ...(root ? { ANTIGRAVITY_APP_DATA_DIR: root } : {}) };
-    if (hook.hookEventName === "PreInvocation") result = recall(hook, root, env);
-    else capture(hook, "SessionEnd", env);
-  }
-} catch {
-  result = { text: "" };
+  hook = readHook();
+  result = runHook(hook);
+} catch (e) {
+  if (e instanceof SyntaxError) logError(hook, "bad_json", "AGY 钩子输入无效 JSON 对象");
+  else logError(hook, "exception", "AGY 钩子执行异常");
 }
 // 同步输出成功后才提交 done，避免输出失败却提前阻止下一次注入。
 writeFileSync(1, JSON.stringify(inject(result.text)));
 if (result.doneFile) {
-  try { writeFileSync(result.doneFile, "done"); } catch {}
+  try { writeFileSync(result.doneFile, "done"); } catch { logError(hook, "exception", "保存已注入标记失败"); }
 }

@@ -16,6 +16,7 @@ import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody,
 import { applyVerdict, buildRelateMessages, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
 import { addHits, sanitize, secretKinds } from "./sanitize.ts";
+import { lexTokens } from "./lexical.ts";
 import { cleanTranscript, isCodexSubagent, type Turn } from "./transcript.ts";
 import { locateTranscript } from "./host.ts";
 import { opencodeId, opencodeRef, opencodeSession, recentOpencodeSessions } from "./opencode.ts";
@@ -423,6 +424,7 @@ const QUOTA = /\b429\b|quota|rate.?limit|too many requests/i;
 
 /** embedding 出错：额度/限流归成 http_429（窗口延后、不算失败），其余是 embed_unavailable。 */
 function embedFailure(e: unknown, prefix: string): WorkFailure {
+  if (e instanceof WorkFailure && (e.code === "http_429" || e.code === "embed_unavailable")) return e;
   const msg = (e as Error).message ?? String(e);
   return new WorkFailure(QUOTA.test(msg) ? "http_429" : "embed_unavailable", `${prefix}：${msg}`);
 }
@@ -438,27 +440,46 @@ async function embedOrDefer(embedder: Embedder | null, texts: string[]): Promise
   }
 }
 
+function neighborQueries(turns: Turn[]): string[] {
+  return turns.filter((t) => t.role === "user").slice(0, NEIGHBOR_QUERIES).map((t) => t.text.slice(0, NEIGHBOR_QUERY_CHARS));
+}
+
 async function prefetchNeighbors(deps: WorkDeps, turns: Turn[], projectIds: string[]): Promise<Proposition[]> {
   const embedder = deps.embedder;
   if (!embedder) throw new WorkFailure("embed_unavailable", "未配置 embedding");
-  try {
-    await deps.store.syncVectors(embedder, embedder.model!);
-  } catch (e) {
-    throw embedFailure(e, "向量未更新");
-  }
-  const queries = turns.filter((t) => t.role === "user").slice(0, NEIGHBOR_QUERIES).map((t) => t.text.slice(0, NEIGHBOR_QUERY_CHARS));
+  await deps.store.syncVectors((texts) => embedOrDefer(embedder, texts), embedder.model!);
+  const queries = neighborQueries(turns);
   if (!queries.length) return [];
   const vecs = await embedOrDefer(embedder, queries);
   const best = new Map<string, { prop: Proposition; similarity: number }>();
-  for (const v of vecs) {
-    for (const projectId of projectIds) {
-      for (const n of deps.store.nearestByVector(v, projectId, NEIGHBORS_PER_QUERY, VEC_MIN_SIM)) {
-        const prev = best.get(n.prop.id);
-        if (!prev || prev.similarity < n.similarity) best.set(n.prop.id, n);
-      }
-    }
+  const hits = vecs.flatMap((v) => projectIds.flatMap((id) =>
+    deps.store.nearestByVector(v, id, NEIGHBORS_PER_QUERY, VEC_MIN_SIM),
+  ));
+  for (const n of hits) {
+    const prev = best.get(n.prop.id);
+    if (!prev || prev.similarity < n.similarity) best.set(n.prop.id, n);
   }
   return [...best.values()].sort((a, b) => b.similarity - a.similarity).slice(0, MAX_NEIGHBORS).map((n) => n.prop);
+}
+
+function ftsQuery(text: string): string {
+  // FTS5 trigram 需要三个字符，中文二字词会把整次搜索降成 LIKE。
+  const terms = [...lexTokens(text)].filter((t) => t.length >= 3);
+  for (const m of text.matchAll(/(?=(\p{Script=Han}{3}))/gu)) terms.push(m[1]);
+  return [...new Set(terms)].slice(0, 48).join(" ");
+}
+
+function ftsNeighbors(store: Store, turns: Turn[], projectIds: string[]): Proposition[] {
+  const props = store.project().props;
+  const ids = new Set(neighborQueries(turns).flatMap((query) =>
+    store.search(ftsQuery(query), { projects: projectIds, includeGlobal: true, limit: NEIGHBORS_PER_QUERY }).map((hit) => hit.id),
+  ));
+  return [...ids].slice(0, MAX_NEIGHBORS).map((id) => props.get(id)!);
+}
+
+function reportVectorDegradation(error: unknown, report: WorkReport, session: intake.SessionRow): void {
+  if (!(error instanceof WorkFailure) || error.code !== "embed_unavailable") throw error;
+  problem(report, "向量降级", `${session.host}:${session.session_id.slice(0, 8)} 使用 FTS：${failureDetail(error)}`);
 }
 
 function cosine(a: Float32Array, b: Float32Array): number {
@@ -473,22 +494,19 @@ function cosine(a: Float32Array, b: Float32Array): number {
   return x && y ? d / Math.sqrt(x * y) : 0;
 }
 
-/** 同窗口近重复：余弦 ≥ SAME_WINDOW_DUP_SIM 的只留一条。kind 与 basis 对得上的优先，其次证据多的；证据取并集。 */
-export function mergeSameWindow(cands: Candidate[], vecs: Float32Array[]): { cand: Candidate; vec: Float32Array }[] {
+/** 同窗近重复只留一条。优先选 kind 与 basis 对得上的条目，再比证据条数，合并双方证据。 */
+function mergeSameWindow<T extends { cand: Candidate }>(items: T[], matches: (a: T, b: T) => boolean): T[] {
   const score = (c: Candidate) => (KIND_FOR_BASIS[c.basis] === c.kind ? 10 : 0) + c.evidence.length;
-  // 正文和否掉的方案不同就是不同的事（§8.11.3）：向量相近也不能合并，否则一份正文被丢掉
-  const sameDetail = (a: Candidate, b: Candidate) => sameBody(a.body, b.body) && sameAlternatives(a.alternatives, b.alternatives);
-  const kept: { cand: Candidate; vec: Float32Array }[] = [];
-  for (let i = 0; i < cands.length; i++) {
-    const cur = { cand: cands[i], vec: vecs[i] };
+  const kept: T[] = [];
+  for (const cur of items) {
     // 关系不同（比如一条是对旧条目的纠正、一条是新提议）不合并，免得丢掉纠正信号
     const j = kept.findIndex(
       (k) =>
         k.cand.project === cur.cand.project &&
         k.cand.relation.type === cur.cand.relation.type &&
         k.cand.relation.target === cur.cand.relation.target &&
-        sameDetail(k.cand, cur.cand) &&
-        cosine(k.vec, cur.vec) >= SAME_WINDOW_DUP_SIM,
+        sameAlternatives(k.cand.alternatives, cur.cand.alternatives) &&
+        matches(k, cur),
     );
     if (j < 0) {
       kept.push(cur);
@@ -497,7 +515,7 @@ export function mergeSameWindow(cands: Candidate[], vecs: Float32Array[]): { can
     const [win, lose] = score(cur.cand) > score(kept[j].cand) ? [cur, kept[j]] : [kept[j], cur];
     const seen = new Set(win.cand.evidence.map((e) => `${e.anchor}|${e.quote_sha256}`));
     const evidence = [...win.cand.evidence, ...lose.cand.evidence.filter((e) => !seen.has(`${e.anchor}|${e.quote_sha256}`))].slice(0, MAX_EVIDENCE);
-    kept[j] = { cand: { ...win.cand, evidence }, vec: win.vec };
+    kept[j] = { ...win, cand: { ...win.cand, evidence } };
   }
   return kept;
 }
@@ -705,31 +723,106 @@ function settled(s: intake.SessionRow, now: Date): boolean {
   }
 }
 
-async function extractWindow(deps: WorkDeps, c: Chunk, s: intake.SessionRow, projectId: string, receipt: intake.Receipt, worker = false): Promise<Admission> {
-  if ("error" in deps.chat) throw new WorkFailure(deps.chat.error, deps.chat.message);
+function lexicalKey(text: string): string {
+  return text.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+}
+
+function lexicalRecheck(store: Store, cand: Candidate, projectId: string | null): string[] {
+  const key = lexicalKey(`${cand.text}\n${cand.body ?? ""}`);
+  const words = lexTokens(key);
+  const props = store.project().props;
+  const hits = store.search(ftsQuery(key), { projects: projectId ? [projectId] : [], includeGlobal: true, limit: MAX_NEIGHBORS });
+  return hits.filter(({ id }) => {
+    const p = props.get(id)!;
+    const other = lexicalKey(`${p.text}\n${p.body ?? ""}`);
+    if (other === key) return true;
+    const otherWords = lexTokens(other);
+    const common = [...words].filter((word) => otherWords.has(word)).length;
+    return common > 0 && (2 * common) / (words.size + otherWords.size) >= DUP_CHECK_SIM;
+  }).slice(0, RECHECK_TOP).map(({ id }) => id);
+}
+
+function checkRelations<T extends { cand: Candidate }>(deps: WorkDeps, merged: T[], neighbors: Proposition[], nearby: (item: T, projectId: string | null) => string[]) {
+  // 没给模型看的近重复，或模型看过仍判 new，留第 2 层判定。
+  const shown = new Set(neighbors.map((n) => n.id));
+  return merged.map((item) => {
+    const { cand } = item;
+    const projectId = cand.project === "global" ? null : deps.projectId(cand.project);
+    const hits = nearby(item, projectId);
+    return { ...cand, unreconciled: hits.some((id) => !shown.has(id) || (cand.relation.type === "new" && id !== cand.relation.target)) };
+  });
+}
+
+async function checkWindowCandidates(deps: WorkDeps, candidates: Candidate[], neighbors: Proposition[], useFts: boolean, onDegraded: (e: unknown) => void) {
+  if (!candidates.length) return [];
+  let vecs: Float32Array[] = [];
+  if (!useFts) {
+    try {
+      vecs = await embedOrDefer(deps.embedder, candidates.map((c) => vectorTextOf(c.text, c.why, c.body)));
+    } catch (e) {
+      onDegraded(e);
+    }
+  }
+  if (vecs.length) {
+    const merged = mergeSameWindow(candidates.map((cand, i) => ({ cand, vec: vecs[i] })), (a, b) =>
+      sameBody(a.cand.body, b.cand.body) && cosine(a.vec, b.vec) >= SAME_WINDOW_DUP_SIM,
+    );
+    return checkRelations(deps, merged, neighbors, ({ vec }, projectId) =>
+      deps.store.nearestByVector(vec, projectId, RECHECK_TOP, DUP_CHECK_SIM).map((n) => n.prop.id),
+    );
+  }
+  const merged = mergeSameWindow(candidates.map((cand) => ({ cand, title: lexicalKey(cand.text), body: lexicalKey(cand.body ?? "") })), (a, b) =>
+    a.title === b.title && a.body === b.body,
+  );
+  return checkRelations(deps, merged, neighbors, ({ cand }, projectId) => lexicalRecheck(deps.store, cand, projectId));
+}
+
+function windowProjectIds(deps: WorkDeps, c: Chunk, projectId: string): string[] {
+  // §8.11.3：给抽取器看会话项目、全局和窗口中提到的已登记项目。
+  const text = c.turns.map((t) => t.text).join("\n");
+  const mentioned = deps.registry.filter((e) => text.includes(e.name) ||
+    (e.path !== null && text.includes(e.path.replace(new RegExp(`^${homedir()}`), "~"))),
+  ).map((e) => deps.projectId(e.name));
+  return [...new Set([projectId, ...mentioned])];
+}
+
+async function extractWindow(deps: WorkDeps, c: Chunk, s: intake.SessionRow, projectId: string, receipt: intake.Receipt, report: WorkReport, worker = false): Promise<Admission> {
+  const chat = deps.chat;
+  if ("error" in chat) throw new WorkFailure(chat.error, chat.message);
   if (!hasExtractableSignal(c.turns)) {
     receipt.no_signal += 1;
-    return { appends: [], keys: [], legacyKeys: [], receipt: { proposals: 0, attached: 0, corrections: 0, unreconciled: 0, corroborated: 0, dropped: {} } };
+    return emptyAdmission();
   }
   const ctx = projectContext(deps, s.project, projectId);
-  // §8.11.3：生成前给模型的已有记忆 = 会话项目 + 全局 + 窗口里出现名字或路径的已登记项目
-  const mentioned = deps.registry
-    .filter((e) => {
-      const text = c.turns.map((t) => t.text).join("\n");
-      return text.includes(e.name) || (e.path !== null && text.includes(e.path.replace(new RegExp(`^${homedir()}`), "~")));
-    })
-    .map((e) => deps.projectId(e.name));
-  const neighbors = await prefetchNeighbors(deps, c.turns, [...new Set([projectId, ...mentioned])]);
+  const projects = windowProjectIds(deps, c, projectId);
+  const onDegraded = (e: unknown) => reportVectorDegradation(e, report, s);
+  const near = await windowNeighbors(deps, c.turns, projects, onDegraded);
   const win: ExtractWindow = { turns: c.turns, context: c.context, ...(worker ? { worker: true } : {}) };
+  const { candidates, model } = await extractCandidates(deps, chat, win, ctx, near.items, s, c, receipt);
+  const checked = await checkWindowCandidates(deps, candidates, near.items, near.useFts, onDegraded);
+  receipt.merged += candidates.length - checked.length;
+  return admit(checked, s, projectId, c.id, deps.store.project().props, model, deps.projectId);
+}
+
+async function windowNeighbors(deps: WorkDeps, turns: Turn[], projectIds: string[], onDegraded: (e: unknown) => void) {
+  try {
+    return { items: await prefetchNeighbors(deps, turns, projectIds), useFts: false };
+  } catch (e) {
+    onDegraded(e);
+  }
+  return { items: ftsNeighbors(deps.store, turns, projectIds), useFts: true };
+}
+
+async function extractCandidates(deps: WorkDeps, chat: { chat: Chat; model: string }, win: ExtractWindow, ctx: ProjectContext, neighbors: Proposition[], s: intake.SessionRow, c: Chunk, receipt: intake.Receipt) {
   const messages = buildMessages(win, ctx, neighbors);
   const db = deps.store.workDb;
-  let r = await deps.chat.chat(messages, { json: true });
+  let r = await chat.chat(messages, { json: true });
   intake.spend(db, deps.now(), 1, r.tokens);
   receipt.tokens += r.tokens;
   let parsed = parseJsonLoose(r.message.content);
   if (!parsed) {
     messages.push({ role: "assistant", content: r.message.content ?? "" }, { role: "user", content: "上面的输出不是合法 JSON。只输出 JSON 对象。" });
-    r = await deps.chat.chat(messages, { json: true });
+    r = await chat.chat(messages, { json: true });
     intake.spend(db, deps.now(), 1, r.tokens);
     receipt.tokens += r.tokens;
     parsed = parseJsonLoose(r.message.content);
@@ -740,27 +833,7 @@ async function extractWindow(deps: WorkDeps, c: Chunk, s: intake.SessionRow, pro
   receipt.candidates += Array.isArray((parsed as any).candidates) ? (parsed as any).candidates.length : 0;
   for (const [k, n] of Object.entries(v.dropped)) receipt.dropped[k] = (receipt.dropped[k] ?? 0) + (n ?? 0);
   for (const [k, n] of Object.entries(v.evidenceDropped)) receipt.evidence_dropped[k] = (receipt.evidence_dropped[k] ?? 0) + (n ?? 0);
-  const vecs = v.candidates.length
-    // 去重看完整内容（§8.11.3）：同标题不同正文的候选不能因为标题向量相同被合并；向量输入与库里同口径截短
-    ? await embedOrDefer(deps.embedder, v.candidates.map((x) => vectorTextOf(x.text, x.why, x.body)))
-    : [];
-  const merged = mergeSameWindow(v.candidates, vecs);
-  receipt.merged += v.candidates.length - merged.length;
-  // 每条候选单独复查已有条目（§9.4.4 → unreconciled）：
-  // 没给模型看过的高相似近邻，说明邻居检查不完整；给模型看过、模型仍说 new，说明模型与向量意见相左。
-  // 两种都不由向量自动合并，交给用户裁决（§21 2026-10-12）。
-  // §8.11.3：归属解析成最终项目后，近邻去重和关系判定都在最终项目 + 全局里做
-  const shown = new Set(neighbors.map((n) => n.id));
-  const checked = merged.map(({ cand, vec }) => {
-    const candProjectId = cand.project === "global" ? null : deps.projectId(cand.project);
-    const hits = deps.store.nearestByVector(vec, candProjectId, RECHECK_TOP, DUP_CHECK_SIM);
-    const handled = new Set([cand.relation.target].filter(Boolean));
-    return {
-      ...cand,
-      unreconciled: hits.some((n) => !shown.has(n.prop.id)) || (cand.relation.type === "new" && hits.some((n) => !handled.has(n.prop.id))),
-    };
-  });
-  return admit(checked, s, projectId, c.id, deps.store.project().props, r.model ?? deps.chat.model, deps.projectId);
+  return { candidates: v.candidates, model: r.model ?? chat.model };
 }
 
 function dumpDebug(dir: string, s: intake.SessionRow, c: Chunk, raw: string, v: ReturnType<typeof validate>): void {
@@ -890,8 +963,8 @@ async function processSession(deps: WorkDeps, s: intake.SessionRow, opts: WorkOp
   }
   for (const c of chunks.slice(0, MAX_WINDOWS_PER_SESSION_RUN)) {
     const prev = intake.getWindow(db, c.id);
-    // 旧版日预算留下的 budget_exhausted 延后已无意义，立即重做
-    if (prev?.state === "deferred" && prev.error_code !== "budget_exhausted" && !intake.deferDue(prev, deps.now())) break;
+    // 旧版向量故障和停用的日预算留下的延后，可以立即按新合同重做。
+    if (prev?.state === "deferred" && prev.error_code !== "budget_exhausted" && prev.error_code !== "embed_unavailable" && !intake.deferDue(prev, deps.now())) break;
     if (capped && backlog.left <= 0) {
       report.backlogLeft++;
       break;
@@ -905,7 +978,7 @@ async function processSession(deps: WorkDeps, s: intake.SessionRow, opts: WorkOp
     for (const t of c.turns) addHits(receipt.sanitizer, hitsByAnchor.get(t.anchor) ?? {});
     let adm: Admission;
     try {
-      adm = await extractWindow(deps, c, row, projectId, receipt, worker);
+      adm = await extractWindow(deps, c, row, projectId, receipt, report, worker);
     } catch (e) {
       const code: WorkError = e instanceof WorkFailure ? e.code : "network";
       // 密钥失效（401/403）和没配密钥一样：重试没用，不计失败次数，否则所有窗口 4 次后都被永久跳过（§12.6.6）

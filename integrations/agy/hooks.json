@@ -1,7 +1,7 @@
 {
   "agentbrain": {
-    "SessionStart": [{ "type": "command", "command": "node ./agentbrain-agy.mjs", "timeout": 10 }],
-    "PreInvocation": [{ "type": "command", "command": "node ./agentbrain-agy.mjs", "timeout": 10 }],
-    "Stop": [{ "type": "command", "command": "node ./agentbrain-agy.mjs", "timeout": 10 }]
+    "SessionStart": [{"type": "command", "command": "/bin/sh -c '. ./agentbrain-agy.sh' agentbrain SessionStart ./agentbrain-agy.mjs", "timeout": 10}],
+    "PreInvocation": [{"type": "command", "command": "/bin/sh -c '. ./agentbrain-agy.sh' agentbrain PreInvocation ./agentbrain-agy.mjs", "timeout": 10}],
+    "Stop": [{"type": "command", "command": "/bin/sh -c '. ./agentbrain-agy.sh' agentbrain Stop ./agentbrain-agy.mjs", "timeout": 10}]
   }
 }
