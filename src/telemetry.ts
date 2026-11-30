@@ -14,7 +14,6 @@ export const RETENTION_DAYS = 90;
 export const TITLE_MATCH_MIN = 0.3;
 export const CITE_KEY = "cite";
 export const CITE_INSTRUCTION = "每个最终回答末尾单独一行写「记忆：简短标题 (8位id)；…」，只列实际影响结论或做法的记忆，包括常驻偏好、brief、主动查询和前几轮所得；看过、提到或驳斥的不算。没用上写「记忆：本轮未用」。";
-export const RECALL_REMINDER = "要不要查历史记忆由你判断：涉及以前的决定、陌生模块或可能踩过的坑时，先 ab search；上下文已经够了就不用查。";
 
 export type InjectPath = "recall" | "brief" | "search" | "get" | "prefs";
 export type RecallOutcome = "hit" | "nohit" | "error";

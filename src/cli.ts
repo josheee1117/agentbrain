@@ -35,7 +35,7 @@ import { conditionalTriggerHint, guidanceBlock, recall } from "./recall.ts";
 import { MainSaid, userQuoteHashes, workerQuoteAudit } from "./audit.ts";
 import { sha256 } from "./extract.ts";
 import { sanitize } from "./sanitize.ts";
-import { cleanTranscript, hasBriefInjected, hasSessionSeeded, isWorkerPrompt, isWorkerTranscript, workerIdentity } from "./transcript.ts";
+import { cleanTranscript, hasBriefInjected, isWorkerPrompt, isWorkerTranscript, sessionDeliveryProgress, workerIdentity } from "./transcript.ts";
 import { opencodeId, opencodeSession } from "./opencode.ts";
 import { agyLocate, agySessionId } from "./agy.ts";
 import { applyActions, candidateInput, connectPanel, loadReport, planAll, runPanel, saveReport, undoRun, type RunReport } from "./curate.ts";
@@ -282,8 +282,8 @@ async function cmdRecall(argv: string[]): Promise<void> {
   let hookRaw: Record<string, unknown> | null = null;
   if (values.hook) {
     if (process.env[REVIEWER_ENV]) return; // 审稿子进程不注入召回
-    const raw = JSON.parse(await readStdin()) as { prompt?: unknown; cwd?: unknown; transcript_path?: unknown; want_count?: unknown; worker?: unknown };
-    hookRaw = raw as Record<string, unknown>;
+    const raw = JSON.parse(await readStdin()) as Record<string, unknown>;
+    hookRaw = raw;
     if (typeof raw.prompt !== "string") return;
     query = raw.prompt;
     cwd = typeof raw.cwd === "string" && raw.cwd ? raw.cwd : process.cwd();
@@ -341,37 +341,40 @@ function recallHook(store: Store, raw: Record<string, unknown>, query: string, c
     return;
   }
 
-  const seeded = hasSessionSeeded(ctx.transcript);
-  const { cite, prefsSent, citeSent } = hookDeliveryState(store, ctx);
+  const { seeded, retryAfter } = sessionDeliveryProgress(ctx.transcript);
+  const explicitSession = Boolean(ctx.host && ctx.session_id && raw.session_id === ctx.session_id);
+  const { cite, sessionSeen, citeSent } = hookDeliveryState(store, explicitSession && !seeded ? ctx : null, retryAfter);
   const prefIds: string[] = [];
-  const isWorker = worker ?? (seeded || isWorkerPrompt(query));
+  const isWorker = worker ?? (seeded || sessionSeen || isWorkerPrompt(query));
   let prefs = "";
-  if (!seeded && !prefsSent) telemetry(() => {
+  if (!seeded && !sessionSeen) telemetry(() => {
     prefs = guidanceBlock(store.project().props.values(), isWorker, new Set(), prefIds);
   });
   let trigger = { block: "", ids: [] as string[] };
   telemetry(() => { trigger = conditionalTriggerHint(store, query, cwd, isWorker, new Set(prefIds)); });
   let reminder = trigger.block;
-  if (cite && !seeded && !citeSent) {
-    reminder = reminder ? withCiteInstruction(reminder) : `<agentbrain-recall>\n${CITE_INSTRUCTION}\n</agentbrain-recall>\n`;
+  if (cite) {
+    if (reminder) reminder = withCiteInstruction(reminder);
+    else if (!seeded && !citeSent) reminder = `<agentbrain-recall>\n${CITE_INSTRUCTION}\n</agentbrain-recall>\n`;
   }
 
   writeHookContext((prefs + reminder).trimEnd(), wantState ? { worker, brief_present: hasBriefInjected(ctx.transcript) } : undefined);
-  // 只有钩子明确给出的会话 id 才提交偏好交付。只提供转写的查询可重复读取。
-  const deliveredPrefs = ctx.host && ctx.session_id && raw.session_id === ctx.session_id ? prefIds : [];
+  const deliveredPrefs = explicitSession ? prefIds : [];
   telemetry(() => recordRecall(store.workDb, ctx, trigger.ids.length ? "hit" : "nohit", trigger.ids,
     performance.now() - t0, reminder.includes(CITE_INSTRUCTION), new Date(), deliveredPrefs));
   if (prefIds.length) markUsed(store, prefIds);
 }
 
-function hookDeliveryState(store: Store, ctx: TelemetryCtx): { cite: boolean; prefsSent: boolean; citeSent: boolean } {
-  const state = { cite: false, prefsSent: false, citeSent: false };
+function hookDeliveryState(store: Store, ctx: TelemetryCtx | null, retryAfter?: string | null) {
+  const state = { cite: false, sessionSeen: false, citeSent: false };
   telemetry(() => {
     const db = store.workDb;
     state.cite = citeEnabled(db);
-    if (!ctx.host || !ctx.session_id) return;
-    state.prefsSent = !!db.prepare("SELECT 1 FROM inject_log WHERE host=? AND session_id=? AND path='prefs' LIMIT 1").get(ctx.host, ctx.session_id);
-    state.citeSent = state.cite && !!db.prepare("SELECT 1 FROM recall_runs WHERE host=? AND session_id=? AND cite=1 LIMIT 1").get(ctx.host, ctx.session_id);
+    if (!ctx || retryAfter === null) return;
+    // Claude 首轮合成错误后的尝试从错误时间起重新计。
+    const since = retryAfter ?? "";
+    state.sessionSeen = !!db.prepare("SELECT 1 FROM recall_runs WHERE host=? AND session_id=? AND ts>? LIMIT 1").get(ctx.host, ctx.session_id, since);
+    state.citeSent = state.cite && !!db.prepare("SELECT 1 FROM recall_runs WHERE host=? AND session_id=? AND ts>? AND cite=1 LIMIT 1").get(ctx.host, ctx.session_id, since);
   });
   return state;
 }
@@ -989,7 +992,7 @@ function cmdConfirm(argv: string[]): void {
   const store = open();
   try {
     const p = findByPrefix(store, positionals[0]);
-    if (p.confirmed && !p.stale) {
+    if (p.confirmed && p.confirmed_by === "user" && !p.stale) {
       console.log(`已是确认状态 [${short(p.id)}] ${p.text}`);
       return;
     }
@@ -2054,7 +2057,7 @@ const USAGE = `用法:
   ab remember --kind <rule|decision|pitfall|note> --text <内容> --summary <当时在讨论什么>
               [--why <理由>] [--global | --project <项目名>] [--for-workers] [--confirmed]
               [--body-file <文件>] [--alternative "<方案>::<否掉的原因>"]…
-              [--from-worker <claude|codex|pi|opencode|agy>:<session_id>] [--scene design,code,review]
+              [--from-worker <claude|codex|pi|opencode|agy>:<session_id>] [--scene design,code,test,review]
               [--anchor <相对路径|项目:相对路径>]…
                                     干活时不用记：后台会从会话里自动抽取。只有用户明确要你记时才用，并加 --confirmed
                                     --kind note 即事实
@@ -2076,7 +2079,7 @@ const USAGE = `用法:
   ab search <关键词…> [--kind <种类>] [--project <项目名> | --all] [--archived]
                                     前 8 条全文并列出关联（带详情正文的显示前 300 字和 ab get 提示），第 9–16 名每条一行
                                     在已登记项目目录里还会多出一段「其他项目里相近的」（相似度 ≥0.65 的前 3 条）
-  ab search --scene <design,code,review>  只列出该场景的全部规则（含未确认；不和关键词、--archived、--kind 其他种类同用）
+  ab search --scene <design,code,test,review>  只列出该场景的全部规则（含未确认；不和关键词、--archived、--kind 其他种类同用）
   ab get <id 前缀> [--expand]       看一条：为什么、否掉的方案、详情正文、全部原话（带角色和时间），
                                     再列双向关联（补充/合并/纠正/冲突，含已归档的）、待确认的纠正、向量近邻；
                                     --expand 展开记下这条时的原始讨论；原对话不在时先列库里存的原话

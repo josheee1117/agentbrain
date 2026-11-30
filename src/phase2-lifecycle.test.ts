@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "./store.ts";
@@ -225,7 +225,7 @@ test("关系判定演进（R2）：输入附带时间与触发条件，supersede
   }
 });
 
-test("动态 brief 索引与 <2.5ms BM25 条件触发钩子：常规对话零噪音，命中窄域词给短 ID 线索，cite=on 保留引用指令", () => {
+test("动态 brief 索引与 <2.5ms BM25 条件触发钩子：常规对话零噪音，命中窄域词给短 ID 线索，cite=on 保留引用指令", (t) => {
   const sb = makeSandbox();
   const prevReg = process.env.AB_REGISTRY;
   process.env.AB_REGISTRY = sb.repos;
@@ -326,7 +326,42 @@ test("动态 brief 索引与 <2.5ms BM25 条件触发钩子：常规对话零噪
       transcript_path: seededFull,
     });
     assert.equal(turn2.status, 0, turn2.stderr);
-    assert.equal(JSON.parse(turn2.stdout).hookSpecificOutput.additionalContext, "", "第 2 轮起偏好与引用说明均不再每轮常驻");
+    assert.equal(JSON.parse(turn2.stdout).hookSpecificOutput.additionalContext, "", "第 2 轮常规提问保持静默");
+
+    const sid = "10000000-1111-2222-3333-444444444444";
+    const claudeRoot = join(sb.dir, ".claude/projects/cite-hit");
+    mkdirSync(claudeRoot, { recursive: true });
+    const transcript = join(claudeRoot, `${sid}.jsonl`);
+    const hook = (prompt: string) => {
+      const r = sb.runHook({ prompt, cwd: sb.alpha, session_id: sid, transcript_path: transcript });
+      assert.equal(r.status, 0, r.stderr);
+      return JSON.parse(r.stdout).hookSpecificOutput.additionalContext as string;
+    };
+    const entries: object[] = [];
+    const append = (type: "user" | "assistant", content: string) => {
+      entries.push({ type, uuid: `turn-${entries.length}`, timestamp: new Date().toISOString(), message: { role: type, content, stop_reason: "end_turn" } });
+      writeFileSync(transcript, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    };
+    append("user", "开始");
+    assert.match(hook("开始"), /每个最终回答/);
+    append("assistant", "收到\n记忆：本轮未用");
+    const prompt = "准备给 MySQL utf8mb4 配置表加一个组合唯一索引要注意什么";
+    append("user", prompt);
+    const context = hook(prompt);
+    assert.match(context, new RegExp(`ab get ${mysqlRule.slice(0, 8)}`));
+    assert.match(context, /每个最终回答/, "第 2 轮命中线索时仍带引用说明");
+    append("assistant", `组合唯一索引要限制前缀。\n记忆：MySQL utf8mb4 组合唯一索引 (${mysqlRule.slice(0, 8)})`);
+    const out = join(sb.dir, "view.html");
+    const view = sb.runCli("view", "--no-open", "--out", out);
+    assert.equal(view.status, 0, view.stderr);
+    const data = JSON.parse(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(readFileSync(out, "utf8"))![1]);
+    const settled = new Store(join(sb.abHome, "store.db"), join(sb.abHome, "index.db"));
+    try {
+      const rows = settled.workDb.prepare("SELECT cite FROM recall_runs WHERE host='claude' AND session_id=? ORDER BY id").all(sid);
+      assert.deepEqual(rows.map((row) => row.cite), [1, 1]);
+    } finally { settled.close(); }
+    assert.ok(data.telemetry.memory.adopted >= 1, view.stdout);
+    t.diagnostic(JSON.stringify({ round: 2, cite: 1, adopted: data.telemetry.memory.adopted }));
   } finally {
     if (prevReg === undefined) delete process.env.AB_REGISTRY;
     else process.env.AB_REGISTRY = prevReg;
@@ -597,6 +632,41 @@ test("四层生命周期（L0-L3）与 inbox 收敛：红线豁免与 15 条上�
     else process.env.AB_REGISTRY = prevReg;
     sb.cleanup();
   }
+});
+
+test("自动转正条目由用户确认后可设为红线", (t) => {
+  const sb = makeSandbox();
+  t.after(sb.cleanup);
+  const dbPath = join(sb.abHome, "store.db");
+  const indexPath = join(sb.abHome, "index.db");
+  const s = new Store(dbPath, indexPath);
+  const id = s.remember(s.ensureProject("alpha"), null, false, {
+    kind: "rule", text: "发布前核对回滚步骤", confirmed: false, source: SRC,
+  });
+  s.lifecycle("confirm", id, null, { by: "corroboration" });
+  const brief = s.workDb.prepare("INSERT INTO inject_log(ts,prop_id,path) VALUES(?,?,'brief')");
+  for (let i = 0; i < 30; i++) brief.run(new Date().toISOString(), id);
+  s.close();
+  const short = id.slice(0, 8);
+  const rejected = sb.runCli("tag", short, "--redline");
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /必须先由用户本人确认/);
+  const confirmed = sb.runCli("confirm", short);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.match(confirmed.stdout, /^已确认 /);
+  assert.match(sb.runCli("confirm", short).stdout, /^已是确认状态 /);
+  const tagged = sb.runCli("tag", short, "--redline");
+  assert.equal(tagged.status, 0, tagged.stderr);
+  assert.equal(sb.runCli("setup", "--cite", "on").status, 0);
+  assert.equal(sb.runCli("lifecycle", "--json").status, 0);
+  const checked = new Store(dbPath, indexPath);
+  try {
+    const prop = checked.project().props.get(id)!;
+    assert.equal(prop.confirmed_by, "user");
+    assert.equal(prop.redline, true);
+    assert.equal(prop.on_demand, false);
+    t.diagnostic(JSON.stringify({ confirmed_by: prop.confirmed_by, redline: prop.redline, on_demand: prop.on_demand }));
+  } finally { checked.close(); }
 });
 
 for (const args of [["work", "--sweep"], ["lifecycle", "--json"]]) test(args.join(" ") + " 在生命周期裁决前核对会话引用", (t) => {

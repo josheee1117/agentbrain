@@ -229,8 +229,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
       continue;
     }
 
-    const isGuidance = p.guidance && p.project_id === null && p.confirmed && p.confirmed_by === "user" && !p.scenes.length;
-    if (isGuidance || p.on_demand) continue;
+    if (p.on_demand) continue;
 
     // 3. 单会话代码核验转正条目：未获实盘采纳前留在 L2 温层（on_demand=true），避免直接挤占被动 brief
     if (p.confirmed_by === "code" && !tel?.adoptedEver && sessions.length < PROMOTE_MIN_SESSIONS) {

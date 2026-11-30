@@ -1833,7 +1833,7 @@ P1 验收包含 A→B→C 跨项目依赖、A+C→B 多来源、rescope、Purge 
 
 | 会话 | `ab brief` 给的内容 | 能写什么 |
 |---|---|---|
-| pm 里的主会话 | 全局规则 + 各项目概况（每个项目几条坑、最近的变化）；要动某个项目时再 `ab brief <项目>` | 全局与任意已登记项目 |
+| pm 里的主会话 | 全局规则、pm 自身的坑与规则、各项目概况。要看其他项目时用 `ab brief <项目>`。 | 全局与任意已登记项目 |
 | 直接在某仓库打开的会话 | 全局规则 + 该项目的坑与 always-show 决定 | 全局与该项目 |
 | 被派活的子代理（`ab brief --worker`） | 该项目的坑与 always-show 决定 + 标了"子代理也要看"的全局规则；其余全局要点由主会话写进派活说明 | 不写；汇报末尾单列新坑与决定并附证据，主会话用未确认的 `ab remember` 记下（§6.3） |
 
@@ -2220,126 +2220,25 @@ recall_runs(ts, host, session_id, project_id, outcome, n_hits, ms)
 - **§2.2 配置预算**：不加配置键；保留天数、过期阈值写死，分享相关用命令行参数。
 - **§5.1 L1 append-only**：注入记录不进 L1。
 
-#### 11.8.9 "用上"的测法：注入块里让模型标引用（**CANDIDATE，改 §11.3 渲染，待用户确认**）
+#### 11.8.9 引用说明与宿主托管块
 
-**现状**：注入块已经给每条带了 8 位短 id（`src/recall.ts:150`、`:208`，`short()` 取 id 前 8 位），但没有要求模型用它。所以改动只是**加一句指令 + 事后解析**，条目本身格式不变。
+`ab setup --cite on|off` 控制钩子是否附带 `<agentbrain-recall>` 中的引用说明。默认关闭。交付和采用统计见 §11.9.3。对账读取助手结尾的 `记忆：简短标题 (8位id)` 和历史 `ab-used:` 行。标题不符和无法核对的 id 都留在报告中。
 
-**改前（现在实际注入的样子，条目为示例）**
+`ab setup --notes` 安装 `src/notes.ts` 的三条托管说明。改动前备份，已有标记块整块更新，旧版原样手写段可直接替换。改过的手写段需要 `--adopt`。`--dry-run` 预览差异，`--remove-notes` 整块删除。引用开关只修改库里的 `work_meta`，托管块随两种开关状态使用同一文本。
 
-```
-<agentbrain-prefs>
-用户的干活偏好（每轮常驻）：
-- [3e1a9c0d] 说人话，结论写在回复正文里
-</agentbrain-prefs>
-<agentbrain-recall>
-- [7f3c2a1b] 规则: 调用 pi 或 codex 做测试时，AB_HOME 指到临时库，并用 </dev/null 关掉 stdin
-- [b81d44e7] 坑: 不要在 node_modules 里有全局软链的目录跑 npm i
-</agentbrain-recall>
-```
-
-**改后**
-
-```
-<agentbrain-prefs>
-用户的干活偏好（每轮常驻）：
-- [3e1a9c0d] 说人话，结论写在回复正文里
-</agentbrain-prefs>
-<agentbrain-recall>
-- [7f3c2a1b] 规则: 调用 pi 或 codex 做测试时，AB_HOME 指到临时库，并用 </dev/null 关掉 stdin
-- [b81d44e7] 坑: 不要在 node_modules 里有全局软链的目录跑 npm i
-（本轮回答若实际依据了上面某条，在回复最后单独一行写：ab-used: 简短标题 (id)，多条用；分隔。没用上就不写。）
-</agentbrain-recall>
-```
-
-回复末尾的样子（示例）：
-
-```
-ab-used: 调 pi/codex 测试用临时库 (7f3c2a1b)；含全局软链的目录不跑 npm i (b81d44e7)
-```
-
-- 标题是给用户看的，方便一眼判断标得对不对；**程序只认括号里的 id**。
-- 指令只放在 `<agentbrain-recall>` 里；常驻偏好不要求标（每轮都在，标了也说明不了相关性）。偏好的"使用"不进统计，页面单列"常驻"。
-- 指令行不计入 `RECALL_MAX_CHARS`（600）预算，免得挤掉条目。
-
-**怎么解析（按宿主）**：会话抽取本来就逐个宿主读对话（`src/transcript.ts` 的 `cleanTranscript`，opencode 走 `src/opencode.ts` 读 SQLite），在同一处加一步：取**助手回复**里以 `ab-used:` 开头的最后一行，按 `；` / `;` 切开，每段取末尾括号里的 `[0-9a-f]{8}`（全角半角括号都认），再与同一会话 `inject_log` 里**本轮之前确实注入过**的 id 求交集；不在注入记录里的 id 丢弃（防编造）。
-- Claude Code：transcript jsonl 里 assistant 消息的 text 块。
-- Codex：rollout jsonl 里 assistant 的输出消息。
-- Pi：session jsonl 里 assistant 消息。
-- opencode：SQLite 里 assistant 消息的 text part。
-- **标题与 id 对不上时**：信 id，记一个 `title_mismatch` 标记（标题与该 id 正文的字面重合太低，阈值实现时定，只做提示），页面上在该次引用旁显示"标题不符"，供用户纠正时参考；不因此丢弃引用。括号里没有合法 id 的段丢弃。
-- 写到 `inject_log` 增加列 `cited INTEGER`（0/1）、`cited_at`、`cited_title`、`title_mismatch`；按会话聚合时，一个会话内引用过就算 1（§9.4.2 按会话计）。
-- 抽取时 `stripInjected` 已会去掉注入块；`ab-used:` 行也要从抽取输入里去掉，免得被当成内容沉淀。具体每个宿主的消息字段名在实现前按真实样本核对，当前未逐一验证。
-
-**模型不照做时**：不写 = 记为"未标"，**不等于"没用上"**。页面显示"用上（模型自报）"次数/会话数，并按宿主、模型显示标注率（有召回的回合里写了 `ab-used` 的比例），不设门槛、不灰显。
-
-**宿主指令文件里的说明（双保险）**：每轮召回块里的指令是准绳；另外在各宿主的全局指令文件里加一段 2–3 行说明，让模型提前知道这个约定。由 `ab setup`（已有 `src/setup.ts`，含 `backup()`）统一安装：
-- 用标记块包起来，可重复运行、不重复插入；内容有变就整块替换；`ab setup --remove-notes`（命名待定）整块删除。
-- 改之前按 `backup()` 现有做法备份原文件。
-- **只动标记块内部**，块外用户自己写的内容一字不改。
-
-2026-10-21 在 Mac 上只读核实的路径：
-
-| 宿主 | 文件 | 现状 |
-|---|---|---|
-| Claude Code | `~/.claude/CLAUDE.md` | 30 行，已有用户手写的"## 记忆（agentbrain）"段（无标记） |
-| Codex | `~/.codex/AGENTS.md` | 11 行，已有同样的手写段 |
-| Pi | `~/.pi/agent/AGENTS.md`（Pi 的 `resource-loader.js:116` 在 agentDir 下找 AGENTS.md / CLAUDE.md） | 77 行，第 73 行起是手写段 |
-| opencode | `~/.config/opencode/AGENTS.md` | 9 行，只有 pstack 段，没有 agentbrain |
-
-**托管块（用户 2026-10-21 11:39 裁决：现有手写段也收归 `ab setup` 管理）**
-
-2026-10-21 在 Mac 上只读比对：三份手写段（`~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`、`~/.pi/agent/AGENTS.md`）逐字相同，各 5 行（标题、空行、三条），且都在文件末尾。所以"并集去重"就是这三条，再加 used-note 两条（原三条合并了重复的 recall 说明）。托管块全文：
-
-```
+```markdown
 <!-- agentbrain:begin managed v1（由 ab setup 维护，勿手改；ab setup --remove-notes 可删除） -->
 ## 记忆（agentbrain）
 
-- 记忆在本机 agentbrain 库（`~/.agentbrain/`）。按范围分全局和项目（项目即 pm 的 `repos/<项目>.md`），按种类分规则、决定、坑、事实。用户的干活偏好在会话首轮注入（`<agentbrain-prefs>`）。
-- 怎么用：开工先跑 `ab brief`（子代理跑 `ab brief --worker`）；每轮相关记忆自动注入（`<agentbrain-recall>`）；要查用 `ab search <关键词>`、`ab get <id>`。与现场证据冲突时信现场。
-- 干活时不写记忆：后台会从会话里自动抽取，直接生效并标未确认；审稿是可选的手动操作。只有用户明确要你记某件事时，才用 `ab remember --confirmed`（参数见 `ab --help`）。
-- `<agentbrain-recall>` 里每条前面的 `[8 位 id]` 是它的编号。回答若实际依据了其中某条，在回复最后单独一行写：`ab-used: 简短标题 (id)`，多条用；分隔，例如 `ab-used: 调 pi/codex 测试用临时库 (7f3c2a1b)`。没用上就不写，不要为了写而硬套。
-- `<agentbrain-prefs>` 里的常驻偏好不用标。
+- 记忆在本机 agentbrain 库（`~/.agentbrain/`）。按范围分全局和项目（项目即 pm 的 `repos/<项目>.md`），按种类分规则、决定、坑、事实；干活偏好只在会话首轮注入一次，不再每轮常驻重复。
+- 怎么用：开工先跑 `ab brief`（子代理跑 `ab brief --worker --scene <design|code|test|review>`）；后续轮次钩子默认静默，仅命中窄域高区分词时提示短 ID 线索；要查用 `ab search <关键词>`、`ab get <id>`。与现场证据冲突时信现场。
+- 干活时不写记忆：后台会从会话里自动抽取，经跨会话印证或实盘采纳自动转正；超 14 天无人使用的抽取草稿自动归档。只有用户明确要你记某件事时，才用 `ab remember --confirmed`（参数见 `ab --help`）。
 <!-- agentbrain:end managed -->
 ```
 
-开关：最后两条（ab-used 说明）只在引用开关打开时写入（见下文"上线开关"）；开关关闭时托管块只含前三条，与现在手写段内容一致。
+#### 11.8.10 历史评测
 
-**迁移步骤（`ab setup` 首次运行）**
-1. 对四个文件逐个：存在则先用 `backup()` 备份（与现有 hooks 备份同一套做法）；opencode 的文件不存在则新建。
-2. 定位：
-   - 已有 `agentbrain:begin managed` 标记 → 只替换标记之间的内容（幂等：内容相同则不写、不备份）。
-   - 没有标记、但有**与上面三条逐字相同**的手写段（`## 记忆（agentbrain）` 起到下一个 `## ` 或文件末尾）→ 用托管块整段替换。
-   - 有 `## 记忆（agentbrain）` 但内容**与已知文本不同**（用户改过）→ 不替换，报告差异，要用户加 `--adopt` 才替换（替换前已备份）。
-   - 都没有 → 追加到文件末尾（opencode 走这一条）。
-3. `ab setup --dry-run`：不写任何文件，逐个文件打印统一 diff 和将要做的动作（替换 / 追加 / 跳过 / 需 --adopt）。默认的非 dry-run 运行也先打印同样的 diff 再写。
-4. 写完复读一次，确认文件里恰好一对标记。
-5. `ab setup --remove-notes`：只删除标记块（含标记行），不恢复备份、不动块外任何内容；手写段因已被替换，不会自动回来（要回到旧状态用备份文件）。
-
-**上线开关（用户 2026-10-21 11:39 裁决）**：引用指令（召回块里那一行 + 托管块里 ab-used 两条）实现时放在开关后面，**默认关**。开关打开前必须完成下面的上线前评测并经用户看过结果。开关的形式见 11.8.10 待定问题。
-
-**成本**：每轮召回多一行指令，约 70 个汉字字符（粗估几十 token，按实际 tokenizer 实现时实测）；回复多一行。没召回的轮次零成本。
-
-**对回答质量的风险**：
-1. 回复末尾多一行机器标记，用户能看到。Pi/终端里不会隐藏。
-2. 模型可能为了"标点什么"而硬套记忆（迎合）。
-3. 模型可能标了但其实没用（虚报），或用了没标（漏报）。
-
-**上线前评测（必做，用户 2026-10-21 11:39 裁决；结果记进 `docs/eval/`，约 20 个有召回的回合）**：
-- 在临时库（`AB_HOME` 指临时目录、stdin 关闭）上，用测试集问题跑两组：不带指令 vs 带指令，同一模型（pi 的 `cpa/glm-5.3`、`cpa/deepseek-v4-pro`，最高推理等级）。
-- 人工标注（我标、用户抽查）：每轮注入的每条记忆，回答是否真依据了它。
-- 指标（按宿主、模型分开报）：引用**精确率**（标了的里有多少真用了）、**召回率**（真用了的里有多少被标了）、标注率；以及回答质量是否变差（沿用 eval 14 的评判方式，同时注意评判噪声）。
-- 页面显示不设精确率门槛（11:34 裁决）；但**开关默认打开**要等评测完成、用户看过结果再定。评测只在测试库上跑，模型调用走 pi，AB_HOME 指临时目录、stdin 关闭。
-
-#### 11.8.10 待用户回答的问题
-已定（2026-10-21 11:34）：`ab-used` 行放回复末尾、带标题和 id；不设精确率门槛；宿主指令文件加标记块说明。
-
-已定（11:39）：手写段收归 `ab setup` 托管；上线前评测必做；引用指令默认关，评测和用户审阅后再开。
-
-已定（11:44）：
-- **开关**：`ab setup --cite on|off`，状态存 store.db 的 `work_meta`（键 `cite`），默认 off。不占 §2.2 配置键预算。`ab setup` 按此状态决定托管块写三条还是五条；召回时读同一状态决定加不加指令行。
-- **评测**：四个宿主（Claude Code、Codex、Pi、opencode）都跑真实会话。全部 `AB_HOME` 指临时库、stdin 关闭。Pi 用 `cpa/glm-5.3` 与 `cpa/deepseek-v4-pro`，最高推理档；其余三个用各自已配置的模型、最高 effort。每个宿主把确切参数（版本、模型名、effort、命令行）写进 eval 文档。
-
-仍未定：无。等用户说"开始实现"。
+2026-10-21 冻结的评测涵盖 Claude Code、Codex、Pi、opencode。评测在隔离库比较是否发送引用说明，并按宿主和模型记录引用精确率、召回率和回答质量。历史结果见 `docs/eval/`。
 
 #### 11.8.8 样图
 
@@ -2380,9 +2279,9 @@ box 上 `/workspace/agentbrain-review/viewer/`：`overview.png`、`graph.png`、
 
 **钩子交付**
 
-每个会话首轮发一次 `<agentbrain-prefs>`。`cite=on` 时首轮发一次 `CITE_INSTRUCTION`。已有会话记录或转写中的宿主注入、有效助手回复可以判定首轮已过。转写尚未落盘时用当前提问回退判定是否为子代理。Claude 的合成报错行不算有效助手回复。
+每个会话在首轮有效提问时发 `<agentbrain-prefs>`。斜杠命令保持静默，单独的 `<agentbrain-brief>` 不结束首轮。转写中已交付的偏好、Pi 的召回标记，或有效提问后的助手回复，可证明首轮已过。明确提供会话 id 的钩子也查 `recall_runs`。首轮未找到匹配的偏好时，这条记录仍防止后续无转写轮次重发。Claude 首轮只有合成错误时允许重试。只传静态转写路径时，重复调用返回相同内容。
 
-第 2 轮起用目标低于 2.5 ms 的内存 BM25 条件触发器。窄域高区分词命中时只给短 id 和 `ab get` 指令，常规提问静默。完整检索由 `ab search` 和手动 `ab recall` 提供。
+`cite=on` 时，首轮和后续条件命中时附带 `CITE_INSTRUCTION`。第 2 轮起用目标低于 2.5 ms 的内存 BM25 条件触发器。窄域高区分词命中时给短 id 和 `ab get` 指令，常规提问静默。完整检索由 `ab search` 和手动 `ab recall` 提供。
 
 会话开工用 `ab brief`。
 
@@ -2477,7 +2376,7 @@ box 上 `/workspace/agentbrain-review/viewer/`：`overview.png`、`graph.png`、
 - 场景只来自 `--scene <s>[,<s>]` 参数（不读环境变量：环境变量跟进程走，`send` 换任务和嵌套启动都会带错场景）。
 - **先定范围再筛场景**：项目目录或显式项目名加载全局和本项目规则。pm 主仓默认也加载自身的规则和坑，并显示各项目概况。未登记目录只加载全局。`--worker` 只加载标有 `for_workers` 的全局规则，并加载本项目规则。
 - 有场景时多一段「场景规则（<场景>）：」，收范围内 `scenes` 与之相交且非 `on_demand` 的已确认规则，按专属性优先（`scenes.length` 升序，同专属性再按 `seq` 倒序）最多取 `BRIEF_SCENE_MAX_RULES = 8` 条（预算 `BRIEF_SCENE_MAX_CHARS = 3000`），后附按需检索触发器，优先用当前范围内该场景的 `on_demand` 条目动态生成，无匹配时用 `SCENE_TRIGGERS`；放不下的计入提示 `ab search --scene <场景>`。整个 brief 的上限为 `BRIEF_MAX_CHARS + BRIEF_SCENE_MAX_CHARS`，各段先按自己的预算整条取舍，末尾硬截断只作兜底；`markUsed` / `inject_log` 记的必须是最终实际输出的 id。
-- 没有场景时只多一行索引（用同一范围计数）：`场景规则：设计 N / 开发 N / review N / 测试 N 条；进入该场景先 ab search --scene <场景>`（N 为 0 的场景不列；一条都没有时整行不出）。
+- 没有场景时只多一行索引（用同一范围计数）：`场景规则：设计 N / 开发 N / 测试 N / review N 条；进入该场景先 ab search --scene <场景>`（N 为 0 的场景不列；一条都没有时整行不出）。
 - 头标签带上场景，便于核对：`<agentbrain project="x" worker scene="code">`。
 
 **search**：`ab search --scene <s>` 列出范围内该场景的全部规则（全文，按 seq 倒序，直接遍历投影，不走混合检索），照常记交付。`--scene` 不和关键词同用（同用报错）：混合检索两条通道都先截断再融合，事后过滤会漏（review 第 3 条）；场景内条目少，全列即可。
@@ -3266,7 +3165,7 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 
 ### 19.9 Forgetting / Outcome 范围（已裁决，保留供追溯）
 
-**本 gate 已由 §10.3 关闭：自治遗忘出 v2 范围。** v2 只做显式 archive/reactivate/forget/purge，加上 §9.4 的 Corroboration Count（只上行）。
+§10.3 记录了 2026-11-30 用户授权的生命周期例外。自动动作限于该节规定的跨会话转正、机器确认条目按需降级和未使用抽取草稿归档。通用自治遗忘仍在 v2 范围之外。
 
 保留本条目的目的是追溯：若 [#15](https://github.com/josheee1117/agentbrain/issues/15) 的 P0 场景清单显示某条现役场景实际依赖自治遗忘，本裁决需重开。
 
@@ -3328,6 +3227,8 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 ---
 
 ## 21. 修订记录
+
+- 2026-11-30 按复盘审查修正首轮交付和红线准入。斜杠开场和 Claude 首轮合成错误后仍可交付，后续命中附带引用说明。用户可重新确认自动转正条目，再设为红线。
 
 - 2026-11-30 用户授权修订 §10.1 与 §10.3 的原 LOCKED 条款。保留 14 天未用抽取草稿归档与机器确认条目的按需降级。巡检先核对引用，零采纳降级要求 `cite=on` 并保护用户确认条目，L0 也要求用户确认。同步五宿主投产、第四条转正路径和 CLI 合同。钩子在转写未落盘时也交付首轮偏好，后续轮次只发条件命中的线索。
 

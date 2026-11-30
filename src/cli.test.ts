@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-cli-")));
@@ -1222,11 +1222,92 @@ for (const host of ["pi", "claude"] as const) test(`recall 首轮文件未创建
     { ...line(assistant), isApiErrorMessage: true },
     { type: "assistant", message: { ...assistant, model: "<synthetic>" } },
   ].entries()) {
-    writeFileSync(transcript_path, [line(user), error].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-    const retry = hook("重试", "claude-error-" + i);
+    const sid = "claude-error-" + i;
+    rmSync(transcript_path);
+    assert.match(hook("开始", sid), /<agentbrain-prefs>/);
+    const failed = { ...error, timestamp: new Date().toISOString() };
+    writeFileSync(transcript_path, [line(user), failed].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    const retry = hook("重试", sid);
     assert.match(retry, /<agentbrain-prefs>/);
-    assert.match(retry, /每个最终回答/);
+    assert.match(retry, /每个最终回答/, "同一个会话的合成报错后补发引用说明");
+    assert.equal(hook("继续", sid), "", "同一条报错只允许补发一次");
+    assert.deepEqual(citeFlags(sid), [1, 1, 0]);
   }
+});
+
+for (const host of ["pi", "codex"]) test(`recall 加固契约：${host} 无转写的子代理两轮都不接收主偏好`, (t) => {
+  const own = join(dir, `ephemeral-worker-${host}`);
+  const pref = ab(["remember", "--global", "--confirmed", "--kind", "rule", "--text", "仅主会话的偏好", "--summary", "偏好"], alpha, own);
+  assert.equal(pref.code, 0, pref.err);
+  assert.equal(ab(["guidance", pref.out.match(/\[([0-9a-f]{8})\]/)![1]], alpha, own).code, 0);
+  assert.equal(ab(["setup", "--cite", "on"], alpha, own).code, 0);
+  const launcher = join(dir, `ephemeral-${host}`, host);
+  mkdirSync(dirname(launcher), { recursive: true });
+  symlinkSync(process.execPath, launcher);
+  const session_id = `ephemeral-worker-${host}`;
+  const hook = (prompt: string) => {
+    const r = spawnSync(launcher, ["-e", `const r = require('node:child_process').spawnSync(process.execPath, process.argv.slice(1), { stdio: 'inherit' }); process.exit(r.status ?? 1);`, CLI, "recall", "--hook"], {
+      cwd: alpha, encoding: "utf8", input: JSON.stringify({ prompt, session_id, transcript_path: null }),
+      env: { PATH: process.env.PATH, HOME: fakeHome, AB_HOME: own, AGENTBRAIN_HOME: own, AB_REGISTRY: repos },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout).hookSpecificOutput.additionalContext as string;
+  };
+  assert.match(hook("ab brief --worker\n完成任务"), /每个最终回答/);
+  const second = hook("继续");
+  assert.equal(second, "");
+  const db = new DatabaseSync(join(own, "store.db"), { readOnly: true });
+  try {
+    const rows = db.prepare("SELECT host,cite,transcript FROM recall_runs WHERE session_id=? ORDER BY id").all(session_id);
+    assert.deepEqual(rows.map((row) => ({ ...row })), [{ host, cite: 1, transcript: null }, { host, cite: 0, transcript: null }]);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM inject_log WHERE path='prefs'").get()?.n, 0);
+    t.diagnostic(JSON.stringify({ host, second, rows }));
+  } finally { db.close(); }
+});
+
+for (const host of ["pi", "agy"]) test(`recall 加固契约：${host} 斜杠开场后仍交付首轮偏好`, (t) => {
+  const own = join(dir, `slash-first-${host}`);
+  const pref = ab(["remember", "--global", "--confirmed", "--kind", "rule", "--text", "回答先给结论", "--summary", "偏好"], alpha, own);
+  assert.equal(pref.code, 0, pref.err);
+  assert.equal(ab(["guidance", pref.out.match(/\[([0-9a-f]{8})\]/)![1]], alpha, own).code, 0);
+  assert.equal(ab(["setup", "--cite", "on"], alpha, own).code, 0);
+  const session_id = `slash-first-${host}`;
+  const root = host === "pi" ? transcriptDir : join(fakeHome, ".gemini/antigravity-cli/brain", session_id, ".system_generated/logs");
+  mkdirSync(root, { recursive: true });
+  const transcript_path = join(root, host === "pi" ? `2026-11-30_${session_id}.jsonl` : "transcript_full.jsonl");
+  const hook = (prompt: string) => {
+    const result = recall(["recall", "--hook"], alpha, own, JSON.stringify({ prompt, session_id, transcript_path }));
+    assert.equal(result.code, 0, result.err);
+    return result.out ? JSON.parse(result.out).hookSpecificOutput.additionalContext as string : "";
+  };
+  assert.equal(hook("/plan 开始"), "");
+  const entries = host === "pi" ? [
+    { type: "message", message: { role: "user", content: "/plan 开始" } },
+    { type: "message", message: { role: "assistant", content: "计划已生成" } },
+  ] : [
+    { type: "USER_INPUT", step_index: 0, content: "<USER_REQUEST>/plan 开始</USER_REQUEST>" },
+    { type: "SYSTEM_MESSAGE", step_index: 1, content: "<agentbrain-brief>常驻规则</agentbrain-brief>" },
+    { type: "PLANNER_RESPONSE", step_index: 2, content: "计划已生成" },
+  ];
+  writeFileSync(transcript_path, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  const second = hook("继续");
+  assert.match(second, /<agentbrain-prefs>[\s\S]*回答先给结论/);
+  assert.match(second, /每个最终回答/);
+  assert.equal(hook("再继续"), "");
+  t.diagnostic(JSON.stringify({ host, second }));
+});
+
+test("recall 加固契约：只传静态转写路径时 cite=on 的重复请求幂等", () => {
+  const own = join(dir, "static-cite");
+  assert.equal(ab(["setup", "--cite", "on"], alpha, own).code, 0);
+  const transcript_path = join(transcriptDir, "2026-11-30_static-cite.jsonl");
+  writeFileSync(transcript_path, JSON.stringify({ type: "message", message: { role: "user", content: "开始" } }) + "\n");
+  const raw = JSON.stringify({ prompt: "开始", cwd: alpha, transcript_path, want_session_state: true });
+  const run = () => recall(["recall", "--hook"], alpha, own, raw);
+  const first = run();
+  assert.equal(first.code, 0, first.err);
+  assert.match(first.out, /每个最终回答/);
+  assert.deepEqual(run(), first);
 });
 
 test("recall --hook：先规范 agy 截断路径再判 worker，身份待定时用提问判定偏好", () => {
@@ -1241,7 +1322,7 @@ test("recall --hook：先规范 agy 截断路径再判 worker，身份待定时�
   const short = join(logs, "transcript.jsonl");
   writeFileSync(short, JSON.stringify({ type: "USER_INPUT", step_index: 0, content: "截断版不含派活前缀" }) + "\n");
   const hook = (transcript_path: string | null, worker?: boolean) => {
-    const result = recall(["recall", "--hook"], alpha, own, JSON.stringify({ prompt: worker === false ? "开始干活" : "ab brief --worker\n任务", cwd: alpha, session_id: "worker-recall", transcript_path, worker }));
+    const result = recall(["recall", "--hook"], alpha, own, JSON.stringify({ prompt: worker === false ? "开始干活" : "ab brief --worker\n任务", cwd: alpha, transcript_path, worker }));
     assert.equal(result.code, 0, result.err);
     return JSON.parse(result.out).hookSpecificOutput.additionalContext as string;
   };
@@ -1347,7 +1428,12 @@ test("Pi 扩展接真 ab：会话开始挂待办，提醒注入，/ab 打 ab sta
     assert.equal(silent, undefined, "常规未命中提问保持静默不注入噪音");
     const g = ab(["remember", "--global", "--confirmed", "--kind", "rule", "--text", "扩展偏好：汇报简洁", "--summary", "扩展"], alpha, own);
     assert.equal(ab(["guidance", g.out.match(/\[([0-9a-f]{8})\]/)![1]], alpha, own).code, 0);
-    const res = (await handlers.get("before_agent_start")!({ prompt: "扩展 全局锁" }, ctx)) as { message: { content: string } };
+    assert.equal(await handlers.get("before_agent_start")!({ prompt: "继续" }, ctx), undefined, "已有会话不补发新加入的偏好");
+    const fresh = {
+      ...ctx,
+      sessionManager: { getSessionFile: () => join(transcriptDir, "pi-ext-fresh.jsonl"), getSessionId: () => "pi-ext-fresh" },
+    };
+    const res = (await handlers.get("before_agent_start")!({ prompt: "扩展 全局锁" }, fresh)) as { message: { content: string } };
     assert.match(res.message.content, /扩展偏好：汇报简洁/);
     assert.equal(statuses.at(-1), "🧠 ab · 待确认 1");
     await commands.get("ab")!.handler("", ctx);

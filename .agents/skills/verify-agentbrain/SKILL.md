@@ -29,6 +29,7 @@ A fully isolated HOME hides the keychain. The local embedding server in `verify.
 - `cli-inbox-*`: `inbox` / `--json` / `--kind` / `--limit` / `--noise` 5 类高信号清单、高注入低引用规则扫描与主会话 `brief` 前 5 条高信号展开、只读零写库（`events`/`inject_log`/`prop_usage` 零增量）。见 [features/inbox.md](features/inbox.md)。
 - `cli-scene` & `truth-jit-unit`: 四场景（`design|code|test|review`）、专属性优先 `≤8` 条场景路由 + 按需触发器、`ab tag --on-demand`、`ab relate <id1> <id2> --coexist|--refines` 解除误报冲突。
 - `cli-recall-hook` 与 `cli-recall-first-turn` 驱动真实 `recall --hook`。先传尚未创建的 Pi、Claude 转写路径并核对首轮偏好与引用说明，再写入转写并核对后续空上下文和 `recall_runs.cite=0`。同组覆盖超长首轮和 Claude 合成错误。`cli-agy-worker` 与 `cli-agy-session-state` 覆盖截断路径规范化、身份待定时的提问回退、brief 三态和头尾读取。见 [features/recall-hook.md](features/recall-hook.md)。
+- `cli-recall-review` 走真实 CLI，验证无转写子代理后续轮、斜杠开场、静态调用幂等、后续命中计入看板，以及自动转正条目的用户确认与红线准入。`cli-recall-first-turn` 使用同一会话 id 验证 Claude 合成错误后的重试。
 - `cli-brief-pm` 核对 `pm` 主仓的自身规则、场景规则、按需触发器和各项目概况。`cli-citations-before-lifecycle` 运行 `ab work --sweep` 和 `ab lifecycle --json`，回读引用与规则投影。
 - `cli-opencode`: opencode SQLite session capture (`capture --hook --host opencode`) and `work --dry-run`
 - `cli-agy-cli`: agy session capture from the truncated `transcript.jsonl` path in an isolated `~/.gemini/antigravity-cli`; reads `capture_sessions.transcript` back as `transcript_full.jsonl`, then `work --session … --dry-run` (待处理窗口 1) and `status` (`agy CLI: 日志 1（可抽 1），已登记 1，只靠 sweep`).

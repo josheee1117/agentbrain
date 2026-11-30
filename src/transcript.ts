@@ -464,11 +464,11 @@ export function isWorkerTranscript(file: string | null | undefined, maxBytes = 1
 
 const TRANSCRIPT_HEAD_MAX_BYTES = 262_144;
 
-function transcriptHasLine(file: string | null | undefined, matches: (line: string) => boolean): boolean {
+function transcriptHasLine(file: string | null | undefined, matches: (line: string) => boolean, matchesTail = matches): boolean {
   if (!file) return false;
   try {
     return readTranscript(file, TRANSCRIPT_HEAD_MAX_BYTES).split("\n").some(matches)
-      || readTranscriptTail(file, TRANSCRIPT_HEAD_MAX_BYTES).split("\n").some(matches);
+      || readTranscriptTail(file, TRANSCRIPT_HEAD_MAX_BYTES).split("\n").some(matchesTail);
   } catch {
     return false;
   }
@@ -488,38 +488,68 @@ export function hasBriefInjected(file: string | null | undefined): boolean {
   });
 }
 
-function isSessionSeedLine(line: string): boolean {
-  if (!line.trim()) return false;
-  try {
-    const e = JSON.parse(line);
-    if (!e || typeof e !== "object") return false;
-    if (e.type === "SYSTEM_MESSAGE" && typeof e.content === "string") {
-      return e.content.includes("<agentbrain-prefs>") || e.content.includes("<agentbrain-brief>");
-    }
-    if (e.type === "assistant") return !isClaudeApiError(e);
-    if (e.type === "PLANNER_RESPONSE") return true;
-    if (e.type === "custom_message" && e.customType === "agentbrain-recall") return true;
-    if (e.type === "message" && e.message?.role === "assistant") return true;
-    return e.type === "response_item" && e.payload?.type === "message" && e.payload?.role === "assistant";
-  } catch {
-    const type = /^\s*\{[^{}]*"type"\s*:\s*"(PLANNER_RESPONSE|assistant|SYSTEM_MESSAGE)"/.exec(line)?.[1];
-    if (type === "assistant") return !/"isApiErrorMessage"\s*:\s*true|"model"\s*:\s*"<synthetic>"/.test(line);
-    if (type === "PLANNER_RESPONSE") return true;
-    return type === "SYSTEM_MESSAGE" && (line.includes("<agentbrain-prefs>") || line.includes("<agentbrain-brief>"));
-  }
+type SessionDeliveryEvent = "prompt" | "reply" | "delivered" | { failedAt: string | null } | undefined;
+
+function isRecallPrompt(content: string): boolean {
+  const prompt = content.trimStart();
+  return prompt !== "" && !prompt.startsWith("/");
 }
 
-/** 已有宿主注入或有效助手回复时，首轮交付已结束。 */
-export function hasSessionSeeded(file: string | null | undefined): boolean {
+function sessionDeliveryEvent(line: string): SessionDeliveryEvent {
+  if (!line.trim()) return;
+  let e;
+  try {
+    e = JSON.parse(line);
+  } catch {
+    // 读头可能截在本行的正文里。仍需识别行首可见的交付标记。
+    const type = /^\s*\{[^{}]*"type"\s*:\s*"(PLANNER_RESPONSE|assistant|SYSTEM_MESSAGE)"/.exec(line)?.[1];
+    if (type === "assistant" && /"isApiErrorMessage"\s*:\s*true|"model"\s*:\s*"<synthetic>"/.test(line)) return { failedAt: null };
+    if (type === "assistant" || type === "PLANNER_RESPONSE") return "reply";
+    if (type === "SYSTEM_MESSAGE" && line.includes("<agentbrain-prefs>")) return "delivered";
+    return;
+  }
+  if (!e || typeof e !== "object") return;
+  if (e.type === "SYSTEM_MESSAGE" && typeof e.content === "string" && e.content.includes("<agentbrain-prefs>")) return "delivered";
+  if (e.type === "custom_message" && e.customType === "agentbrain-recall") return "delivered";
+  if (e.type === "assistant" && isClaudeApiError(e)) {
+    return { failedAt: typeof e.timestamp === "string" ? e.timestamp : null };
+  }
+  if (e.type === "assistant" || e.type === "PLANNER_RESPONSE") return "reply";
+  if (e.type === "USER_INPUT") return isRecallPrompt(agyUserText(e.content)) ? "prompt" : undefined;
+  if (e.type === "user" && !e.isMeta && !e.isCompactSummary) return isRecallPrompt(textOf(e.message?.content)) ? "prompt" : undefined;
+  const message = e.type === "message" ? e.message : e.type === "response_item" && e.payload?.type === "message" ? e.payload : undefined;
+  if (message?.role === "assistant") return "reply";
+  if (message?.role !== "user") return;
+  const content = textOf(message.content);
+  if (e.type === "response_item" && CODEX_INJECTED.some((mark) => content.trimStart().startsWith(mark))) return;
+  if (isRecallPrompt(content)) return "prompt";
+}
+
+/** 首轮状态取转写证据。尾部可能缺用户行，保留对有效助手回复的兜底。 */
+export function sessionDeliveryProgress(file: string | null | undefined): { seeded: boolean; retryAfter?: string | null } {
   if (file?.startsWith("opencode://")) {
     try {
-      return cleanTranscript("opencode", file).turns.some((t) => t.role === "assistant");
+      const turns = cleanTranscript("opencode", file).turns;
+      const firstPrompt = turns.findIndex((turn) => turn.role === "user" && isRecallPrompt(turn.text));
+      return { seeded: firstPrompt >= 0 && turns.slice(firstPrompt + 1).some((turn) => turn.role === "assistant") };
     } catch {
-      return false;
+      return { seeded: false };
     }
   }
-  return transcriptHasLine(file, isSessionSeedLine);
+  let seenNonSlashUser = false;
+  let retryAfter: string | null | undefined;
+  const scan = (line: string, location: "head" | "tail"): boolean => {
+    const event = sessionDeliveryEvent(line);
+    if (event === "prompt") seenNonSlashUser = true;
+    if (event === "delivered") return true;
+    if (!seenNonSlashUser && location === "head") return false;
+    if (typeof event === "object") retryAfter = event.failedAt;
+    return event === "reply";
+  };
+  const seeded = transcriptHasLine(file, (line) => scan(line, "head"), (line) => scan(line, "tail"));
+  return { seeded, retryAfter };
 }
+
 function readWorkerIdentity(file: string | null | undefined, maxBytes: number): boolean | null {
   if (!file) return null;
   if (file.startsWith("opencode://")) {
