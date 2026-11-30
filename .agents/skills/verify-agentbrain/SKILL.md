@@ -17,6 +17,7 @@ A fully isolated HOME hides the keychain. The local embedding server in `verify.
 
 ## Drive
 `verify.sh run`: `npm test` (node --test src/*.test.ts), `npm run typecheck`, then drives the real CLI in isolated scratch environments:
+- `cli-pi-shutdown` 用 Pi 扩展启动真实 `ab capture --hook --host pi`。核对 PID 1 接管、隔离 SQLite 的结束时间、正常路径无钩子错误、脚本缺失时仍返回 `missing`。见 [features/hosts.md](features/hosts.md)。
 - `cli-status`: `status` and `status --line`, plus the 抽取模型 line from `status` under a scratch `extract.json` with and without a valid `extraBody`
 - `cli-memory`: `remember` (confirmed and unconfirmed), `confirm`, `search`, `get`, and `get` after seeding an `evidence` event that carries `model` / `prompt_version` (asserts the 模型产出记录 block, and that a hand-written entry has none)
 - `cli-conflicts`: `src/conflicts.test.ts` drives real `get`, `search`, `brief`, `status`, `archive`, and `archive --reactivate` against an isolated file-backed store. It asserts multi-pair visibility, reverse reassessment, and lifecycle counts. See [features/conflicts.md](features/conflicts.md).

@@ -276,21 +276,32 @@ function recordCliHookFailure(command: "recall" | "capture", host: Host | undefi
   recordHookError(site, reason, reason === "bad_json" ? `${command} 钩子输入无效 JSON 对象` : `${command} 钩子执行异常`);
 }
 
-async function runCliHook(command: "recall" | "capture", host: Host | undefined, run: (raw: Record<string, unknown>) => void | Promise<void>): Promise<void> {
-  if (process.env[REVIEWER_ENV]) return;
-  let raw: Record<string, unknown> = {};
+async function readCliHookInput(command: "recall" | "capture", host: Host | undefined): Promise<Record<string, unknown> | undefined> {
   let reason: HookReason = "exception";
   try {
     const text = await readStdin();
     reason = "bad_json";
     const input: unknown = JSON.parse(text);
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new SyntaxError();
-    raw = input as Record<string, unknown>;
+    return input as Record<string, unknown>;
   } catch {
-    recordCliHookFailure(command, host, raw, reason);
-    return;
+    recordCliHookFailure(command, host, {}, reason);
   }
-  try { await run(raw); } catch { recordCliHookFailure(command, host, raw, "exception"); }
+}
+
+async function runCliHook(command: "recall" | "capture", host: Host | undefined, run: (raw: Record<string, unknown>) => void | Promise<void>): Promise<void> {
+  if (process.env[REVIEWER_ENV]) return;
+  const ignoreTerm = () => {};
+  process.on("SIGTERM", ignoreTerm);
+  process.on("SIGHUP", ignoreTerm);
+  try {
+    const raw = await readCliHookInput(command, host);
+    if (!raw) return;
+    try { await run(raw); } catch { recordCliHookFailure(command, host, raw, "exception"); }
+  } finally {
+    process.off("SIGTERM", ignoreTerm);
+    process.off("SIGHUP", ignoreTerm);
+  }
 }
 
 function recallFromHook(raw: Record<string, unknown>, t0: number): void {

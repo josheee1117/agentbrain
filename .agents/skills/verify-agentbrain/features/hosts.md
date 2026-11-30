@@ -11,6 +11,7 @@
 - `.agents/skills/verify-agentbrain/verify.sh hosts [claude codex pi opencode]`，参数留空跑全部宿主
 
 ## Driving it with verify.sh
+- `verify.sh run` 的 `cli-pi-shutdown` 用 Pi 扩展的执行器调用真实 CLI，无需模型。执行器先返回，PID 1 接管 `ab capture --hook --host pi`。检查隔离库里转写路径、工作目录和 `ended_at`，并确认正常捕获不写钩子错误。移走隔离环境里的 `ab` 脚本，再跑一次，结果须为 `missing`。证据见 `cli-pi-shutdown.log`。
 - `verify.sh hosts pi`
 - Proof: 每个场景打印 PASS；`summary.json` 的 status 为 `PASS`（有 BLOCKED 时 `PASS_WITH_BLOCKED`）；证据目录里有每场景的 `.log`、`-sql.json`、`-sweep.log` 和 `production-isolation.json`
 

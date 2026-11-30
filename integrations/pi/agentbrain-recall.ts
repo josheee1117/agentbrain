@@ -4,7 +4,7 @@
  * + 底部状态栏与 /ab 命令（§11.7）。
  * 只调用 ab，不读记忆库。文件名沿用切片 2，已有的符号链接不用改。
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -41,6 +41,38 @@ function killDetached(pid: number | undefined): void {
   try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch {} }
 }
 
+function launchHook(cmd: [string, string[]], args: string[], input: object, cwd?: string): ChildProcess | undefined {
+  const safeCwd = cwd && existsSync(cwd) ? cwd : undefined;
+  const env = { ...process.env, PATH: hookPath() };
+  const isShutdownCapture = args[0] === "capture"
+    && (input as { hook_event_name?: unknown })?.hook_event_name === "SessionEnd"
+    && existsSync(cmd[0]);
+  if (isShutdownCapture) {
+    if (cmd[1][0] && !existsSync(cmd[1][0])) return;
+    // The shell exits before capture finishes, so the capture process leaves Pi's process tree.
+    return spawn("/bin/sh", ["-c", 'printf "%s" "$AB_HOOK_JSON" | "$0" "$@" >/dev/null 2>&1 &', cmd[0], ...cmd[1], ...args], {
+      cwd: safeCwd, detached: true, stdio: ["ignore", "ignore", "ignore"],
+      env: { ...env, AB_HOOK_JSON: JSON.stringify(input) },
+    });
+  }
+  return spawn(cmd[0], [...cmd[1], ...args], { cwd: safeCwd, detached: true, stdio: ["pipe", "pipe", "ignore"], env });
+}
+
+function watchHook(child: ChildProcess, finish: (result: AbResult, detail?: string) => void): void {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  child.stdout?.on("data", (chunk: Buffer) => {
+    total += chunk.length;
+    if (total > 1024 * 1024) { killDetached(child.pid); finish({ ok: false, reason: "exit" }, "stdout 超限"); return; }
+    chunks.push(chunk);
+  });
+  child.on("error", (err) => finish({ ok: false, reason: classifyExecError(err) }, execFailure(err).detail));
+  child.on("close", (code, signal) => finish(
+    code === 0 && !signal ? { ok: true, out: Buffer.concat(chunks).toString("utf8") } : { ok: false, reason: "exit" },
+    `exit=${code ?? "null"} signal=${signal ?? "none"}`,
+  ));
+}
+
 export function makeExecRunner(cmd: [string, string[]]): Runner {
   return (args, input, timeout, cwd) =>
     new Promise((resolve) => {
@@ -55,24 +87,10 @@ export function makeExecRunner(cmd: [string, string[]]): Runner {
       };
       const timer = setTimeout(() => { killDetached(childPid); finish({ ok: false, reason: "timeout" }, "ab 子进程超时"); }, timeout);
       try {
-        const safeCwd = cwd && existsSync(cwd) ? cwd : undefined;
-        const child = spawn(cmd[0], [...cmd[1], ...args], {
-          cwd: safeCwd, detached: true, stdio: ["pipe", "pipe", "ignore"],
-          env: { ...process.env, PATH: hookPath() },
-        });
+        const child = launchHook(cmd, args, input, cwd);
+        if (!child) return finish({ ok: false, reason: "missing" }, "ENOENT");
         childPid = child.pid;
-        const chunks: Buffer[] = [];
-        let total = 0;
-        child.stdout?.on("data", (chunk: Buffer) => {
-          total += chunk.length;
-          if (total > 1024 * 1024) { killDetached(childPid); finish({ ok: false, reason: "exit" }, "stdout 超限"); return; }
-          chunks.push(chunk);
-        });
-        child.on("error", (err) => finish({ ok: false, reason: classifyExecError(err) }, execFailure(err).detail));
-        child.on("close", (code, signal) => finish(
-          code === 0 && !signal ? { ok: true, out: Buffer.concat(chunks).toString("utf8") } : { ok: false, reason: "exit" },
-          `exit=${code ?? "null"} signal=${signal ?? "none"}`,
-        ));
+        watchHook(child, finish);
         child.stdin?.on("error", () => {});
         child.stdin?.end(JSON.stringify(input));
       } catch (err) {

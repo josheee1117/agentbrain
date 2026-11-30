@@ -42,6 +42,49 @@ console.log("verify-agentbrain feature map sync ok:", actual.length, "files");
 '
     step unit npm test
     step typecheck npm run typecheck
+    step cli-pi-shutdown node --input-type=module -e '
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
+
+const sid = "01a22bed-0000-7000-8000-000000000001";
+const cwd = join(process.env.HOME, "Pi 关停 \"会话\"");
+const sessions = join(process.env.HOME, ".pi/agent/sessions/verify-pi-shutdown");
+const bin = join(process.env.HOME, ".local/bin");
+for (const dir of [cwd, sessions, bin]) mkdirSync(dir, { recursive: true });
+const transcript = join(sessions, `2026-11-30T10-08-00-000Z_${sid}.jsonl`);
+writeFileSync(transcript, JSON.stringify({ type: "session", version: 3, id: sid, timestamp: "2026-11-30T10:08:00.000Z", cwd }) + "\n");
+const ab = join(bin, "ab");
+symlinkSync(join(process.cwd(), "src/cli.ts"), ab);
+const { execRunner } = await import("./integrations/pi/agentbrain-recall.ts");
+const input = { session_id: sid, transcript_path: transcript, cwd, ephemeral: false, hook_event_name: "SessionEnd" };
+const args = ["capture", "--hook", "--host", "pi"];
+const trace = join(process.env.HOME, "pi-hook-ppid");
+const preload = `import { writeFileSync } from "node:fs";
+  process.once("exit", () => writeFileSync(${JSON.stringify(trace)}, String(process.ppid)));
+  await new Promise(resolve => setTimeout(resolve, 150));`;
+process.env.NODE_OPTIONS = `--import=data:text/javascript,${encodeURIComponent(preload)}`;
+const start = performance.now();
+const handoff = await execRunner(args, input, 3000, cwd);
+const handoffMs = Math.round(performance.now() - start);
+const returnedBeforeCapture = !existsSync(trace);
+for (let i = 0; i < 60 && !existsSync(trace); i++) await delay(50);
+const ppid = Number(readFileSync(trace, "utf8"));
+const db = new DatabaseSync(join(process.env.AB_HOME, "store.db"), { readOnly: true });
+const row = db.prepare("SELECT transcript, cwd, ephemeral, ended_at IS NOT NULL AS ended FROM capture_sessions WHERE host = ? AND session_id = ?").get("pi", sid);
+db.close();
+const hasHookErrors = existsSync(join(process.env.AB_HOME, "hook-errors.jsonl"));
+console.log({ handoff, handoffMs, returnedBeforeCapture, ppid, row, hasHookErrors });
+assert.deepEqual([handoff, returnedBeforeCapture, ppid, { ...row }, hasHookErrors], [
+  { ok: true, out: "" }, true, 1, { transcript, cwd, ephemeral: 0, ended: 1 }, false,
+]);
+unlinkSync(ab);
+const missing = await execRunner(args, input, 3000, cwd);
+console.log({ missing });
+assert.deepEqual(missing, { ok: false, reason: "missing" });
+'
     step cli-agy-roots node --test src/agy-roots.test.ts
     step cli-agy-status node --test src/status-agy.test.ts
     step cli-agy-locate node --test src/agy-locate.test.ts src/host.test.ts
