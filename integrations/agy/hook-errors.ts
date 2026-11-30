@@ -23,12 +23,12 @@ export function hookPath(): string {
 }
 
 export function execFailure(error: unknown): { reason: "missing_ab" | "timeout" | "exit"; detail: string } {
-  const e = error as { code?: unknown; status?: unknown; killed?: boolean } | null;
+  const e = error as { code?: unknown; status?: unknown; signal?: unknown; killed?: boolean } | null;
   if (e?.code === "ENOENT") return { reason: "missing_ab", detail: "找不到 ab" };
   if (e?.code === "ETIMEDOUT" || (e?.killed && e.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")) {
     return { reason: "timeout", detail: "ab 子进程超时" };
   }
-  const code = typeof e?.status === "number" ? e.status : e?.code;
+  const code = typeof e?.status === "number" ? e.status : (e?.signal ?? e?.code);
   const tag = typeof code === "number" || (typeof code === "string" && /^[A-Z][A-Z_0-9]{1,40}$/.test(code)) ? ` ${code}` : "";
   return { reason: "exit", detail: `ab 子进程退出${tag}` };
 }

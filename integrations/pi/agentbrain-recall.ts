@@ -4,7 +4,7 @@
  * + 底部状态栏与 /ab 命令（§11.7）。
  * 只调用 ab，不读记忆库。文件名沿用切片 2，已有的符号链接不用改。
  */
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -34,17 +34,49 @@ export function classifyExecError(err: unknown): "timeout" | "missing" | "exit" 
   return reason === "missing_ab" ? "missing" : reason;
 }
 
+let lastExecDetail = "";
+
+function killDetached(pid: number | undefined): void {
+  if (!pid) return;
+  try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch {} }
+}
+
 export function makeExecRunner(cmd: [string, string[]]): Runner {
   return (args, input, timeout, cwd) =>
     new Promise((resolve) => {
+      let done = false;
+      let childPid: number | undefined;
+      const finish = (r: AbResult, detail = "") => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (!r.ok) lastExecDetail = detail;
+        resolve(r);
+      };
+      const timer = setTimeout(() => { killDetached(childPid); finish({ ok: false, reason: "timeout" }, "ab 子进程超时"); }, timeout);
       try {
-        const child = execFile(cmd[0], [...cmd[1], ...args], { timeout, maxBuffer: 1024 * 1024, cwd, env: { ...process.env, PATH: hookPath() } }, (err, stdout) => {
-          resolve(err ? { ok: false, reason: classifyExecError(err) } : { ok: true, out: stdout });
+        const safeCwd = cwd && existsSync(cwd) ? cwd : undefined;
+        const child = spawn(cmd[0], [...cmd[1], ...args], {
+          cwd: safeCwd, detached: true, stdio: ["pipe", "pipe", "ignore"],
+          env: { ...process.env, PATH: hookPath() },
         });
-        child.stdin?.on("error", () => {}); // 子进程没起来时写 stdin 会 EPIPE，结果以回调为准
+        childPid = child.pid;
+        const chunks: Buffer[] = [];
+        let total = 0;
+        child.stdout?.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > 1024 * 1024) { killDetached(childPid); finish({ ok: false, reason: "exit" }, "stdout 超限"); return; }
+          chunks.push(chunk);
+        });
+        child.on("error", (err) => finish({ ok: false, reason: classifyExecError(err) }, execFailure(err).detail));
+        child.on("close", (code, signal) => finish(
+          code === 0 && !signal ? { ok: true, out: Buffer.concat(chunks).toString("utf8") } : { ok: false, reason: "exit" },
+          `exit=${code ?? "null"} signal=${signal ?? "none"}`,
+        ));
+        child.stdin?.on("error", () => {});
         child.stdin?.end(JSON.stringify(input));
       } catch (err) {
-        resolve({ ok: false, reason: classifyExecError(err) });
+        finish({ ok: false, reason: classifyExecError(err) }, execFailure(err).detail);
       }
     });
 }
@@ -148,13 +180,21 @@ export function createExtension(raw: Runner) {
       }
     };
 
+    const activeSessions = new Set<string>();
+
     const capture = async (event: HookEvent, ctx: unknown, timeout: number) => {
       const coords = readSession(ctx, event);
       if (!coords) return;
+      if (event === "before_agent_start" && coords.session_id) activeSessions.add(coords.session_id);
+      if (event !== "before_agent_start") {
+        const hasTranscript = !!coords.transcript_path && existsSync(coords.transcript_path);
+        if (!coords.session_id || (!activeSessions.has(coords.session_id) && !hasTranscript)) return;
+      }
+      lastExecDetail = "";
       const r = await run(["capture", "--hook", "--host", "pi"], {
         ...coords, ephemeral: !coords.transcript_path, hook_event_name: CAPTURE_EVENTS[event],
       }, timeout, coords.cwd);
-      if (!r.ok) hookFailure(ctx, event, coords.session_id, r.reason, "ab capture 调用失败");
+      if (!r.ok) hookFailure(ctx, event, coords.session_id, r.reason, lastExecDetail ? `ab capture 调用失败 (${lastExecDetail})` : "ab capture 调用失败");
     };
 
     const recall = async (prompt: string, ctx: unknown): Promise<BeforeAgentStartEventResult | undefined> => {
