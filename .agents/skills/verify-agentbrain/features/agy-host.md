@@ -8,13 +8,13 @@
 - 发现状态：空实例没有摘要库报告 0；有日志但缺元数据保留日志和空 cwd，不补登记；坏库或无权限报告无法读取。不可读日志不能算成 0 对话，同根日志和摘要库失败只报一条，注明不可读日志数量及摘要库失败。同 id 多根完整日志冲突时不登记、不抽取。已登记会话不受七天窗口限制，未登记按摘要时间过滤，坏时间退回文件 mtime，子会话不补登记。
 - 宿主识别：进程名 `agy` 或 `Antigravity`，以及位于 `Antigravity.app` 内或带 `--override_ide_name antigravity` 的 `language_server`。链上最近的宿主优先，IDE 内嵌 Pi、Claude Code、Codex 不改判。会话 id 取 `ANTIGRAVITY_CONVERSATION_ID`。
 - 定位：`agyLocate` 检查枚举根里的指定 id 完整版，多根命中返回冲突；`locateTranscript` 返回 null。`ANTIGRAVITY_APP_DATA_DIR` 只匹配应用根，只有 `GEMINI_HOME` 时只匹配已枚举的 T3 实例。合法提示允许保留未落盘规范坐标；无提示只取唯一候选，没有候选返回 null。无路径 capture 遇到冲突不登记、不刷新。
-- 子代理识别：Pi、agy 共用首个原始输入的两类 T3 前缀和 `ab brief <项目> --worker` 标记。读头从 16,384 字节扩至 262,144 字节，首条输入仍不完整时仅匹配其原始 JSON 已知标记。`workerIdentity` 在无完整首轮且无阳性信号时返回 null，recall 不注主会话偏好。
-- 会话状态：`recall --hook` 仅在 `want_session_state:true` 时新增 `agentbrain.session`，包含 `worker` 三态和独立的 `brief_present`。已注入 brief 只从 SYSTEM_MESSAGE 的 content 判断，读头上限为 262,144 字节，截断末行仍先确认 type。先规范完整版路径，不把用户正文里的标签当注入。环境兜底补 transcript；stdin id 覆盖环境 id 时重新定位，冲突保持 null。
+- 子代理识别：Pi、agy 共用首个原始输入的两类 T3 前缀和 `ab brief <项目> --worker` 标记。读头从 16,384 字节扩至 262,144 字节，首条输入仍不完整时仅匹配其原始 JSON 已知标记。`workerIdentity` 在无完整首轮且无阳性信号时返回 null。recall 的首轮偏好按当前提问回退识别，brief 仍等待明确身份。
+- 会话状态：`recall --hook` 仅在 `want_session_state:true` 时新增 `agentbrain.session`，包含 `worker` 三态和独立的 `brief_present`。已注入 brief 只从 SYSTEM_MESSAGE 的 content 判断。先读头部 262,144 字节，超长文件未命中时补读同样大小的尾部。截断的头部末行仍先确认 type。先规范完整版路径，不把用户正文里的标签当注入。环境兜底补 transcript；stdin id 覆盖环境 id 时重新定位，冲突保持 null。
 - 路径固定：agy 的 upsert 在短写事务内返回 `new`、`touched` 或 `conflict`。空路径首次补齐，同根 touch / Stop 更新；异根或多根完整版冲突不改任何会话字段、不启动 work。合法提示指向未落盘的另一根也不能换路径。引用扫描使用登记路径，无基线时只补找唯一合法来源；Codex 换文件语义不变。
 
 ## How to get to it (user POV)
 - CLI、IDE 共用一份插件：`agy plugin install "$PWD/integrations/agy"`（只装到 `$HOME/.gemini/config/plugins/`，不认 `GEMINI_HOME`）。在已登记仓库里用 agy，每轮结束后台抽取，`ab search` 看到 `[未确认·自动沉淀]`
-- T3 不以插件为前提，也没有自动开工注入：靠 `work --sweep` 补登记（30 分钟静置 + 每 30 分钟巡检），首条消息后约 30 至 60 分钟才开始抽取；要背景得自己 `ab brief` / `ab search`。给实例建 `config/plugins/agentbrain` 软链属于可选的「B建链」，只在隔离 ACP 探活通过、用户同意后才做，会写 `~/.t3`
+- T3 实例可使用自己的插件入口。未触发钩子的会话由 `work --sweep` 补登记。正常情况下，最后一条消息后约 30 至 60 分钟开始抽取。
 - 三处分处看：`ab status` 与 `ab doctor` 每个应用根一行，如 `agy CLI: 日志 17（可抽 17），已登记 17，插件在位`、`agy IDE: 日志 15（可抽 15），已登记 0，只靠 sweep`、`agy T3 60c7502f: 日志 3（可抽 3），已登记 0，只靠 sweep`；某处有可抽主会话却 0 登记时进顶部「要处理」
 
 ## Driving it with verify.sh
@@ -43,7 +43,7 @@
   - 第二次重放：登记 4、窗口 7、条目 4、候选 4 均不增；`status` 四根各「已登记 1」，`work --dry-run` 全部「待处理窗口 0」。
   - 正式库 `~/.agentbrain/store.db` 按这四个 id 逐表比对不变（IDE、T3 仍 0 行，CLI 的会话/窗口/事件/候选字节相同）；源 transcript 与 `hooks.json` 的 mtime、sha256 不变。
 - BLOCKED 真实 IDE 交互窗口：本机只用隔离目录回放 IDE 根的日志与进程链，缺 Antigravity IDE 真实窗口里一次 `UserPromptSubmit` 的钩子输入与 `inject_log` 证据。
-- BLOCKED 真实账号 ACP 钩子：四个 T3 实例都没有 `config/plugins/`，「B建链」要等隔离 ACP 探活通过并由用户点头建软链；缺 ACP 实际加载并触发钩子的标记。
+- 2026-11-29 复盘核对了四个 T3 实例的插件副本。本轮的 `verify.sh run` 覆盖仓库插件与隔离日志契约。实际 ACP 加载与钩子交付需在隔离宿主另测。
 
 ## Gotchas
 - 钩子跑的是插件目录里复制的脚本：改了 `integrations/agy/` 要重新 `agy plugin install`

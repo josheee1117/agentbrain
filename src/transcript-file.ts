@@ -3,7 +3,7 @@
  * 只做文件层的事：定位 `.jsonl` / `.jsonl.zst`、按需读（全文或开头）、准入与路径解析，不解析内容。
  * 调用方不再自己判断扩展名。
  */
-import { realpathSync, readFileSync, readSync, openSync, closeSync, statSync } from "node:fs";
+import { realpathSync, readFileSync, readSync, openSync, closeSync, fstatSync, statSync } from "node:fs";
 import { zstdDecompressSync } from "node:zlib";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
@@ -98,6 +98,22 @@ export function readTranscript(path: string, maxBytes?: number): string {
     const buf = Buffer.alloc(maxBytes);
     const n = readSync(fd, buf, 0, maxBytes, 0);
     return buf.subarray(0, n).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** 只补读较大的普通 JSONL，跳过起点处的半行。压缩归档没有常数成本的尾部读取。 */
+export function readTranscriptTail(path: string, maxBytes: number): string {
+  if (!path.endsWith(".jsonl")) return "";
+  const fd = openSync(path, "r");
+  try {
+    const size = fstatSync(fd).size;
+    if (size <= maxBytes) return "";
+    const buf = Buffer.alloc(maxBytes + 1);
+    const n = readSync(fd, buf, 0, buf.length, size - buf.length);
+    const newline = buf.subarray(0, n).indexOf(10);
+    return newline < 0 ? "" : buf.toString("utf8", newline + 1, n);
   } finally {
     closeSync(fd);
   }

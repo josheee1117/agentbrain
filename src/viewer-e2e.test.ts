@@ -1,6 +1,6 @@
 /**
  * §11.8 端到端：真实 CLI 子进程、临时 AB_HOME 与临时 HOME，不碰真实 ~/.agentbrain 和宿主指令文件。
- * 召回 hook → inject_log/recall_runs；ab setup --cite on → 召回块带指令、宿主文件写托管块；
+ * 召回 hook 写交付记录。`ab setup --cite on` 让新会话首轮收到引用说明。
  * 助手回复写 ab-used → ab view 扫到引用并显示在看板数据里。
  */
 import { test } from "node:test";
@@ -51,28 +51,32 @@ test("召回记录、引用开关、ab-used 扫描、看板数据，一条链走
   ab(["remember", "--confirmed", "--kind", "rule", "--text", "beta 的全局锁规则", "--summary", "beta"], beta);
 
   // 1. 开关默认关：常规提问保持静默（无泛化提醒噪音），不自动检索；照常记录 recall_runs
-  const off = hook();
+  const closedTranscript = join(tdir, "2026-10-21T00-00-00-000Z_cite-off.jsonl");
+  const closedHook = () => JSON.parse(ab(["recall", "--hook"], alpha, JSON.stringify({
+    prompt: "换成按账户的锁", cwd: alpha, transcript_path: closedTranscript, session_id: "cite-off",
+  }))).hookSpecificOutput.additionalContext as string;
+  const off = closedHook();
   assert.equal(off, "");
   assert.doesNotMatch(off, /记忆：|ab-used/);
   assert.doesNotMatch(off, new RegExp(`\\[${id}\\] 坑:`));
   let d = db();
   assert.deepEqual({ ...(d.prepare("SELECT host,outcome,n_hits,cite FROM recall_runs").get() as any) }, { host: "pi", outcome: "nohit", n_hits: 0, cite: 0 });
   d.close();
-  // 模型主动 search 并交付
-  ab(["search", "全局锁"], alpha);
-  // 模型回答了这一轮（没有回复的回合会被当成模型调用失败，不进统计）
-  appendFileSync(transcript, line({ type: "message", id: "a0", parentId: "u1", timestamp: new Date().toISOString(),
-    message: { role: "assistant", provider: "cpa", model: "glm-5.3", content: [{ type: "text", text: "先按账户加锁。" }] } }));
+  writeFileSync(closedTranscript, [
+    { type: "message", id: "old-u", message: { role: "user", content: "旧会话提问" } },
+    { type: "message", id: "old-a", parentId: "old-u", message: { role: "assistant", content: "旧会话回答" } },
+  ].map(line).join(""));
 
-  // 2. 打开开关：召回块末尾多一行指令，宿主指令文件不动
+  // 2. 打开开关后，只有新会话首轮收到引用说明
   const setup = ab(["setup", "--cite", "on"]);
   assert.match(setup, /引用指令：开/);
   assert.equal(existsSync(join(fakeHome, ".config/opencode/AGENTS.md")), false);
-  // 钩子按用户轮归属：新一轮才带开关，上一轮的回复不会借到它
-  appendFileSync(transcript, line({ type: "message", id: "u2", parentId: "a1", timestamp: new Date().toISOString(),
+  assert.equal(closedHook(), "", "开启引用时不向已过首轮的会话补发");
+  writeFileSync(transcript, line({ type: "message", id: "u2", parentId: null, timestamp: new Date().toISOString(),
     message: { role: "user", content: "换成按账户的锁" } }));
   const on = hook();
   assert.match(on, /记忆：简短标题 \(8位id\)；…/);
+  ab(["search", "全局锁"], alpha);
 
   // 3. 助手回复引用了这条（标题贴切）和一个编造的 id
   appendFileSync(transcript, line({ type: "message", id: "a2", parentId: "u2", timestamp: new Date(Date.now() + 1000).toISOString(),

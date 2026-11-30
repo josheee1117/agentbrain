@@ -1,10 +1,10 @@
 # recall-hook (宿主每轮钩子与上下文注入)
 
 ## Sub-features
-- 宿主每轮钩子 (`ab recall --hook`)：取消每轮常驻重复注入；偏好 (`<agentbrain-prefs>`) 与引用报告说明只在会话首轮（`!hasSessionSeeded`）注入一次，第 2 轮起自动静默（`additionalContext` 为空串），仅在提问命中窄域高区分词时通过 `<2.5ms` 本地 BM25 条件触发器输出 `[shortId] 种类（线索：…）→ 动手前先跑 ab get <id>`
-- 身份入口先通过 `telemetryCtx` / `allowedTranscript` 规范路径，再调用 `workerIdentity`。只有完整首轮无标记才确认主会话；待定或已过首轮时不调用 `guidanceBlock`，`raw.worker=true` 可强制 worker。
+- `ab recall --hook` 在首轮发送偏好。`cite=on` 时也发送引用说明。会话账本和转写共同判断是否已交付。后续轮次只在窄域高区分词命中时给 `ab get` 线索。
+- 已提供的布尔 `worker` 优先，否则先读取规范转写中的身份。转写未落盘时，首轮偏好按当前提问判断子代理。会话状态仍保留身份待定 `null`。
 - 文本检索保留：`ab recall <文本>` 仍支持按关键词和向量召回记忆（供手动查或对照评测使用）
-- 宿主集成接口支持：Claude Code hook (UserPromptSubmit)、Pi 扩展 `agentbrain-recall`、Codex 注入
+- 钩子由 Claude Code、Codex、Pi、opencode 和 agy 调用。
 - 结果格式化输出：生成 `<agentbrain-recall>` 与 `<agentbrain-prefs>` 注入块，不再输出 `want_count`
 - 容灾与静默退出机制：未命中、超时或内部异常时自动接住，以退出码 0 静默退出，绝不阻断宿主正常对话
 
@@ -13,7 +13,7 @@
 
 ## Driving it with verify.sh
 - `printf '{"prompt":"验证规范","cwd":"%s"}\n' "$REPO" | env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node src/cli.ts recall --hook`
-- Proof: 退出码 0，标准输出返回包含 `hookSpecificOutput.additionalContext` 的合法 JSON；常规提问无噪音泛化提醒，命中窄域高区分词或开启 `cite` 时内含 `<agentbrain-recall>` 块
+- `cli-recall-first-turn` 首次调用前确认 Pi、Claude 转写不存在。核对首轮偏好和引用说明，写入首轮消息后核对静默，以及 SQLite 中后续 `cite=0`。超长首行和 Claude 合成错误也走真实 CLI。
 
 ## Gotchas
 - 钩子内部必须自我 swallow 异常，异常逃逸会导致宿主阻断，因此必须保证 exit code 0

@@ -1,10 +1,10 @@
 # agentbrain 总体设计
 
 - 状态：**v2.6 宿主无关基线**
-- 最新修订：2026-10-30（§11.10 场景标签实现并合并；合并 PR #70、#71；章节改号：提示词版本 8.8→8.10、场景分组目录 11.8→11.11）
-- 实现状态：**切片 1 已实现（仅 Pi，`src/`）；切片 1.5（宿主无关化，2026-10-10 已实现）；切片 2 代码完成（2026-10-10），三宿主接线 2026-10-12 完成，Claude Code 模型侧实测待复验；切片 3（自动沉淀）2026-10-12 代码完成，先于 2.5，尚未接入用户机器、未跑真实模型（§21）**
+- 最新修订：2026-11-30（§10 生命周期与 §11.9 钩子交付合同）
+- 实现状态：切片 1、1.5、2 已实现。切片 3 自动沉淀已投产，先于切片 2.5。
 - 设计母体：abrain 的 event-first、统一命题、结构性沉淀、确定性投影、分层读取与自治纠错纪律
-- 宿主：Pi、Claude Code、Codex、opencode 平等接入，任一都可作为主体会话（§7）。opencode 接线合同见 §7.5。
+- 宿主：Pi、Claude Code、Codex、opencode、Antigravity（`agy` CLI、IDE、T3）。各宿主均可作为主体会话（§7）。
 - **产品前提：宿主无关的个人 Agent 记忆；先把记忆本身做好，首个替代对象是 Pensieve（§2.1）；动机首先是所有权，其次是复杂度（§2.2 定量）**
 - 决策地图：[绘制以 abrain 为母体的 agentbrain v2 路线](https://github.com/josheee1117/agentbrain/issues/1)
 - 主要证据：
@@ -619,13 +619,13 @@ Claude Code 和 Pi 目录里没有 `.zst`。Codex 源码压缩时保留 mtime，
 - 真实宿主：装好插件后在已登记仓库跑一次 `agy`，store 里有 `host=agy` 的登记，`ab work --session agy:<id>` 窗口处理成功（隔离库 + 假模型或正式抽取模型二选一，写进验证证据）。
 - `npm test`、`tsc`、`verify.sh run` 通过，功能地图加 agy。
 
-### 7.8 Antigravity 三处对话接入记忆（CANDIDATE，2026-11-23，待用户授权实现）
+### 7.8 Antigravity 三处对话接入记忆（已投产）
 
-首版基线是方案 A：三处 sweep、定位、去噪和分处诊断，共用 `host=agy`、现有 JSONL 读取器和 `ab`。不增加宿主类型、配置键、表、列或事件种类。CLI、IDE 的既有钩子继续修接线；T3 不以插件为前提。方案 B 只是在隔离 ACP 真测通过后共享插件的可选项，不是实现首版的条件。本节仍是 CANDIDATE，不授权代码或正式宿主改动。
+CLI、IDE 与 T3 的巡检、定位、去噪和诊断共用 `host=agy`、JSONL 读取器和 `ab`。三处均可运行插件。巡检也会发现没有钩子登记的会话。
 
 #### 7.8.1 现场依据
 
-数量保留上一轮 2026-11-23 18:23 的快照。六份摘要库及存在的 WAL、SHM、正式 store.db 当时先复制到 `/tmp/agy-wiring-readonly.irMq8a/` 再查询。本轮日志先复制到 `/tmp/agy-wiring-design-fix.ROCwp5/`，只在副本上核实。安装命令无效的结论采用主会话与审查的隔离实测，本轮不重装插件；ACP 加载能力仍未证实。
+下表保留 2026-11-23 18:23 的只读快照。旧路径与插件状态记录的是当时的接线。2026-11-29 复盘核对了本机与四个 T3 实例的插件副本。
 
 下表的日志尾均为 `.system_generated/logs/transcript_full.jsonl`。完整路径是 `<应用根>/brain/<会话 id>/<日志尾>`。
 
@@ -681,23 +681,19 @@ parent 非空的子会话仍不由 sweep 补登记。全部日志数、非子会
 
 匹配发生在首个真实输入上、剥包装之前，不因正文任意位置提到 T3 就判 worker。开工标记允许 `ab brief <项目> --worker` 的参数顺序。这个判断供 agy、Pi 的全文与读头路径共用，影响 `cleanTranscript`、每轮偏好和 audit/curate 调用方；不是只修 agy，也不改变 Claude、Codex、opencode 原有信号。两类首轮都是父代理输入，不能当用户原话。
 
-`cmdRecall` 必须先经 `telemetryCtx` / `allowedTranscript` 得到完整版规范路径，再判 worker，不能直接检查钩子传来的截断版（`src/cli.ts:239,246`）。agy 读头仿 Pi，必要时从 16,384 字节扩到 262,144 字节；首行仍不完整时只对首条消息的原始 JSON 文本匹配已知标记，不能因解析失败就判主会话。Pi 的共用回退也补齐两类标记（`src/transcript.ts:392-424,427-445`）。没有完整首轮、也没有阳性标记时保持身份待定，不先注入主会话偏好。这是来源分类，不授予能力。
+`cmdRecall` 必须先经 `telemetryCtx` / `allowedTranscript` 得到完整版规范路径，再判 worker，不能直接检查钩子传来的截断版（`src/cli.ts:239,246`）。agy 读头仿 Pi，必要时从 16,384 字节扩到 262,144 字节；首行仍不完整时只对首条消息的原始 JSON 文本匹配已知标记，不能因解析失败就判主会话。Pi 的共用回退也补齐两类标记（`src/transcript.ts:392-424,427-445`）。没有完整首轮、也没有阳性标记时保持身份待定，暂缓 brief。首轮偏好用当前提问回退识别子代理（§11.9.3）。这是来源分类，不授予能力。
 
 #### 7.8.4 钩子、安装和延迟
 
-方案 A 不要求 T3 插件。实现第 1 步先在 `/tmp` 隔离实例探活方案 B：隔离 HOME、GEMINI_HOME、AB_HOME、AB_REGISTRY 和钩子 shell，使用仅记录测试标记的钩子，通过 `agy acp --gemini-dir <隔离实例> --app-data-dir antigravity-acp` 验证 ACP 是否读取该实例的 `config/plugins/` 并触发钩子。同时测软链到隔离 HOME 的 `.gemini/config/plugins/agentbrain`，核对实际钩子标记与注入，不只看插件清单。此步本轮不执行，不用真实账号改正式配置。
-
-`agy plugin install` 只认 `$HOME/.gemini/config/plugins/`，删掉按 GEMINI_HOME 安装的命令。ACP 探活成功才保留 B：只装一份共享插件，各实例软链到它；失败或未证实，本版删除 B，继续 A，不绕到另一套安装机制。给真实实例创建 `config/plugins/agentbrain` 软链会写 `~/.t3`，必须由用户另行点头；不覆盖已有入口，不由 sweep 自动建链。`config/skills` 的现成软链只是形态参考，不是 plugins 能加载的证据。
-
-CLI、IDE 的既有插件使用原有三个事件（`integrations/agy/hooks.json:3-5`）。新会话无首轮时暂不注 brief；首个 PreInvocation 身份明确后，在模型调用前注入。恢复会话已有 SYSTEM_MESSAGE 中的 `<agentbrain-brief>` 时不重复注。此合同只在 B 成立后扩到 T3 ACP。
+CLI、IDE、T3 的插件使用 `integrations/agy/hooks.json` 的三个事件。首个 PreInvocation 取得明确身份后，在模型调用前注入 brief。恢复会话已有 `SYSTEM_MESSAGE` 中的 `<agentbrain-brief>` 时跳过重复注入。
 
 brief 状态与现有 prompt 去重状态分开。插件在自己的数据目录按“规范应用根 + 会话 id”保存 pending/done 标记，不存正文、不加配置键。ab 返回非空 brief 且插件成功输出后才置 done；失败或空输出保留 pending，下一次 PreInvocation 重试，不能被 prompt 已 seen 的提前返回挡住。同一 prompt 的 pending 重试只读取会话状态，不再次 capture，也不再次注入 recall 的偏好和提醒。恢复时即使标记丢失，转录中的已注入块也能判 done。插件不自行解析 JSONL。
 
-共用判断由 ab 完成。agy 插件的 `recall --hook` 传 `session_id`、`transcript_path` 和 `want_session_state:true`，返回除原有上下文外的 `agentbrain.session` 元数据，包含 `worker`（true、false 或待定 null）与 `brief_present`。这不是配置键，也不落库；未请求的调用输出不变。插件据它选择 `brief --worker` 或 `brief`，待定时不注主会话规则。先取得身份和状态，再输出本次 brief 与偏好，不复写一份解析器到 `.mjs`。`brief_present` 只检查 SYSTEM_MESSAGE 的 content，不在 USER_INPUT 或整份原文里搜索；读头上限为 262,144 字节。最后一行截断时，先确认行首对象的 type 为 SYSTEM_MESSAGE，再检查已读到的注入标签。身份与 brief 状态分别判断，均使用准入后的完整版路径。
+共用判断由 ab 完成。agy 插件的 `recall --hook` 传 `session_id`、`transcript_path` 和 `want_session_state:true`，返回除原有上下文外的 `agentbrain.session` 元数据，包含 `worker`（true、false 或待定 null）与 `brief_present`。这不是配置键，也不落库；未请求的调用输出不变。插件据它选择 `brief --worker` 或 `brief`，待定时不注主会话规则。先取得身份和状态，再输出本次 brief 与偏好，不复写一份解析器到 `.mjs`。`brief_present` 只检查 SYSTEM_MESSAGE 的 content，不在 USER_INPUT 或整份原文里搜索；先读头部 262,144 字节。普通 JSONL 超过上限且头部未命中时，再读尾部 262,144 字节，丢弃起始残行。最后一行截断时，先确认行首对象的 type 为 SYSTEM_MESSAGE，再检查已读到的注入标签。身份与 brief 状态分别判断，均使用准入后的完整版路径。
 
 钩子只保证 stdin 坐标，不能假定环境已有会话 id。调用 ab 子进程时补 `ANTIGRAVITY_CONVERSATION_ID=hook.conversationId`。规范应用根优先取 `hook.transcriptPath` 匹配 `/^(.*)\/brain\/[^/]+\/\.system_generated\/logs\/transcript(?:_full)?\.jsonl$/` 的根；否则取 `ANTIGRAVITY_APP_DATA_DIR`；再否则取存在的 `<GEMINI_HOME>/antigravity-acp`。存在的根用 realpath；无根时不硬塞空环境坐标。brief 标记与 seen 文件都以 `sha1(规范应用根 + "\0" + conversationId)` 命名，无根时用空串与 id。ab 再核验根与 id，宿主仍按父进程链判定。这样 `brief` 的 `detectCtx` 能写带坐标的 inject_log；recall 与 capture 同样补传坐标。
 
-T3 只靠 A 时没有自动开工或偏好注入，需主动 `ab brief` / `ab search`。30 分钟静置加每 30 分钟巡检，在正常运行、无积压或模型故障时，最后一条消息后约 30 至 60 分钟开始抽取，不承诺完成时间。巡检没加载须报告；积压仍每次最多 10 个窗口。
+会话未登记时由巡检兜底。30 分钟静置加每 30 分钟巡检，使无积压时通常在最后一条消息后 30 至 60 分钟开始抽取。积压每次最多处理 10 个窗口。
 
 #### 7.8.5 transcript 格式与稳定定位点
 
@@ -728,7 +724,7 @@ T3 输入按以下顺序处理，读取和来源展开共用结果：
 
 计数重新发现实际日志，再与固定的登记路径对齐，不能依赖已登记行才发现当前全零断档。同 id 冲突跳过且单列异常，不重复计数。每个 cwd 的 `resolveProject` 单独捕获 ENOENT，计为目录已删并排除可抽取数，不让整份 status 崩溃（`src/registry.ts:48-58`）；已存在但未登记的目录另计。新实例无摘要库且无日志是 0；有日志无摘要库是缺元数据；坏库或无权限是无法读取。某处有可抽取主会话但已登记为 0 必须进“要处理”，不能被 CLI 插件正常覆盖。
 
-诊断不补登记、不调模型、不装插件，`status --line` 不变。回退整个实现提交不需要反向迁移，版本仍为 1；旧代码读不到新增路径或 `#n` 定位点时报告来源不可用。回退代码不删除已抽出的记忆，撤销产出仍用现有 archive。若 B 获准，只撤本次建的插件软链或恢复原入口，不删除共享插件、skills 链或其他配置。
+诊断只读。`status --line` 沿用现有字段，库版本保持 1。旧版本遇到新路径或 `#n` 定位点时会报告来源不可用。
 
 本节不做：
 
@@ -736,23 +732,20 @@ T3 输入按以下顺序处理，读取和来源展开共用结果：
 - 新执行根登记、bare hub 映射、账号身份或委派能力协议。
 - 解码缺日志对话的私有存储、读取 chunks/scratch、归档完整 transcript、超过 7 天的未登记历史全量回填。34 个 IDE brain 项不等于承诺补出 34 份日志。
 - 改抽取模型、话题模式、转正规则、召回排序，或替用户自动确认。
-- 在本次设计任务中写正式库、改宿主配置、安装插件或跑真实模型验收。
 
-#### 7.8.7 实现后的验收
+#### 7.8.7 验收
 
-先维护 `.agents/skills/verify-agentbrain/features/agy-host.md` 和 `SKILL.md`，将 CLI 单处功能地图扩成三处。现有 `verify.sh run` 的 `cli-agy` 只覆盖 CLI（该功能地图第 14-15 行），不能用它一项通过宣称 IDE、T3 已接通。
+`.agents/skills/verify-agentbrain/` 的 `run` 覆盖三处应用根、仓库插件和 CLI。实际宿主加载与工具环境需用隔离的宿主实例另测。
 
 | 场景 | 输入、结果和证据 |
 |---|---|
 | 离线单测 | 同时隔离 HOME、AB_HOME、AB_REGISTRY，临时目录先 realpath。新增实例、无摘要空实例、缺元数据、坏库、已删 cwd、DB/WAL/SHM 和日志逃逸软链均覆盖。多根同 id 直接冲突跳过；agy 异根 touch/Stop 不改任何会话字段、不触发 work，引用扫描仍取固定路径；Codex 换文件覆盖与接续不变。Pi、agy 的两类 T3 前缀、带项目参数的 worker 标记、截断路径规范化、16KB 以上首行及 262KB 原文回退均测试。身份待定不注主会话规则。库版本保持 1 |
 | 去噪与工具配对 | `d92d7fb3` 第 45、60 行不能生成 user 或提供用户证据；`adb838bc` 第 144 行只剩“是这个”。嵌套闭标签和普通 User message 字样不误切；handoff 无末尾边界整轮去噪。IDE 回滚产生 `76` / `76#2`，旧进度仍可定位；另造非 USER_INPUT 回跳，pending 必须清空，GENERIC 不能配到旧 ab 调用 |
 | 三处真实会话的隔离重放 | 各选一份非子会话、有可抽取信号的完整日志，先记录 id、真实路径、原 cwd 与项目。初始测试库没有这三个 id。将副本放在隔离 HOME 的三类根，摘要沿用真实 cwd，隔离 registry 显式登记对应项目；假 chat 只放模型边界，真实 `runWork(..., {sweep:true})` 发现、登记、处理。三处各产出一条引用真实原话、通过生产校验的条目；精确查会话坐标、处理定位点及窗口终态。真实 CLI 的 status/doctor、`work --dry-run` 核对已登记结果；dry-run 不负责首次发现（`src/work.ts:1426-1429`）。再跑一次，登记行、已完成窗口和相同候选不增加 |
-| 既有钩子与可选 B | CLI、IDE 验证 SessionStart 无输入、首 PreInvocation、ab 失败重试和恢复不重注；brief done 与 prompt seen 独立。去掉钩子继承的坐标环境，仍须靠 stdin 补 env，让 inject_log 的 brief 和 recall_runs 对齐同一会话。T3 钩子只在隔离 ACP 确认加载并触发后才验；未证实就删除 B，不作为 A 的失败或通过证据。真实软链另获授权，仍按 `hosts.ts` 隔离 hook、shell、会话目录和库 |
+| 插件钩子 | CLI、IDE 和 T3 共用钩子合同。验证 SessionStart、首个 PreInvocation、失败重试和恢复不重注。首轮转写缺失时从提问判断偏好，brief 等待明确身份。用 `inject_log` 和 `recall_runs` 核对会话坐标。实际 ACP 加载需在隔离实例验证。 |
 | 只靠 sweep 的实例 | 测试实例不装插件，静置时钟用可控时间而非真实等一小时；一次 sweep 登记并处理。新增一个实例后下一次能发现。CLI 插件在位时 IDE 或一个 T3 实例仍有对话且 0 登记，status/doctor 必须逐处报“要处理”；坏库不能显示成 0 |
 | 项目与来源 | 真实 worktree 归登记仓库，pm 归 pm；已删和未登记目录不出项目记忆。三处各一次 `ab get --expand` 能打开对应日志定位点，路径不能串到另一实例。T3 的非子会话不能因实例目录被判 worker；有明确派活标记的不能按用户原话抽取 |
 | 完整验证与副作用 | `npm test`、`npm run typecheck`、`.agents/skills/verify-agentbrain/verify.sh run` 全过，再跑上述三处专项。证据写到 `~/.cache/verify-evidence/agentbrain/<运行时间>-agy-wiring/`。重拷正式库，按本轮新增测试 id 逐表确认 0 收录，检查正式宿主配置和源 transcript 未变。无独立隔离启动办法的 IDE 或 ACP 项记 BLOCKED，并列出缺失的证据 |
-
-本轮只修候选设计，不执行验收或 ACP 探活。用户说“开始实现”才推进 A；只有探活证明 B 成立、用户再同意正式软链，才改真实 T3 实例。
 
 ---
 
@@ -812,7 +805,14 @@ v2 保留 abrain 的 INV-INVISIBILITY：
 2. **上下文澄清模式**：当前任务确实依赖 unresolved Proposal，系统在原对话中询问一次具体歧义；
 3. **自治延后模式**：等待更多证据、reject/expire/defer，不打扰用户。
 
-**切片 3 的自动转正（2026-10-12，改动本节与 §9.4 的 LOCKED 规则，理由见 §21 同日条目）**。自动沉淀的条目一律先是未确认。转正只有三条路：用户确认；`ab work` 按项目真实代码核验，拿到程序能逐字核对的代码证据（文件存在且引文在所引行内，或 commit 是 HEAD 的祖先且提交说明里有引文）；规则与决定在至少两个不同会话里都有用户原话支持，且两处原话不同（防 resume/fork 复制的历史冒充独立来源）。后两条按本节"独立证据"条款处理：代码是会话之外的独立来源；两个会话里用户各自说过是两份 Human directive，不是同一记忆的派生引用。模型的置信度、模型间一致意见、计数都不能转正。全局记忆、待确认的纠正、关系未判定的条目不走自动转正。
+自动沉淀先写入未确认条目。当前有四条转正路径。
+
+1. 用户明确确认，记 `confirmed_by = "user"`。
+2. `ab work` 找到程序能逐字核对的代码证据，记 `confirmed_by = "code"`。
+3. 至少两个独立会话提供不同的用户原话，记 `confirmed_by = "corroboration"`。
+4. 生命周期对账后，至少两个独立会话实际引用或主动读取同一条目，记 `confirmed_by = "adoption"`。每个会话须有非空的真实 `host` 和 `session_id`。只计未失败的 `cited=1` 或 `path='get'`。
+
+模型置信度与模型间一致意见不构成转正证据。实盘采纳的准入见 §9.4。
 
 禁止建立批量记忆审批后台作为正常闭环。**Unreconciled 集合（§9.4.4）与 Ephemeral 证据（§9.5）都不得做成常驻待办列表**：它们在检索自然命中时带 `unreconciled`/`ephemeral` 标记进入 Memory Card，由主 Agent 自然决定问不问；系统**不**另设"当前任务是否确实依赖"的判断步骤（那本身是 §9.4.3 不信任的模型判断）；总量由 doctor 报告（§14.3）。§9.4 的 Corroboration Count 之所以不违反本条，是因为计数在后台自行排队、不向 Human 呈现列表，只在达到门槛时才可能触发一次询问。进入 stable Policy View 的高影响 Proposal 必须经过独立证据、明确用户 directive 或另行冻结的高影响校准策略；不得仅凭单模型高 confidence 发布。
 
@@ -975,8 +975,8 @@ Proposal 被 accepted 只表示它可以进入当前 proposition read model，�
 **决定（方案 B）**
 
 - `state` 只表示还在不在用：`active | archived | superseded`。去掉 `candidate`。
-- 可信程度单独看：`trustOf(p)` 返回 `user | code | corroboration | unconfirmed`，由 `confirmed` / `confirmed_by` 推出，不另存字段。看板的"用户确认 / 代码核验 / 跨会话印证 / 未确认"四类就是它。
-- 转正只有原来三条路（§8.4、§9.4 不变）：用户 `ab confirm` 或 `ab correct --confirmed`；`ab work --sweep` 按代码核验；跨会话印证。审稿不再是转正的路。
+- `trustOf(p)` 从 `confirmed` 和 `confirmed_by` 推出 `user | code | corroboration | adoption | unconfirmed`。看板单独显示每类来源。
+- 四条转正路径见 §8.3。`adoption` 表示至少两个带真实会话坐标的独立会话有成功的 `cited=1` 或 `path='get'`。
 - 未确认条目进每轮召回的规矩不变（§21 2026-10-14 放宽 D3）：坑、规则、决定，没有冲突、没有待确认纠正、关系已判定、与代码相符、本身不是纠正；每轮最多 1 条、标"未确认"、排在已确认之后。子代理仍按 D3 原规矩，只放有用户原话的规则或决定。
 - 搜索：有效条目全部能搜到，未确认的带"[未确认]"标记。
 
@@ -1264,7 +1264,7 @@ basis 必须是 user_directive 或 user_confirmed，并提供可定位、可逐�
 
 | 不做 | 为什么 |
 |---|---|
-| 未使用 30 天自动归档 | §10.3 LOCKED、§9.4.1 不设自动过期；引用数据才一周。等 ③ 有两个月数据，用户想要再重开裁决 |
+| 未使用 30 天自动归档 | 当时未授权。2026-11-30 授权的抽取草稿归档条件见 §10.3。 |
 | 按 `phase` / `findable` 丢弃或清理 | 见 ② |
 | 用产量下降当上线条件 | 把有用的一起删也能达标 |
 | 恢复候选区或常驻审稿 | §8.8 刚因"没人审、卡死、搜不到"去掉；常驻审稿等于 §10.3 的 archive recommendation |
@@ -1373,7 +1373,7 @@ basis 必须是 user_directive 或 user_confirmed，并提供可定位、可逐�
 
 **结论**：`ab brief` 末尾加一行到期清单摘要 `到期未复审 N 条（最老超期 D 天）：ab review 看清单，ab confirm 留用，ab review --archive 归档。`，只统计本次 brief 范围（全局 + 当前项目）内、未确认、过有效天数没被注入的条目。没有到期条目不加。跟冲突提醒同级进固定预算。
 
-**实现**：复用 `expiry.ts` 的 `reviewList`，按 brief 范围过滤（全局 + 当前项目），取条数和最老超期天数。不调模型、不改状态机、不动 `ab review` 人工路径。
+**实现**：复用 `expiry.ts` 的 `reviewList`，按 brief 范围过滤（全局 + 当前项目），取条数和最老超期天数。`ab review` 仍走人工路径。自动归档条件见 §10.3。
 
 #### 8.14.1 验收
 
@@ -1390,12 +1390,13 @@ basis 必须是 user_directive 或 user_confirmed，并提供可定位、可逐�
 1. **`ab inbox` 只读清单**（`src/inbox.ts`、`src/cli.ts`）：支持 `ab inbox [项目名] [--all] [--kind stale|correction|synth|review|conflict] [--limit <n>] [--json]`。严格只收集 5 类高信号「真正待用户拍板」项（排除普通未确认 `extract`/`manual` 条目）：
    - `stale`（已确认但与代码不符、`staleWarning`）；
    - `correction`（有效条目 `pending_corrections` 指向的未确认有效非退场纠正）；
-   - `synth`（`ab synthesize` 产出的 `origin === "auto"` 未确认有效非退场决定）；
+   - `synth`（`ab synthesize` 产出的 `origin === "auto"` 未确认有效非退场决定、规则或坑）；
    - `review`（复用 `reviewList` 的到期待复审条目，`ab inbox` 用 `sourceClock()`，`ab brief` 用 `ownClock` 免读外部 transcript）；
    - `conflict`（未解决冲突对，含至少一条已确认的优先，其次最老在前；作用域过滤按任一端在范围内计入）。
    只读快照打开或按名查找已有项目，绝不调 `ensureProject`、绝不写 `events`/`inject_log`/`prop_usage`。
-2. **`ab brief` 高信号展开**：主会话（`!worker`）在 `tails` 中附加 `briefInboxBlock`（最多 `BRIEF_INBOX_MAX_ITEMS = 5` 条、总长 `<= BRIEF_INBOX_MAX_CHARS = 450`），仅展开 `stale`、`correction`、`synth`、`review` 与至少一方 `confirmed` 的 `conflict`（双未确认冲突对留在 `conflictReminder` 汇总行）；总输出仍严格遵守 `BRIEF_MAX_CHARS` 并为主规则段保留基础预算，且绝不把 inbox 条目记入 `used`/`inject_log`。
-3. **修复断链提示**：`brief.ts`（`conflictReminder`、`staleReminder`）与 `status.ts`（待办行）引导指向 `ab inbox --kind conflict` / `ab inbox --kind stale`（保留 `status.ts` 的 `与代码不符 N 条（待用户核实）：ab verify` 既有前缀）。
+2. **`ab inbox --noise`** 用只读快照列出近 30 天有至少 100 次 `brief` 注入、引用率低于 1% 的非偏好规则。
+3. **`ab brief` 高信号展开**：主会话（`!worker`）在 `tails` 中附加 `briefInboxBlock`（最多 `BRIEF_INBOX_MAX_ITEMS = 5` 条、总长 `<= BRIEF_INBOX_MAX_CHARS = 450`），仅展开 `stale`、`correction`、`synth`、`review` 与至少一方 `confirmed` 的 `conflict`（双未确认冲突对留在 `conflictReminder` 汇总行）；总输出仍严格遵守 `BRIEF_MAX_CHARS` 并为主规则段保留基础预算，且绝不把 inbox 条目记入 `used`/`inject_log`。
+4. **修复断链提示**：`brief.ts`（`conflictReminder`、`staleReminder`）与 `status.ts`（待办行）引导指向 `ab inbox --kind conflict` / `ab inbox --kind stale`（保留 `status.ts` 的 `与代码不符 N 条（待用户核实）：ab verify` 既有前缀）。
 
 ## 9. 生命周期、冲突与纠错
 
@@ -1436,9 +1437,9 @@ L2 proposition 使用不依赖正文、文件路径和 content hash 的稳定逻
 
 L1 event/record 的物理 identity 与 Physical Purge 存在硬设计门，见 §19.1。
 
-### 9.4 Corroboration 与使用成熟度（LOCKED 权限边界，参数待定；**排期在切片 4 之后**）
+### 9.4 跨会话印证与实盘采纳
 
-> **v2.4 排期**：用户的四个真实场景（§15.5）没有一个依赖使用计数排序，且"真被用上"的信号尚无可靠来源。机制文本保留，前四个切片不实现；进入实现前必须先定采用信号（候选：模型 footnote 自报引用，只信其上行），否则重蹈 abrain usage-telemetry 死数据流。
+增强排序与正式策略发布的门槛见 §19.6。生命周期已采用本节的会话级信号。
 
 #### 9.4.1 记忆没有"过期"这回事
 
@@ -1458,17 +1459,17 @@ Corroboration Count 的口径是：**在多少个不同 Session 里真正被用�
 
 `usage-telemetry.ts` 的定位说明：abrain 已经在数这个计数，但明确是"纯观测，零行为"（头注释：不做任何 demote/delete/归档）。agentbrain 将计数接到**使用成熟度**，不能把它解释为真实性或来源独立性。
 
-**它和 `confirmed_by: corroboration` 是两回事。** 后者是 §8.8 的一个可信程度：同一结论在至少两个不同会话里都有用户原话支持，就自动转正；它已经实现，不数使用次数。Corroboration Count 数的是"在多少个会话里真被用上且没被否定"，用来排使用成熟度，排期在切片 4 之后，`src/` 目前没有实现——`prop_usage` 只记"被注入"的次数，供到期复审用，不参与排序。
+`confirmed_by = "corroboration"` 记录不同会话的用户原话。`confirmed_by = "adoption"` 记录实际引用或主动读取。生命周期对账后按非空的真实 `host` 和 `session_id` 去重，只计两个及以上会话中未失败的 `cited=1` 或 `path='get'`。有冲突、关系待判定、与代码不符或涉及待确认纠正的草稿不走实盘采纳转正。
 
-#### 9.4.3 上行自动、下行显式（LOCKED）
+#### 9.4.3 使用成熟度与撤下结论（LOCKED，生命周期例外见 §10.3）
 
 | 方向 | 触发 | 是否需要 Human |
 |---|---|---|
 | +1 | Session 结束时，该 Session 内真被用上且无 Human 显式否定 | 否，全自动 |
-| 降级 | Human 表示"这条不太行" | **是，必须显式** |
+| 降级 | 用户显式调整，或机器确认条目满足 §10.3 的零采纳门槛 | 用户确认条目必须由用户调整 |
 | 撤下结论 | Human 表示"这条是错的" | **是，必须显式** |
 
-使用计数只能提高使用成熟度并影响合格候选内的排序。它不能提高证据 authority、改变 admission、把描述性知识变成规范性 Maxim，或单独获得默认注入资格。自动抬高错误记忆也会影响后续工作，因此发布不能仅靠计数；用户没有否定不等于背书。
+会话级采纳可以按 §8.3 转正条目。§10.3 规定自动调整交付层的条件。证据来源等级与高影响策略的发布门仍独立判断。
 
 **因此系统永不从对话里推断否定。** "该 Session 内未被否定"的判定方式是查该 Session 内有无 Human 的显式降级/撤下表示，**不是**让模型判断"用户刚才那句话是否在否定某条记忆"——后者既贵又不准，且失败方向恶劣：把一句技术讨论误判为否定，会静默压低一条正确的知识而用户完全看不见。这与 §9.4.2 第三条约束和 §8.3 的人机校准三模式一致。
 
@@ -1683,7 +1684,8 @@ ab confirm <id-prefix>        对 stale 条目写 override_stale
 ab synthesize <project> --spec <file>... [--diff-base <ref>] [--dry-run] [--json]   需求收口提炼（单 4）
     常量：SYNTH_MAX_CANDIDATES = 3，SYNTH_SPEC_MAX_CHARS = 24_000，SYNTH_EXISTING_MAX = 40，SYNTH_DRAFT_HINTS_MAX = 20，SYNTH_PROMPT_VERSION
     --dry-run：通过临时只读副本（store.db + -wal/-shm）或内存快照读库，零写入正式 store.db/index.db（不建 WAL、不改 mtime）
-    硬不变量：kind="decision"、confirmed=false、origin="auto"、anchor_head=HEAD（仅在有 anchors 时设置）、逐条 checkRememberBody；
+    kind 支持 decision | rule | pitfall。rule 与 pitfall 默认 on_demand=true。
+    硬不变量：confirmed=false、origin="auto"、anchor_head=HEAD（仅在有 anchors 时设置）、逐条 checkRememberBody。
              anchors 逐项经 checkAnchors 与仓库文件存在性过滤；supersedes 仅解析同项目 active（含 stale）目标；零自动 confirm/archive
     draftHints（最多 20 条）：摘要列出同项目未确认草稿与缺锚点/证据条目，只读提示不修改；--json 返回 {project, dryRun, head, diffBase, model, promptVersion, truncated, created, skipped, draftHints, vectorWarning}
 ```
@@ -1750,7 +1752,7 @@ work_meta: "verify_scan_day:<project>" → "YYYY-MM-DD"
 
 非 Purge 的终态应可追溯、尽量可逆。
 
-**usage 信号的不对称授权（LOCKED）**：usage 可以单独驱动**使用成熟度上行**（权限限制见 §9.4），不能单独驱动**下行**。任何降级、语义遗忘或撤下结论都必须有 Human 的显式表示；disuse 本身永不构成删除长期 Decision、Maxim 或 Preference 的理由。该限制不阻止由显式 Purge 引起的传递依赖失效（§10.2.3）。
+**2026-11-30 用户授权修订本节原 LOCKED 条款。** 生命周期按 §10.3 自动调整机器确认条目的交付层，并归档满足条件的未确认抽取草稿。已确认条目的撤下与归档需要用户显式操作。用户确认条目保持其交付层，除非用户显式调整。
 
 ### 10.2 Physical Purge 边界
 
@@ -1802,25 +1804,18 @@ Purge 只能由可信 Human/operator 的显式控制路径发起；普通 transc
 
 P1 验收包含 A→B→C 跨项目依赖、A+C→B 多来源、rescope、Purge 中途 crash、并发发布、迟到 capture、import manifest 重放、受控备份残留，以及删除 L2/L3 后全量重建。共同断言：旧派生结果不得服务，已清除正文不得从任何受控面恢复，无关独立内容仍可用。
 
-### 10.3 自治遗忘出 v2 范围（LOCKED）
+### 10.3 四层生命周期（2026-11-30 用户授权修订原 LOCKED 条款）
 
-v2 必须有 explicit archive/reactivate、supersede/withdraw/expire、forget/purge 分离。
+这里的 L0–L3 表示记忆的交付层。存储的事件、投影与索引见 §12.2。
 
-以下能力**明确不在 v2 范围内**，不是"待裁决"：
+| 层 | 准入与自动动作 |
+|---|---|
+| L0 红线 | `redline=true`。最多 15 条有效条目。只有 `confirmed && confirmed_by === "user"` 可标为红线。红线豁免自动降级和归档。 |
+| L1 常驻 | 已确认且未标为红线或按需。只在 `cite=on` 时按零采纳降级。近 30 天至少 25 次成功 `brief` 注入且零采纳，或满 60 天、近 60 天至少 5 次成功注入且零采纳，符合其一即可设为 `on_demand=true`。用户确认条目豁免自动降级。 |
+| L2 按需 | 已确认且 `on_demand=true`。检索可见。单会话代码核验转正且未获采纳的条目按代码核验入层规则进入 L2。 |
+| L3 草稿 | 未确认条目可按 §8.3 转正。满 14 天且无成功注入、无采纳的 `extract` 草稿自动追加 `archive(reason="expired")`。有跨会话印证、代码证据或正在纠正已确认条目的草稿保留。 |
 
-- 自动 archive executor；
-- 自动 decay / demote；
-- 自动 reactivate；
-- 通用去自回声分析平台（发布门的来源血缘检查仍属 §9.4.6 必需合同）；
-- resurrection-rate、kind-distribution 监控；
-- archive recommendation；
-- outcome 驱动 prompt/policy evolution。
-
-理由是 abrain 作者自己的选择：ADR 0031 声称"2026-07-23 起正式全量生产"，而本机现役 `memory.forgetting.executorRealApplyEnabled` 已回退为 `false`，`_comment` 明写 "Real forgetting remains disabled"——**写这套自治执行器的人在自己机器上没有武装它**。它同时贡献 §2.2 所列 17 个双写门中的 3 个（`demoteShadow` / `decayShadow` / `executorRealApplyEnabled`）。在 §2.1 的所有权动机下，"原作者不敢开的代码"是最不该继承的一类。
-
-v2 保留的**唯一** usage 相关机制是 §9.4 的 Corroboration Count，它与自治遗忘的关键差别是方向：只上行，不下行（§10.1）。
-
-与 §15.5 判据一的张力必须在 [#15](https://github.com/josheee1117/agentbrain/issues/15) 逐条验证：若 abrain 现役 P0 场景中有任何一条实际依赖自治遗忘，本条构成场景回退，需要重新裁决。按上述旗标状态，当前判断为不构成。
+`ab work --sweep` 与正式运行的 `ab lifecycle` 先回读会话引用，再做生命周期裁决。`ab lifecycle --dry-run` 使用已有遥测预览。自动恢复、通用自治遗忘执行器和自动撤下已确认条目仍在 v2 范围之外。
 
 ---
 
@@ -2219,12 +2214,11 @@ recall_runs(ts, host, session_id, project_id, outcome, n_hits, ms)
 
 #### 11.8.7 与 LOCKED 规则的关系
 
-- **§9.4.2 计数口径 / §9.4 排期**：注入计数**只做展示**，不接使用成熟度、不影响排序和转正；单位以"会话数"为主，与 §9.4.2 一致。
-- **§10.1 usage 不对称授权**：调优清单只给建议，"从未注入"不触发任何归档。
+- **§9.4.2**：注入本身只表示交付。实盘采纳转正需要至少两个带真实非空会话坐标的独立会话，每个会话有未失败的 `cited=1` 或 `path='get'`。
+- **§10.1**：引用对账先于生命周期裁决。零采纳只按 §10.3 的门槛和保护条件影响交付层。
 - **§13 安全隐私**：分享模式见 11.8.6；普通模式维持 0600、本地文件、无外部资源。
 - **§2.2 配置预算**：不加配置键；保留天数、过期阈值写死，分享相关用命令行参数。
 - **§5.1 L1 append-only**：注入记录不进 L1。
-- 暂未发现直接冲突。张力：11.8.9 改动注入块（§11.3 合同的渲染），要用户确认后才算数；引用数据只做展示，若将来想拿它驱动 §9.4 的使用成熟度，必须按 §9.4.2 只信"写了"、按会话计、另行裁决。
 
 #### 11.8.9 "用上"的测法：注入块里让模型标引用（**CANDIDATE，改 §11.3 渲染，待用户确认**）
 
@@ -2300,7 +2294,7 @@ ab-used: 调 pi/codex 测试用临时库 (7f3c2a1b)；含全局软链的目录�
 <!-- agentbrain:begin managed v1（由 ab setup 维护，勿手改；ab setup --remove-notes 可删除） -->
 ## 记忆（agentbrain）
 
-- 记忆在本机 agentbrain 库（`~/.agentbrain/`）。按范围分全局和项目（项目即 pm 的 `repos/<项目>.md`），按种类分规则、决定、坑、事实；用户的干活偏好每轮常驻注入（`<agentbrain-prefs>`）。
+- 记忆在本机 agentbrain 库（`~/.agentbrain/`）。按范围分全局和项目（项目即 pm 的 `repos/<项目>.md`），按种类分规则、决定、坑、事实。用户的干活偏好在会话首轮注入（`<agentbrain-prefs>`）。
 - 怎么用：开工先跑 `ab brief`（子代理跑 `ab brief --worker`）；每轮相关记忆自动注入（`<agentbrain-recall>`）；要查用 `ab search <关键词>`、`ab get <id>`。与现场证据冲突时信现场。
 - 干活时不写记忆：后台会从会话里自动抽取，直接生效并标未确认；审稿是可选的手动操作。只有用户明确要你记某件事时，才用 `ab remember --confirmed`（参数见 `ab --help`）。
 - `<agentbrain-recall>` 里每条前面的 `[8 位 id]` 是它的编号。回答若实际依据了其中某条，在回复最后单独一行写：`ab-used: 简短标题 (id)`，多条用；分隔，例如 `ab-used: 调 pi/codex 测试用临时库 (7f3c2a1b)`。没用上就不写，不要为了写而硬套。
@@ -2384,21 +2378,13 @@ box 上 `/workspace/agentbrain-review/viewer/`：`overview.png`、`graph.png`、
 
 #### 11.9.3 方案
 
-**每轮钩子注入什么**
+**钩子交付**
 
-1. 常驻偏好：不变（用户 2026-10-28 已定）。
-2. **不再按本轮提问自动检索、注入记忆**。召回代码保留，下面 A 组评测要用。
-3. 一句提醒，查不查由模型定：
+每个会话首轮发一次 `<agentbrain-prefs>`。`cite=on` 时首轮发一次 `CITE_INSTRUCTION`。已有会话记录或转写中的宿主注入、有效助手回复可以判定首轮已过。转写尚未落盘时用当前提问回退判定是否为子代理。Claude 的合成报错行不算有效助手回复。
 
-```
-<agentbrain-recall>
-要不要查历史记忆由你判断：涉及以前的决定、陌生模块或可能踩过的坑时，先 ab search；上下文已经够了就不用查。
-</agentbrain-recall>
-```
+第 2 轮起用目标低于 2.5 ms 的内存 BM25 条件触发器。窄域高区分词命中时只给短 id 和 `ab get` 指令，常规提问静默。完整检索由 `ab search` 和手动 `ab recall` 提供。
 
-4. 显示开关打开时，再加一句报告要求（见下）。这句不再依赖召回命中，每轮都有。
-
-开工的 `ab brief` 不变（用户 2026-10-28 已定）。
+会话开工用 `ab brief`。
 
 **用户看到什么（显示开关打开时）**
 
@@ -2416,16 +2402,16 @@ box 上 `/workspace/agentbrain-review/viewer/`：`overview.png`、`graph.png`、
 
 - 范围包括常驻偏好、brief、模型自己查到的和前几轮已经拿到的记忆，不只是本轮刚查到的。
 - 只有真正影响了结论或做法的才写；看过、提到、驳斥过的不算。
-- 因为规定开关打开时每轮都有这一行，**缺了这一行本身就说明"模型没报告"**，不会再和"没用记忆"混在一起。第一版不另做宿主侧的漏报提示。
+- 开关开启时，首轮要求模型在后续最终回答中继续报告。缺少这一行的有效回答记为未报告。
 - 程序只认括号里的 8 位 id，标题是给人看的（沿用 §11.8.9）。旧的 `ab-used:` 行继续能解析。
 
 显示开关关闭：不加报告要求，回答末尾什么也不加。
 
 **记录什么**
 
-1. **交付记录**（程序知道，不需要模型配合；开关开不开都记）：`ab brief` / `ab search` / `ab get` 在命令里按 `src/host.ts` 的会话环境变量，把实际返回的 id 写进 `inject_log`（`path` 记 brief/search/get，带宿主和会话）。拿不到会话编号就记成"无法归属"，不猜。常驻偏好不逐次记（`prop_usage` 已有累计），核对时把当前的常驻偏好 id 算作已交付。
+1. **交付记录**：`brief`、`search`、`get` 和首轮偏好把实际交付的 id 写入 `inject_log`。有宿主和会话坐标时按会话核对。`recall_runs.cite=1` 只记录实际发出引用指令的请求。
 2. **采用报告**（模型自报；只有开关打开时才有）：按轮记一条，状态分三种：采用（带 id）、明确未用、未报告。id 必须在本会话之前交付过，或者是常驻偏好；对不上的记"无法核对"，保留下来，不再一律当成编造丢掉。
-3. **扫描时机**：引用扫描除了 `ab view`，也在 `ab work --sweep`（launchd 每 30 分钟）里跑；要扫的会话从"有召回注入"放宽到"有任何交付记录或登记过的会话"。看板显示最后一次扫描的时间。
+3. **扫描时机**：`ab view` 扫描引用。`ab work --sweep` 和正式运行的 `ab lifecycle` 在裁决前扫描引用。
 4. 统计口径：报告率（每轮有没有那一行）、采用率、主动查询率分开算。不再拿"命中轮里有没有 `ab-used`"代表"用没用上"。
 
 **Pi 状态栏**
@@ -2489,9 +2475,9 @@ box 上 `/workspace/agentbrain-review/viewer/`：`overview.png`、`graph.png`、
 
 - 带场景的规则**不进通用全局段 / 项目段**，原来被挤掉的规则回来。
 - 场景只来自 `--scene <s>[,<s>]` 参数（不读环境变量：环境变量跟进程走，`send` 换任务和嵌套启动都会带错场景）。
-- **先定范围再筛场景**：项目目录（或显式项目名）取全局 + 本项目的规则；pm 目录和未登记目录只取全局。`--worker` 时全局规则要求 `for_workers`，本项目规则不要求（项目记忆本来不能带 `--for-workers`）。
-- 有场景时多一段「场景规则（<场景>）：」，收范围内 `scenes` 与之相交且非 `on_demand` 的已确认规则，按专属性优先（`scenes.length` 升序，同专属性再按 `seq` 倒序）最多取 `BRIEF_SCENE_MAX_RULES = 8` 条（预算 `BRIEF_SCENE_MAX_CHARS = 3000`），后附该场景的按需检索触发器 `SCENE_TRIGGERS`；放不下的计入提示 `ab search --scene <场景>`。整个 brief 的上限为 `BRIEF_MAX_CHARS + BRIEF_SCENE_MAX_CHARS`，各段先按自己的预算整条取舍，末尾硬截断只作兜底；`markUsed` / `inject_log` 记的必须是最终实际输出的 id。
-- 没有场景时只多一行索引（用同一范围计数）：`场景规则：设计 N / 开发 N / review N 条；进入该场景先 ab search --scene <场景>`（N 为 0 的场景不列；一条都没有时整行不出）。
+- **先定范围再筛场景**：项目目录或显式项目名加载全局和本项目规则。pm 主仓默认也加载自身的规则和坑，并显示各项目概况。未登记目录只加载全局。`--worker` 只加载标有 `for_workers` 的全局规则，并加载本项目规则。
+- 有场景时多一段「场景规则（<场景>）：」，收范围内 `scenes` 与之相交且非 `on_demand` 的已确认规则，按专属性优先（`scenes.length` 升序，同专属性再按 `seq` 倒序）最多取 `BRIEF_SCENE_MAX_RULES = 8` 条（预算 `BRIEF_SCENE_MAX_CHARS = 3000`），后附按需检索触发器，优先用当前范围内该场景的 `on_demand` 条目动态生成，无匹配时用 `SCENE_TRIGGERS`；放不下的计入提示 `ab search --scene <场景>`。整个 brief 的上限为 `BRIEF_MAX_CHARS + BRIEF_SCENE_MAX_CHARS`，各段先按自己的预算整条取舍，末尾硬截断只作兜底；`markUsed` / `inject_log` 记的必须是最终实际输出的 id。
+- 没有场景时只多一行索引（用同一范围计数）：`场景规则：设计 N / 开发 N / review N / 测试 N 条；进入该场景先 ab search --scene <场景>`（N 为 0 的场景不列；一条都没有时整行不出）。
 - 头标签带上场景，便于核对：`<agentbrain project="x" worker scene="code">`。
 
 **search**：`ab search --scene <s>` 列出范围内该场景的全部规则（全文，按 seq 倒序，直接遍历投影，不走混合检索），照常记交付。`--scene` 不和关键词同用（同用报错）：混合检索两条通道都先截断再融合，事后过滤会漏（review 第 3 条）；场景内条目少，全列即可。
@@ -2512,7 +2498,7 @@ box 上 `/workspace/agentbrain-review/viewer/`：`overview.png`、`graph.png`、
 #### 11.10.3 不做
 
 - 不在每轮钩子里按提问猜场景自动注入（§11.9 刚去掉自动召回；先看派活这条路的效果）。
-- 不做通用自由标签。场景是封闭的三值，派活类别到场景的映射写在 `herdr-dispatch` 一处。
+- 场景限定为 `design`、`code`、`review`、`test`。
 - 不改导入的 data-asset 原条目；它们去留另行决定。
 
 #### 11.10.4 验收
@@ -3268,7 +3254,7 @@ Prototype 裁决 daemon、短命 worker、进程内 worker、RPC 或混合；不
 - **主题清单的维护形态**（§9.4.4）：如何合并近义主题格，由谁触发。
 - **三层判断链的模型分配**（§9.4.5）：第 1、2 层各用什么档位的模型。链的形状是 LOCKED，模型选择不是。
 
-**切片 3 关闭的部分（2026-10-12）**：第 1 层模型由用户选定为 DashScope `qwen-plus`（2026-10-12 11:42，用户直接选择，未用评测定；写在 `~/.agentbrain/extract.json`）；跨会话印证的门槛为至少 2 个不同会话的用户原话（代码常量，见 §21）；自动沉淀提议的过期为 90 天（代码常量）。两级使用门槛、采用信号、主题清单仍未定。
+切片 3 已投产。抽取模型的初次选型见 §21。跨会话印证与实盘采纳的门槛见 §9.4，草稿归档期限见 §10.3。两级排序门槛与主题清单仍待定。
 
 ### 19.7 Retrieval Default Profile
 
@@ -3324,7 +3310,7 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 ## 20. 明确 Out of Scope
 
 - 由本文自动授权生产实现；
-- v2 正式支持 dsh、Memory Proxy，或 Pi、Claude Code、Codex、opencode 之外的宿主；以 wire 逆向方式接入任何宿主（opencode 的公开插件接入于 2026-10-20 获授权，见 §7.5）；
+- 支持 dsh、Memory Proxy 或五个正式宿主之外的宿主。通过逆向私有协议接入宿主。
 - 接管 pm 的仓库档案、计划、跨仓库调度等非记忆职责（记忆核心成熟后再议，§2.1）；
 - 多用户团队服务、服务端认证、租户 ACL；
 - 完整个人生活 Persona/数字孪生；
@@ -3342,6 +3328,8 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 ---
 
 ## 21. 修订记录
+
+- 2026-11-30 用户授权修订 §10.1 与 §10.3 的原 LOCKED 条款。保留 14 天未用抽取草稿归档与机器确认条目的按需降级。巡检先核对引用，零采纳降级要求 `cite=on` 并保护用户确认条目，L0 也要求用户确认。同步五宿主投产、第四条转正路径和 CLI 合同。钩子在转写未落盘时也交付首轮偏好，后续轮次只发条件命中的线索。
 
 - 2026-11-28 源头降噪、关系演进、条件触发与四层自动生命周期闭环（用户基于 4 组对照实验与回放拍板）：① 抽取源头四分流（`extract.ts` `E2`）：收紧 `guidance` 仅限跨全栈协作/安全偏好，解析 `suggested_scenes` 与 `tier="core"|"on_demand"` 写入 `RememberBody`；② 关系判定演进（`relate.ts` + `l2.ts` `R2`）：输入附带日期与触发条件，新增 `supersedes` 关系，对同项目未确认抽取草稿自动标 `superseded_draft`，对已确认条目标 `pending_corrections`，消除演进误报冲突，同时默认 `ab inbox` 屏蔽双未确认抽取草稿互撞噪音；③ 取消 `ab recall --hook` 每轮固定泛化提醒噪音，改为 `<2.5ms` 纯内存 BM25 长度归一化条件触发器（命中窄域高区分词才给 `[shortId]` 线索，常规对话静默，`cite=on` 保留报告指令），`brief` 按需触发器优先由库内当前场景 `on_demand` 条目实时生成；④ `ab synthesize` 扩支持 `decision | rule | pitfall`（`rule`/`pitfall` 默认归入 `on_demand` 温层）；⑤ 新增 `src/lifecycle.ts`、`ab lifecycle [--dry-run] [--json]` 与 `ab tag --redline | --no-redline`（L0 安全红线上限 15 条、永久豁免降级归档；跨会话印证与多会话实盘采纳 `adoption` 自动转正；近 30 天 `brief` 注入 ≥25 且零采纳条目自动降入 `on_demand`；满 14 天零采纳抽取草稿自动 `archive(reason="expired")`），随 `ab work --sweep` 运行。`SCHEMA_VERSION = 1` 不变。
 

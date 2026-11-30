@@ -462,12 +462,19 @@ test("四层生命周期（L0-L3）与 inbox 收敛：红线豁免与 15 条上�
     });
     s.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: codeVerified, body: { outcome: "verified", head: "abcdef1", refs: [], model: "v" } }], () => {});
 
-    // 5. 高注入零引用 L1 规则（近 30 天 brief 注入 30 次且 0 采纳 -> 应降级为 on_demand）
-    const noisyL1 = s.remember(null, "s", false, {
-      kind: "rule",
-      text: "高频注入但从不生效的噪音规则",
-      confirmed: true,
-      source: SRC,
+    const noisyL1 = s.remember(pid, null, false, {
+      kind: "rule", text: "高频注入的机器确认规则", confirmed: false, guidance: true, source: SRC,
+    });
+    s.lifecycle("confirm", noisyL1, null, { by: "corroboration" });
+    const userRule = s.remember(pid, null, false, {
+      kind: "rule", text: "用户确认的常驻规则", confirmed: true, source: SRC,
+    });
+    const anonymous = s.remember(pid, null, false, {
+      kind: "rule", text: "只有无会话坐标的读取", confirmed: false, source: SRC,
+    });
+    const deliveredDraft = s.remember(pid, null, false, {
+      kind: "pitfall", text: "已有交付的旧抽取草稿", confirmed: false, origin: "extract",
+      said_at: new Date(now.getTime() - 15 * dayMs).toISOString(), source: SRC,
     });
 
     // 6. 15 天零采纳抽取草稿（应自动归档）vs 7 天新草稿（应保留）vs 15 天收口提炼决定（应保留）
@@ -514,9 +521,14 @@ test("四层生命周期（L0-L3）与 inbox 收敛：红线豁免与 15 条上�
     for (let i = 0; i < 30; i++) {
       ins.run(recentTs, "pi", `b-${i}`, redIds[0], "brief", 0);
       ins.run(recentTs, "pi", `b-${i}`, noisyL1, "brief", 0);
+      ins.run(recentTs, "pi", `b-${i}`, userRule, "brief", 0);
     }
     ins.run(recentTs, "pi", "ad-1", adoptCand, "get", 0);
     ins.run(recentTs, "claude", "ad-2", adoptCand, "search", 1);
+    ins.run(recentTs, "pi", null, anonymous, "get", 0);
+    ins.run(recentTs, "pi", null, anonymous, "get", 0);
+    ins.run(recentTs, "pi", "", anonymous, "get", 0);
+    ins.run(recentTs, "pi", "ad-1", deliveredDraft, "recall", 0);
 
     // 验证默认 inbox 屏蔽双 extract 草稿冲突，仅剩收口提炼决定 1 条
     const inboxDefault = collectInbox(s, { cwd: sb.alpha, now });
@@ -532,6 +544,11 @@ test("四层生命周期（L0-L3）与 inbox 收敛：红线豁免与 15 条上�
     const tag16 = sb.runCli("tag", extraRule.slice(0, 8), "--redline");
     assert.notEqual(tag16.status, 0, "超出 15 条红线上限应报错退出");
     assert.match(tag16.stderr, /上限为 15 条/);
+    for (const id of [anonymous, noisyL1]) {
+      const rejected = sb.runCli("tag", id.slice(0, 8), "--redline");
+      assert.notEqual(rejected.status, 0);
+      assert.match(rejected.stderr, /必须先由用户本人确认/);
+    }
 
     // CLI 验证 ab lifecycle --dry-run --json 零写库
     const dbPath = join(sb.abHome, "store.db");
@@ -542,7 +559,10 @@ test("四层生命周期（L0-L3）与 inbox 收敛：红线豁免与 15 条上�
     assert.equal(statSync(dbPath).mtimeMs, mtimeBefore);
     assert.equal(existsSync(`${dbPath}-wal`), walBefore);
 
-    // 执行生命周期流转（固定 now）
+    const disabled = new Store(join(sb.abHome, "store.db"), join(sb.abHome, "index.db"));
+    assert.deepEqual(runLifecyclePass(disabled, { now, dryRun: true }).demotedToOnDemand, []);
+    disabled.close();
+    assert.equal(sb.runCli("setup", "--cite", "on").status, 0);
     const verifyStore = new Store(join(sb.abHome, "store.db"), join(sb.abHome, "index.db"));
     const rep = runLifecyclePass(verifyStore, { now });
     assert.equal(rep.redlineCount, REDLINE_MAX);
@@ -559,7 +579,10 @@ test("四层生命周期（L0-L3）与 inbox 收敛：红线豁免与 15 条上�
     assert.equal(afterProps.get(corrCand)?.confirmed_by, "corroboration");
     assert.equal(afterProps.get(adoptCand)?.confirmed_by, "adoption");
     assert.equal(afterProps.get(codeVerified)?.on_demand, true);
-    assert.equal(afterProps.get(noisyL1)?.on_demand, true);
+    assert.equal(afterProps.get(noisyL1)?.on_demand, true, "项目规则的无效 guidance 标签不能阻止降级");
+    assert.equal(afterProps.get(userRule)?.on_demand, false);
+    assert.equal(afterProps.get(anonymous)?.confirmed, false);
+    assert.equal(afterProps.get(deliveredDraft)?.state, "active");
     assert.equal(afterProps.get(oldExtractDraft)?.state, "archived");
     assert.equal(afterProps.get(oldExtractDraft)?.expired, true);
     assert.equal(afterProps.get(freshExtractDraft)?.state, "active");
@@ -574,4 +597,36 @@ test("四层生命周期（L0-L3）与 inbox 收敛：红线豁免与 15 条上�
     else process.env.AB_REGISTRY = prevReg;
     sb.cleanup();
   }
+});
+
+for (const args of [["work", "--sweep"], ["lifecycle", "--json"]]) test(args.join(" ") + " 在生命周期裁决前核对会话引用", (t) => {
+  const sb = makeSandbox();
+  t.after(sb.cleanup);
+  const root = join(sb.dir, ".claude/projects/fixtures");
+  mkdirSync(root, { recursive: true });
+  const transcript = join(root, "used.jsonl");
+  const dbPath = join(sb.abHome, "store.db");
+  const indexPath = join(sb.abHome, "index.db");
+  const s = new Store(dbPath, indexPath);
+  const pid = s.ensureProject("alpha");
+  const text = "复盘先核对引用再裁决";
+  const id = s.remember(pid, null, false, { kind: "rule", text, confirmed: false, source: SRC });
+  s.lifecycle("confirm", id, null, { by: "corroboration" });
+  const insert = s.workDb.prepare("INSERT INTO inject_log(ts,host,session_id,transcript,prop_id,path) VALUES(?,?,?,?,?,'brief')");
+  const date = (ms: number) => new Date(Date.now() - ms).toISOString();
+  for (let i = 0; i < 30; i++) insert.run(date(60_000), "claude", "used", transcript, id);
+  s.close();
+  writeFileSync(transcript, [
+    { type: "user", uuid: "u1", timestamp: date(61_000), message: { role: "user", content: "继续" } },
+    { type: "assistant", uuid: "a1", timestamp: date(50_000), message: { role: "assistant", content: "收到\n记忆：" + text + " (" + id.slice(0, 8) + ")", stop_reason: "end_turn" } },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  assert.equal(sb.runCli("setup", "--cite", "on").status, 0);
+  const r = sb.runCli(...args);
+  assert.equal(r.status, 0, r.stderr);
+  const checked = new Store(dbPath, indexPath);
+  try {
+    assert.equal(checked.workDb.prepare("SELECT count(*) AS n FROM inject_log WHERE prop_id=? AND cited=1").get(id)?.n, 1);
+    assert.equal(checked.project().props.get(id)?.on_demand, false);
+  } finally { checked.close(); }
+  t.diagnostic(r.stdout.trim());
 });

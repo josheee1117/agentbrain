@@ -3,7 +3,7 @@
  * 会话坐标由 `ab capture` 登记；本文件切窗口 → 去噪 → 脱敏 → 抽取 → 校验 → 近邻复查 → 准入 → 一个事务写 L1。
  * 另做三件定期事：按代码核验未确认的坑/事实、跨会话印证、过期提议归档。
  */
-import { prune as pruneTelemetry, stripAbUsed } from "./telemetry.ts";
+import { prune as pruneTelemetry, refreshCitations, stripAbUsed } from "./telemetry.ts";
 import { runLifecyclePass, type LifecycleReport } from "./lifecycle.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { closeSync, existsSync, mkdirSync, writeFileSync, readdirSync, readFileSync, readSync, realpathSync, statSync, type Dirent } from "node:fs";
@@ -1518,7 +1518,9 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions): Promise<WorkRe
         }
       }
       await verifyPass(deps, report, holder);
-      report.lifecycle = runLifecyclePass(deps.store, { now: deps.now(), dryRun: false });
+      const now = deps.now();
+      refreshCitations(deps.store, now);
+      report.lifecycle = runLifecyclePass(deps.store, { now });
       intake.prune(db, deps.now());
       pruneTopicMarks(db, deps.now());
     }

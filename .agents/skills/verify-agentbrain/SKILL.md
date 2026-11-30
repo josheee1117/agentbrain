@@ -28,7 +28,8 @@ A fully isolated HOME hides the keychain. The local embedding server in `verify.
 - `cli-brief`: `brief` before and after confirm, plus `brief --worker` (asserts unconfirmed text stays out until confirm)
 - `cli-inbox-*`: `inbox` / `--json` / `--kind` / `--limit` / `--noise` 5 类高信号清单、高注入低引用规则扫描与主会话 `brief` 前 5 条高信号展开、只读零写库（`events`/`inject_log`/`prop_usage` 零增量）。见 [features/inbox.md](features/inbox.md)。
 - `cli-scene` & `truth-jit-unit`: 四场景（`design|code|test|review`）、专属性优先 `≤8` 条场景路由 + 按需触发器、`ab tag --on-demand`、`ab relate <id1> <id2> --coexist|--refines` 解除误报冲突。
-- `cli-recall-hook`: `recall --hook` via stdin JSON。`cli-agy-worker` 跑 Pi、agy 的共用首轮矩阵和真实 CLI，断言截断路径先规范、身份待定不注主会话偏好；全局规则仍由 `brief --worker` 提供。常驻偏好开关用隔离 agy 完整首轮验证。`cli-agy-session-state` 用真实 CLI 比较 `want_session_state` 的输出差异，覆盖 worker 三态、SYSTEM_MESSAGE 中的 brief、262KB 读头、截断路径规范化，以及三处环境坐标与 `brief` / `recall` 日志对齐。
+- `cli-recall-hook` 与 `cli-recall-first-turn` 驱动真实 `recall --hook`。先传尚未创建的 Pi、Claude 转写路径并核对首轮偏好与引用说明，再写入转写并核对后续空上下文和 `recall_runs.cite=0`。同组覆盖超长首轮和 Claude 合成错误。`cli-agy-worker` 与 `cli-agy-session-state` 覆盖截断路径规范化、身份待定时的提问回退、brief 三态和头尾读取。见 [features/recall-hook.md](features/recall-hook.md)。
+- `cli-brief-pm` 核对 `pm` 主仓的自身规则、场景规则、按需触发器和各项目概况。`cli-citations-before-lifecycle` 运行 `ab work --sweep` 和 `ab lifecycle --json`，回读引用与规则投影。
 - `cli-opencode`: opencode SQLite session capture (`capture --hook --host opencode`) and `work --dry-run`
 - `cli-agy-cli`: agy session capture from the truncated `transcript.jsonl` path in an isolated `~/.gemini/antigravity-cli`; reads `capture_sessions.transcript` back as `transcript_full.jsonl`, then `work --session … --dry-run` (待处理窗口 1) and `status` (`agy CLI: 日志 1（可抽 1），已登记 1，只靠 sweep`).
 - `cli-agy-ide`: the same drive under `~/.gemini/antigravity` with a `conversation_summaries.db` row; asserts the hook registers the IDE root's full log, the dry-run window, and `status` showing `agy IDE:` with 日志 1、可抽 1、已登记 1.
@@ -48,6 +49,9 @@ A fully isolated HOME hides the keychain. The local embedding server in `verify.
 Run all: `.agents/skills/verify-agentbrain/verify.sh run` (`--dry-run` prints the commands without running).
 
 ## Real hosts
+
+改钩子、托管块或集成脚本时，`run` 验证仓库脚本与 CLI 合同。需要证明实际宿主加载脚本或模型收到上下文时，再用 `hosts`。现有 `hosts` 会使用部分真实宿主会话目录，并只读检查正式库。任务要求全程隔离或禁止访问正式库时，记录真实宿主步骤 blocked。`hosts` 的宿主名单不含 agy。
+
 `.agents/skills/verify-agentbrain/verify.sh hosts [claude codex pi opencode]` runs `.agents/skills/verify-agentbrain/hosts.ts` against the real hosts with an isolated test store. It asserts per scenario: host exit code, `memory_reports` status / queried, `memory_report_ids` verified, plus a read-only `sqlite3` check that none of this run's session ids reached `~/.agentbrain/store.db`. Scenarios: `search-used`, `preference`, `unused`, `unreported`, `empty-search`, and (Pi only) `progress-then-model-error` via a local mock provider. Hosts that are not logged in, or that hit quota, are reported BLOCKED rather than FAIL. Evidence: `~/.cache/verify-evidence/agentbrain/<timestamp>-hosts/`. Details and gotchas in [features/hosts.md](features/hosts.md).
 
 ## Real hosts, one full round

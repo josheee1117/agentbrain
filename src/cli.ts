@@ -27,7 +27,7 @@ import { loadSpecs, synthesizeProject } from "./synthesize.ts";
 import * as intake from "./intake.ts";
 import { buildViewData, renderHtml } from "./view.ts";
 import { applyNotes, type NoteAction } from "./notes.ts";
-import { citeEnabled, setCite, logInjections, logQuery, modelOf, recordRecall, scanSession, sessionsToScan, withCiteInstruction, CITE_INSTRUCTION, type Ctx as TelemetryCtx } from "./telemetry.ts";
+import { citeEnabled, setCite, logInjections, logQuery, recordRecall, refreshCitations, withCiteInstruction, CITE_INSTRUCTION, type Ctx as TelemetryCtx } from "./telemetry.ts";
 import { brief, BriefError } from "./brief.ts";
 import { collectInbox, collectNoiseRules, formatInboxText, formatNoiseText, INBOX_DEFAULT_LIMIT, INBOX_KINDS, type InboxKind } from "./inbox.ts";
 import { countActiveRedlines, formatLifecycleReport, REDLINE_MAX, runLifecyclePass } from "./lifecycle.ts";
@@ -35,7 +35,7 @@ import { conditionalTriggerHint, guidanceBlock, recall } from "./recall.ts";
 import { MainSaid, userQuoteHashes, workerQuoteAudit } from "./audit.ts";
 import { sha256 } from "./extract.ts";
 import { sanitize } from "./sanitize.ts";
-import { cleanTranscript, hasBriefInjected, hasSessionSeeded, isWorkerTranscript, workerIdentity } from "./transcript.ts";
+import { cleanTranscript, hasBriefInjected, hasSessionSeeded, isWorkerPrompt, isWorkerTranscript, workerIdentity } from "./transcript.ts";
 import { opencodeId, opencodeSession } from "./opencode.ts";
 import { agyLocate, agySessionId } from "./agy.ts";
 import { applyActions, candidateInput, connectPanel, loadReport, planAll, runPanel, saveReport, undoRun, type RunReport } from "./curate.ts";
@@ -294,66 +294,8 @@ async function cmdRecall(argv: string[]): Promise<void> {
   }
   const store = open();
   try {
-    const ctx = hookRaw ? telemetryCtx(store, hookRaw, cwd) : null;
-    const worker = hookRaw ? hookRaw.worker === true ? true : workerIdentity(ctx?.transcript) : false;
-    let cite = false;
-    try {
-      cite = citeEnabled(store.workDb);
-    } catch {
-      cite = false;
-    }
-    if (values.hook) {
-      // 每轮钩子不再自动检索（§11.9.3）：斜杠命令开头的提问不注入
-      if (query.trim().startsWith("/")) {
-        if (hookRaw?.want_session_state === true) process.stdout.write(JSON.stringify({
-          hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "" },
-          agentbrain: { session: { worker, brief_present: hasBriefInjected(ctx?.transcript) } },
-        }) + "\n");
-        return;
-      }
-
-      // 1. 会话首轮偏好：只在首轮（transcript 尚无助手回复且未注入过 brief/prefs）注入一次；第 2 轮起不再每轮常驻重复
-      const seeded = hasSessionSeeded(ctx?.transcript);
-      let sessionCiteSent = false;
-      if (cite && seeded && ctx?.host && ctx?.session_id) {
-        try {
-          sessionCiteSent = !!store.workDb
-            .prepare("SELECT 1 FROM recall_runs WHERE host=? AND session_id=? AND cite=1 LIMIT 1")
-            .get(ctx.host, ctx.session_id);
-        } catch {
-          sessionCiteSent = false;
-        }
-      }
-
-      const used: string[] = [];
-      let prefs = "";
-      try {
-        if (worker !== null && !seeded) prefs = guidanceBlock(store.project().props.values(), worker, new Set(), used);
-      } catch {
-        prefs = "";
-      }
-
-      // 2. 条件触发提醒（BM25 <2.5ms）：常规提问保持静默，命中窄域高区分词才给短 ID 线索；cite 开启时仅在首轮（或开关刚打开首轮）及命中线索时附带
-      let trig = { block: "", ids: [] as string[] };
-      try {
-        trig = conditionalTriggerHint(store, query, cwd, worker ?? true, new Set(used));
-      } catch {
-        trig = { block: "", ids: [] };
-      }
-      let reminder = trig.block;
-      if (cite) {
-        if (reminder) reminder = withCiteInstruction(reminder);
-        else if (!seeded || !sessionCiteSent) reminder = `<agentbrain-recall>\n${CITE_INSTRUCTION}\n</agentbrain-recall>\n`;
-      }
-
-      const block = prefs + reminder;
-      process.stdout.write(JSON.stringify({
-        hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: block.trimEnd() },
-        ...(hookRaw?.want_session_state === true ? { agentbrain: { session: { worker, brief_present: hasBriefInjected(ctx?.transcript) } } } : {}),
-      }) + "\n");
-
-      if (ctx) telemetry(() => recordRecall(store.workDb, ctx, trig.ids.length ? "hit" : "nohit", trig.ids, performance.now() - t0, cite, new Date()));
-      if (used.length) markUsed(store, used);
+    if (hookRaw) {
+      recallHook(store, hookRaw, query, cwd, t0);
       return;
     }
 
@@ -362,14 +304,14 @@ async function cmdRecall(argv: string[]): Promise<void> {
     const stale: string[] = [];
     let recalled: string;
     try {
-      recalled = await recall(store, query, cwd, () => createEmbedder(RECALL_EMBED_TIMEOUT_MS).embedder, used, stale, undefined, worker === true);
+      recalled = await recall(store, query, cwd, () => createEmbedder(RECALL_EMBED_TIMEOUT_MS).embedder, used, stale, undefined, false);
     } catch (e) {
       throw e;
     }
     let prefs = "";
     if (!query.trim().startsWith("/")) {
       try {
-        prefs = guidanceBlock(store.project().props.values(), worker === true, new Set(used), used);
+        prefs = guidanceBlock(store.project().props.values(), false, new Set(used), used);
       } catch {
         prefs = "";
       }
@@ -390,32 +332,55 @@ async function cmdRecall(argv: string[]): Promise<void> {
   }
 }
 
-function refreshCitations(store: Store, now: Date): { sessions: number; cited: number; dropped: number; unreadable: number } {
-  const r = { sessions: 0, cited: 0, dropped: 0, unreadable: 0 };
-  const props = store.project().props;
-  const textOf = (id: string) => props.get(id)?.text ?? null;
-  const preferences = [...props.values()]
-    .filter((p) => p.state === "active" && p.confirmed && p.guidance && p.project_id === null && !p.scenes.length) // 和 guidanceBlock 同口径（§11.10）
-    .map((p) => p.id);
-  for (const s of (() => { try { return sessionsToScan(store.workDb); } catch { return []; } })()) {
-    const file = s.host === "agy"
-      ? s.transcript && allowedTranscript("agy", s.transcript, s.session_id)
-      : s.transcript ?? locateTranscript(s.host, s.session_id);
-    if (!file) {
-      r.unreadable++;
-      continue;
-    }
-    try {
-      const turns = cleanTranscript(s.host, file).turns;
-      const res = scanSession(store.workDb, s.host, s.session_id, turns, textOf, modelOf(s.host, file), now, preferences);
-      r.sessions++;
-      r.cited += res.cited;
-      r.dropped += res.dropped;
-    } catch {
-      r.unreadable++;
-    }
+function recallHook(store: Store, raw: Record<string, unknown>, query: string, cwd: string, t0: number): void {
+  const ctx = telemetryCtx(store, raw, cwd);
+  const worker = typeof raw.worker === "boolean" ? raw.worker : workerIdentity(ctx.transcript);
+  const wantState = raw.want_session_state === true;
+  if (query.trim().startsWith("/")) {
+    if (wantState) writeHookContext("", { worker, brief_present: hasBriefInjected(ctx.transcript) });
+    return;
   }
-  return r;
+
+  const seeded = hasSessionSeeded(ctx.transcript);
+  const { cite, prefsSent, citeSent } = hookDeliveryState(store, ctx);
+  const prefIds: string[] = [];
+  const isWorker = worker ?? (seeded || isWorkerPrompt(query));
+  let prefs = "";
+  if (!seeded && !prefsSent) telemetry(() => {
+    prefs = guidanceBlock(store.project().props.values(), isWorker, new Set(), prefIds);
+  });
+  let trigger = { block: "", ids: [] as string[] };
+  telemetry(() => { trigger = conditionalTriggerHint(store, query, cwd, isWorker, new Set(prefIds)); });
+  let reminder = trigger.block;
+  if (cite && !seeded && !citeSent) {
+    reminder = reminder ? withCiteInstruction(reminder) : `<agentbrain-recall>\n${CITE_INSTRUCTION}\n</agentbrain-recall>\n`;
+  }
+
+  writeHookContext((prefs + reminder).trimEnd(), wantState ? { worker, brief_present: hasBriefInjected(ctx.transcript) } : undefined);
+  // 只有钩子明确给出的会话 id 才提交偏好交付。只提供转写的查询可重复读取。
+  const deliveredPrefs = ctx.host && ctx.session_id && raw.session_id === ctx.session_id ? prefIds : [];
+  telemetry(() => recordRecall(store.workDb, ctx, trigger.ids.length ? "hit" : "nohit", trigger.ids,
+    performance.now() - t0, reminder.includes(CITE_INSTRUCTION), new Date(), deliveredPrefs));
+  if (prefIds.length) markUsed(store, prefIds);
+}
+
+function hookDeliveryState(store: Store, ctx: TelemetryCtx): { cite: boolean; prefsSent: boolean; citeSent: boolean } {
+  const state = { cite: false, prefsSent: false, citeSent: false };
+  telemetry(() => {
+    const db = store.workDb;
+    state.cite = citeEnabled(db);
+    if (!ctx.host || !ctx.session_id) return;
+    state.prefsSent = !!db.prepare("SELECT 1 FROM inject_log WHERE host=? AND session_id=? AND path='prefs' LIMIT 1").get(ctx.host, ctx.session_id);
+    state.citeSent = state.cite && !!db.prepare("SELECT 1 FROM recall_runs WHERE host=? AND session_id=? AND cite=1 LIMIT 1").get(ctx.host, ctx.session_id);
+  });
+  return state;
+}
+
+function writeHookContext(additionalContext: string, session?: { worker: boolean | null; brief_present: boolean }): void {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext },
+    ...(session ? { agentbrain: { session } } : {}),
+  }) + "\n");
 }
 
 function detectCtx(store: Store, cwd: string): TelemetryCtx {
@@ -456,7 +421,7 @@ function telemetryCtx(store: Store, raw: Record<string, unknown>, cwd: string): 
       if (!ok) continue;
       host = h;
       transcript = ok;
-      session_id = h === "opencode" ? opencodeId(given) : h === "pi" ? piSessionId(ok) : h === "agy" ? agySessionId(ok) : sid ?? codexOrClaudeId(ok);
+      session_id = h === "opencode" ? opencodeId(given) : h === "pi" ? sid ?? piSessionId(ok) : h === "agy" ? agySessionId(ok) : sid ?? codexOrClaudeId(ok);
       break;
     }
   }
@@ -1344,6 +1309,9 @@ function cmdTag(argv: string[]): void {
     }
     if (hasRedline) {
       const wantRedline = values.redline === true;
+      if (wantRedline && (!p.confirmed || p.confirmed_by !== "user")) {
+        die(`[${short(p.id)}] 必须先由用户本人确认，才能标为安全红线（L0）`);
+      }
       if (wantRedline && !p.redline) {
         const cur = countActiveRedlines(store.project().props.values());
         if (cur >= REDLINE_MAX) {
@@ -1398,7 +1366,9 @@ function cmdLifecycle(argv: string[]): void {
         return { store: s, cleanup: () => s.close() };
       })();
   try {
-    const report = runLifecyclePass(handle.store, { dryRun });
+    const now = new Date();
+    if (!dryRun) refreshCitations(handle.store, now);
+    const report = runLifecyclePass(handle.store, { dryRun, now });
     if (values.json) console.log(JSON.stringify(report));
     else console.log(formatLifecycleReport(report));
   } finally {
@@ -1824,13 +1794,6 @@ async function cmdWork(argv: string[]): Promise<void> {
       return;
     }
     const x = r.receipt;
-    if (values.sweep && !values["dry-run"]) {
-      try {
-        refreshCitations(store, new Date());
-      } catch {
-        // 扫描失败不影响整体汇报
-      }
-    }
     // §12.6.4：巡检顺手备份，距上次超过 24 小时才做。失败写进这次的汇报，不让巡检失败
     let backupLine = "";
     if (values.sweep && !values["dry-run"] && backupDue(home(), new Date())) {

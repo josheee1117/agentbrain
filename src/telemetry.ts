@@ -3,7 +3,10 @@ import type { DatabaseSync } from "node:sqlite";
 import { linesOf } from "./source.ts";
 import { opencodeModel } from "./opencode.ts";
 import type { Host } from "./l2.ts";
-import type { Turn } from "./transcript.ts";
+import { cleanTranscript, type Turn } from "./transcript.ts";
+import { locateTranscript } from "./host.ts";
+import { allowedTranscript } from "./transcript-file.ts";
+import type { Store } from "./store.ts";
 import { agyLocate } from "./agy.ts";
 
 export const RETENTION_DAYS = 90;
@@ -13,7 +16,7 @@ export const CITE_KEY = "cite";
 export const CITE_INSTRUCTION = "每个最终回答末尾单独一行写「记忆：简短标题 (8位id)；…」，只列实际影响结论或做法的记忆，包括常驻偏好、brief、主动查询和前几轮所得；看过、提到或驳斥的不算。没用上写「记忆：本轮未用」。";
 export const RECALL_REMINDER = "要不要查历史记忆由你判断：涉及以前的决定、陌生模块或可能踩过的坑时，先 ab search；上下文已经够了就不用查。";
 
-export type InjectPath = "recall" | "brief" | "search" | "get";
+export type InjectPath = "recall" | "brief" | "search" | "get" | "prefs";
 export type RecallOutcome = "hit" | "nohit" | "error";
 
 export interface Ctx {
@@ -57,12 +60,13 @@ export function logRecallRun(db: DatabaseSync, ctx: Ctx, outcome: RecallOutcome,
 /** 召回 hook 已经输出之后调用：宿主要等 hook 进程退出，所以库被占着时宁可不记，也不按默认的 5 秒等锁。 */
 export const HOOK_BUSY_TIMEOUT_MS = 30;
 
-export function recordRecall(db: DatabaseSync, ctx: Ctx, outcome: RecallOutcome, ids: readonly string[], ms: number, cite: boolean, now: Date): void {
+export function recordRecall(db: DatabaseSync, ctx: Ctx, outcome: RecallOutcome, ids: readonly string[], ms: number, cite: boolean, now: Date, prefIds: readonly string[] = []): void {
   db.exec(`PRAGMA busy_timeout=${HOOK_BUSY_TIMEOUT_MS}`);
   db.exec("BEGIN IMMEDIATE");
   try {
     logRecallRun(db, ctx, outcome, ids.length, ms, cite, now);
     logInjections(db, ctx, "recall", ids, now);
+    if (prefIds.length) logInjections(db, ctx, "prefs", prefIds, now);
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
@@ -282,6 +286,34 @@ export function sessionsToScan(db: DatabaseSync): { host: Host; session_id: stri
     }
     return located.path ? [{ ...s, transcript: located.path }] : [];
   });
+}
+
+export function refreshCitations(store: Store, now: Date): { sessions: number; cited: number; dropped: number; unreadable: number } {
+  const r = { sessions: 0, cited: 0, dropped: 0, unreadable: 0 };
+  const props = store.project().props;
+  const textOf = (id: string) => props.get(id)?.text ?? null;
+  const preferences = [...props.values()]
+    .filter((p) => p.state === "active" && p.confirmed && p.confirmed_by === "user" && p.guidance && p.project_id === null && !p.scenes.length) // 和 guidanceBlock 同口径（§11.10）
+    .map((p) => p.id);
+  for (const s of (() => { try { return sessionsToScan(store.workDb); } catch { return []; } })()) {
+    try {
+      const file = s.host === "agy"
+        ? s.transcript && allowedTranscript("agy", s.transcript, s.session_id)
+        : s.transcript ?? locateTranscript(s.host, s.session_id);
+      if (!file) {
+        r.unreadable++;
+        continue;
+      }
+      const turns = cleanTranscript(s.host, file).turns;
+      const res = scanSession(store.workDb, s.host, s.session_id, turns, textOf, modelOf(s.host, file), now, preferences);
+      r.sessions++;
+      r.cited += res.cited;
+      r.dropped += res.dropped;
+    } catch {
+      r.unreadable++;
+    }
+  }
+  return r;
 }
 
 /**

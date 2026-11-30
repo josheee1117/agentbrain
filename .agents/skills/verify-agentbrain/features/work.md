@@ -11,7 +11,7 @@
 - 换文件后的重放不重记证据：用户编辑 Codex 旧消息也会换文件，新文件首轮会把已抽过的原话再送一遍。给已有条目追加来源时，同宿主同会话里 `quote_sha256` 已经记过的证据跳过；整条来源都跳掉就不写事件。跨会话同原话照常追加（那是印证，有意义）
 - 话题模式的 `topic_cooldown:<host>` 判到期不查库：新版本写入已按 `MAX_DEFER_MS` 封顶一小时，截止时间比「现在 + 一小时」还远的只可能是旧版本未封顶的原值，按到期处理（`src/intake.ts` 的 `cooldownDue`）。不再按同宿主任意 429 行的 `MAX(updated_at)` 重新起算，别的会话的 429 挡不住已到期的历史冷却
 - 模型产出留痕（§8.10）：普通抽取、一步式话题、重复追加证据、关系判定、代码核验写下的 L1 事件都带 `model` 与 `prompt_version`（实发系统提示词全文的 SHA-256 前 12 位），`ab get` 按事件逐条列出
-- 转正与四层生命周期（`ab work --sweep` / `ab lifecycle`）：转正含用户 `confirm`、代码核验（`code`）、跨会话印证（`corroboration`，≥2 独立会话）与实盘采纳（`adoption`，≥2 会话引用或主动 `ab get`）；L0 安全红线（`ab tag --redline`，上限 15 条）永久豁免降级与归档；单会话零采纳 `code` 核验条目与近 30 天 `brief` 注入 ≥25 且零采纳条目自动降入 L2 按需温层（`on_demand: true`）；`origin="extract"` 满 14 天零采纳单会话草稿自动 `archive(reason="expired")`（可 `ab archive --reactivate` 恢复）
+- `ab work --sweep` 与 `ab lifecycle` 先对账，再应用四层生命周期。实盘采纳需要两个有真实会话坐标的独立会话引用或主动读取。`cite=on` 才允许零采纳降级，用户确认条目豁免。满 14 天、无交付或采纳的抽取草稿可自动归档。
 
 - 失败原因存库（§12.6.6）：`capture_windows.error_detail` 是 HTTP 状态码加脱敏后的上游报错；`ab work` 输出末尾有「出错明细」
 - 钩子拉起的 `ab work --session` 输出追加到 `<AB_HOME>/work.log`（超过 5 MB 轮转一份）
@@ -26,7 +26,7 @@
 - `env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" node src/cli.ts work --dry-run`
 - `env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" node src/cli.ts work --session opencode:ses_verify1 --dry-run`（verify.sh 里 `cli-opencode-work`）
 - 压缩会话：隔离 HOME 放 `~/.codex/sessions/…/rollout-…-<id>.jsonl.zst`，`capture --hook --host codex` 不带 transcript 也能登记，`work --session codex:<id> --dry-run` 报出待处理窗口（verify.sh 里 `cli-codex-zst-capture`、`cli-codex-zst-work`，读时解压、不开盘缓存）
-- Proof: 退出码 0，打印当前待处理会话与窗口积压量，不调用远程 LLM API，不产生模型费用
+- `cli-citations-before-lifecycle` 在隔离库从转写回读一条引用，再用 SQLite 和投影核对两个 CLI 入口都保留了对应规则。
 
 ## Gotchas
 - 会话一律写成 `host:<session_id>`，首个冒号之后整段都算 session id（子代理 id 带冒号也能用）；`capture` / `work --session` / `remember --from-worker` 各自的报错文案不同，都不接受未知宿主或空 id

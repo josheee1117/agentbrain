@@ -4,13 +4,14 @@
  * - L0（redline=true，上限 15 条）：永久豁免使用率衰减降级与超期归档；
  * - L3 → L1/L2 自动转正：无争议未确认条目满足跨会话印证（≥2 独立会话）或实盘采纳（≥2 会话引用/查看）自动 confirm；
  * - 单会话代码核验（confirmed_by="code" 且 0 采纳、<2 会话）：落入 L2（on_demand=true），不挤占被动 brief；
- * - L1 → L2 衰减降级：已确认非红线非偏好条目近 30 天 brief 注入 ≥25 且 0 采纳（或满 60 天且近 60 天注入 ≥5 但 0 采纳），自动转为 on_demand=true；
- * - L3 超期归档：origin="extract" 未确认草稿满 14 天仍 0 采纳、单会话且无代码证据，自动 archive(reason="expired")。
+ * - L1 → L2 衰减降级：cite 开启时，按零采纳窗口将机器确认的条目标为按需。
+ * - L3 超期归档：未确认抽取草稿满 14 天，从未交付或采纳，且没有独立印证或代码证据。
  */
 import { ownClock } from "./expiry.ts";
 import type { ArchiveBody, ConfirmBody, Proposition, TagBody } from "./l2.ts";
 import { KIND_LABEL, short } from "./present.ts";
 import type { PendingAppend, Store } from "./store.ts";
+import { citeEnabled } from "./telemetry.ts";
 
 export const REDLINE_MAX = 15;
 export const PROMOTE_MIN_SESSIONS = 2;
@@ -43,6 +44,7 @@ export interface LifecycleReport {
 
 interface PropTelemetry {
   adoptedSessions: number;
+  adoptedEver: boolean;
   briefInj30d: number;
   adopted30d: number;
   inj60d: number;
@@ -91,17 +93,20 @@ function loadPropTelemetry(store: Store, now: Date): Map<string, PropTelemetry> 
   const rows = store.workDb
     .prepare(
       `SELECT prop_id,
-              COUNT(DISTINCT CASE WHEN (cited=1 OR path='get') AND failed=0 THEN COALESCE(host || ':' || session_id, 'row:' || id) END) AS adopted_sessions,
-              SUM(CASE WHEN path='brief' AND failed=0 AND ts >= ? THEN 1 ELSE 0 END) AS brief_30d,
-              SUM(CASE WHEN (cited=1 OR path='get') AND failed=0 AND ts >= ? THEN 1 ELSE 0 END) AS adopted_30d,
-              SUM(CASE WHEN failed=0 AND ts >= ? THEN 1 ELSE 0 END) AS inj_60d,
-              SUM(CASE WHEN (cited=1 OR path='get') AND failed=0 AND ts >= ? THEN 1 ELSE 0 END) AS adopted_60d
-       FROM inject_log
+              COUNT(DISTINCT CASE WHEN (cited=1 OR path='get') AND host IS NOT NULL AND host != ''
+                AND session_id IS NOT NULL AND session_id != '' THEN host || ':' || session_id END) AS adopted_sessions,
+              MAX(cited=1 OR path='get') AS adopted_ever,
+              SUM(CASE WHEN path='brief' AND ts >= ? THEN 1 ELSE 0 END) AS brief_30d,
+              SUM(CASE WHEN (cited=1 OR path='get') AND ts >= ? THEN 1 ELSE 0 END) AS adopted_30d,
+              SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END) AS inj_60d,
+              SUM(CASE WHEN (cited=1 OR path='get') AND ts >= ? THEN 1 ELSE 0 END) AS adopted_60d
+       FROM inject_log WHERE failed=0
        GROUP BY prop_id`,
     )
     .all(since30, since30, since60, since60) as {
     prop_id: string;
     adopted_sessions: number;
+    adopted_ever: number;
     brief_30d: number;
     adopted_30d: number;
     inj_60d: number;
@@ -111,6 +116,7 @@ function loadPropTelemetry(store: Store, now: Date): Map<string, PropTelemetry> 
   for (const r of rows) {
     out.set(r.prop_id, {
       adoptedSessions: Number(r.adopted_sessions ?? 0),
+      adoptedEver: r.adopted_ever === 1,
       briefInj30d: Number(r.brief_30d ?? 0),
       adopted30d: Number(r.adopted_30d ?? 0),
       inj60d: Number(r.inj_60d ?? 0),
@@ -136,6 +142,8 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
   const names = new Map(store.listProjects().map((p) => [p.id, p.name]));
   const scopeOf = (p: Proposition) => (p.project_id === null ? "全局" : (names.get(p.project_id) ?? "未知项目"));
   const telemetry = loadPropTelemetry(store, now);
+  const usage = store.usage();
+  const cite = citeEnabled(store.workDb);
 
   const report: LifecycleReport = {
     dryRun,
@@ -154,7 +162,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
   for (const p of activeList) {
     if (p.redline) continue; // L0 安全红线永久豁免自动降级与归档
 
-    const tel = telemetry.get(p.id) ?? { adoptedSessions: 0, briefInj30d: 0, adopted30d: 0, inj60d: 0, adopted60d: 0 };
+    const tel = telemetry.get(p.id);
     const sessions = distinctSessionKeys(p);
     const refMs = Date.parse(ownClock(p)) || Date.parse(p.ts) || 0;
     const ageDays = refMs > 0 ? Math.floor((now.getTime() - refMs) / 86_400_000) : 0;
@@ -183,7 +191,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
         });
         continue;
       }
-      if (cleanUnconfirmed && tel.adoptedSessions >= PROMOTE_MIN_ADOPTIONS) {
+      if (cleanUnconfirmed && tel && tel.adoptedSessions >= PROMOTE_MIN_ADOPTIONS) {
         const body: ConfirmBody = { by: "adoption" };
         appends.push({ kind: "confirm", project_id: p.project_id, session_id: null, target_id: p.id, body });
         report.promotedAdoption.push({
@@ -197,12 +205,12 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
         continue;
       }
 
-      // 2. L3 超期零使用抽取草稿自动归档（14 天，不动手写/收口提炼/指向已确认条目的待审纠正/带代码核验证据的草稿）
+      // 2. L3 满 14 天仍无交付或采纳的抽取草稿归档。
       const targetsConfirmed = !!(p.supersedes && props.get(p.supersedes)?.confirmed);
       if (
         p.origin === "extract" &&
         ageDays >= UNUSED_EXTRACT_ARCHIVE_DAYS &&
-        tel.adoptedSessions === 0 &&
+        !tel && !usage.has(p.id) &&
         sessions.length < PROMOTE_MIN_SESSIONS &&
         !p.code_evidence &&
         !targetsConfirmed
@@ -221,11 +229,11 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
       continue;
     }
 
-    // 以下处理 p.confirmed === true（排除常驻干活偏好 guidance 与已是 on_demand 的条目）
-    if (p.guidance || p.on_demand) continue;
+    const isGuidance = p.guidance && p.project_id === null && p.confirmed && p.confirmed_by === "user" && !p.scenes.length;
+    if (isGuidance || p.on_demand) continue;
 
     // 3. 单会话代码核验转正条目：未获实盘采纳前留在 L2 温层（on_demand=true），避免直接挤占被动 brief
-    if (p.confirmed_by === "code" && tel.adoptedSessions === 0 && sessions.length < PROMOTE_MIN_SESSIONS) {
+    if (p.confirmed_by === "code" && !tel?.adoptedEver && sessions.length < PROMOTE_MIN_SESSIONS) {
       const body: TagBody = { on_demand: true };
       appends.push({ kind: "tag", project_id: p.project_id, session_id: null, target_id: p.id, body });
       report.warmTieredCode.push({
@@ -240,9 +248,10 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
     }
 
     // 4. L1 -> L2 使用率衰减降级：高频注入零采纳，或满 60 天有注入仍零采纳
+    if (!cite || p.confirmed_by === "user" || !tel) continue;
     const highInjectZeroCite = tel.briefInj30d >= DEMOTE_MIN_BRIEF_INJECTIONS && tel.adopted30d === 0;
     const idleLongZeroCite =
-      ageDays >= DEMOTE_IDLE_DAYS && tel.inj60d >= DEMOTE_IDLE_MIN_INJECTIONS && tel.adopted60d === 0 && tel.adoptedSessions === 0;
+      ageDays >= DEMOTE_IDLE_DAYS && tel.inj60d >= DEMOTE_IDLE_MIN_INJECTIONS && tel.adopted60d === 0 && !tel.adoptedEver;
     if (highInjectZeroCite || idleLongZeroCite) {
       const body: TagBody = { on_demand: true };
       appends.push({ kind: "tag", project_id: p.project_id, session_id: null, target_id: p.id, body });

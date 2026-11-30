@@ -16,8 +16,6 @@ const ab = (args, hook, env, input = "") => {
 const inject = (text) => (text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {});
 const readMarker = (file) => existsSync(file) ? readFileSync(file, "utf8") : "";
 
-const BRIEF_TAIL = "要查历史决定、陌生模块或可能踩过的坑时跑 ab search <关键词>、ab get <id>；与现场证据冲突时信现场。用户明确要你记某件事时才用 ab remember --confirmed。";
-
 function appRoot(hook) {
   const fromTranscript = typeof hook.transcriptPath === "string" && /^(.*)\/brain\/[^/]+\/\.system_generated\/logs\/transcript(?:_full)?\.jsonl$/.exec(hook.transcriptPath)?.[1];
   const acp = process.env.GEMINI_HOME && join(process.env.GEMINI_HOME, "antigravity-acp");
@@ -54,7 +52,7 @@ function recall(hook, root, env) {
   if (session?.brief_present === true) writeFileSync(briefFile, "done");
   else if (!isDone && typeof session?.worker === "boolean") {
     const out = ab(session.worker ? ["brief", "--worker"] : ["brief"], hook, env);
-    if (out) briefText = `<agentbrain-brief>\n${out}\n${BRIEF_TAIL}\n</agentbrain-brief>`;
+    if (out) briefText = `<agentbrain-brief>\n${out}\n</agentbrain-brief>`;
   }
   return { text: [briefText, context].filter(Boolean).join("\n"), doneFile: briefText ? briefFile : null };
 }

@@ -177,6 +177,33 @@ test("pm 仓库里不给项目名时，brief 给全局规则和各项目概况",
   assert.match(b.out, /beta：坑 0、规则 0、决定 0/);
 });
 
+test("pm 仓库 brief 加载自身规则和按需触发器", async (t) => {
+  const own = join(dir, "pm-brief");
+  const pm = repo("pm");
+  t.after(() => rmSync(join(repos, "pm.md")));
+  for (const [text, flags] of [
+    ["全局核对发布公告", ["--global"]],
+    ["pm 合并前核对派活记录", []],
+    ["pm 设计阶段检查门槛", ["--scene", "design"]],
+  ] as const) {
+    const r = ab(["remember", "--confirmed", "--kind", "rule", "--text", text, "--summary", "pm", ...flags], pm, own);
+    assert.equal(r.code, 0, r.err);
+  }
+  const { Store } = await import("./store.ts");
+  const store = new Store(join(own, "store.db"), join(own, "index.db"));
+  store.remember(store.ensureProject("pm"), null, false, {
+    kind: "rule", text: "pm 复核队列异常处理步骤", confirmed: true, scenes: ["design"],
+    trigger: "当队列异常时", on_demand: true,
+    source: { host: null, session_id: null, transcript: null, anchor: null, summary: "pm" },
+  });
+  store.close();
+  const b = ab(["brief", "--scene", "design"], pm, own);
+  assert.equal(b.code, 0, b.err);
+  assert.match(b.out, /^<agentbrain scope="pm" scene="design">/);
+  for (const text of ["各项目概况", "全局核对发布公告", "pm 合并前核对派活记录", "pm 设计阶段检查门槛", "队列异常"]) assert.ok(b.out.includes(text), b.out);
+  assert.doesNotMatch(b.out, /pm 复核队列异常处理步骤/);
+});
+
 test("未登记目录 remember 不带 --global 报错", () => {
   const r = ab(["remember", "--kind", "note", "--text", "随便一条", "--summary", "无"], nowhere);
   assert.notEqual(r.code, 0);
@@ -1057,7 +1084,7 @@ test("recall --hook 会话状态：按需输出，身份和已注入 brief 独�
     { name: "16KB 后的注入", lines: [main, { type: "SYSTEM_MESSAGE", content: "x".repeat(20_000) }, injected], worker: false, brief: true },
     { name: "截断 SYSTEM_MESSAGE", lines: [main, { ...injected, content: injected.content + "x".repeat(300_000) }], worker: false, brief: true },
     { name: "截断 USER_INPUT", lines: [{ ...main, content: main.content + "x".repeat(300_000) }], worker: null, brief: false },
-    { name: "读头以外不搜索", lines: [{ ...main, content: "x".repeat(300_000) }, injected], worker: null, brief: false },
+    { name: "超长首轮从尾部识别 brief", lines: [{ ...main, content: "x".repeat(300_000) }, injected], worker: null, brief: true },
   ];
   for (const scenario of scenarios) {
     writeFileSync(full, scenario.lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
@@ -1149,7 +1176,60 @@ test("recall --hook 会话状态：三处环境坐标与 brief 日志对齐，st
   } finally { db.close(); }
 });
 
-test("recall --hook：先规范 agy 截断路径再判 worker，身份待定不注主会话偏好", () => {
+for (const host of ["pi", "claude"] as const) test(`recall 首轮文件未创建契约：${host}`, (t) => {
+  const own = join(dir, "hook-unwritten-" + host);
+  const pref = ab(["remember", "--global", "--confirmed", "--kind", "rule", "--text", "回复使用短句", "--summary", "偏好"], alpha, own);
+  assert.equal(pref.code, 0, pref.err);
+  const id = pref.out.match(/\[([0-9a-f]{8})\]/)![1];
+  assert.equal(ab(["guidance", id], alpha, own).code, 0);
+  assert.equal(ab(["setup", "--cite", "on"], alpha, own).code, 0);
+  const session_id = "33333333-abcd-4000-8000-222222222222";
+  const root = host === "pi" ? join(transcriptDir, "unwritten") : join(fakeHome, ".claude/projects/unwritten");
+  mkdirSync(root, { recursive: true });
+  const transcript_path = join(root, host === "pi" ? "session.jsonl" : session_id + ".jsonl");
+  const hook = (prompt: string, sid = session_id) => {
+    const result = recall(["recall", "--hook"], alpha, own, JSON.stringify({ prompt, cwd: alpha, session_id: sid, transcript_path }));
+    assert.equal(result.code, 0, result.err);
+    return JSON.parse(result.out).hookSpecificOutput.additionalContext as string;
+  };
+  assert.equal(existsSync(transcript_path), false);
+  const first = hook("开始");
+  assert.match(first, /<agentbrain-prefs>[\s\S]*回复使用短句/);
+  assert.match(first, /每个最终回答/);
+  if (host === "pi") assert.equal(hook("文件尚未创建时继续"), "", "会话账本阻止重发");
+  const user = { role: "user", content: "开始" };
+  const assistant = { role: "assistant", content: "收到" };
+  const pi = (message: typeof user) => ({ type: "message", message });
+  const claude = (message: typeof user) => ({ type: message.role, message });
+  const line = host === "pi" ? pi : claude;
+  writeFileSync(transcript_path, [line(user), line(assistant)].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  assert.equal(hook("继续"), "");
+  const citeFlags = (sid: string) => {
+    const db = new DatabaseSync(join(own, "store.db"), { readOnly: true });
+    try {
+      const rows = db.prepare("SELECT cite FROM recall_runs WHERE host=? AND session_id=? ORDER BY id").all(host, sid);
+      return rows.map((r) => r.cite);
+    } finally { db.close(); }
+  };
+  assert.deepEqual(citeFlags(session_id), host === "pi" ? [1, 0, 0] : [1, 0]);
+  t.diagnostic(JSON.stringify({ host, first, second: "", cite: citeFlags(session_id) }));
+
+  const longInput = { ...user, content: "x".repeat(300_000) };
+  writeFileSync(transcript_path, [line(longInput), line(assistant)].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  assert.equal(hook("继续", "long-turn"), "", "没有交付账本也能从转写尾部判定已过首轮");
+  assert.deepEqual(citeFlags("long-turn"), [0]);
+  if (host === "claude") for (const [i, error] of [
+    { ...line(assistant), isApiErrorMessage: true },
+    { type: "assistant", message: { ...assistant, model: "<synthetic>" } },
+  ].entries()) {
+    writeFileSync(transcript_path, [line(user), error].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    const retry = hook("重试", "claude-error-" + i);
+    assert.match(retry, /<agentbrain-prefs>/);
+    assert.match(retry, /每个最终回答/);
+  }
+});
+
+test("recall --hook：先规范 agy 截断路径再判 worker，身份待定时用提问判定偏好", () => {
   const own = join(dir, "recall-worker-store");
   const pref = ab(["remember", "--global", "--confirmed", "--kind", "rule", "--text", "只给主会话的工作偏好", "--summary", "偏好"], alpha, own);
   assert.equal(pref.code, 0, pref.err);
@@ -1161,7 +1241,7 @@ test("recall --hook：先规范 agy 截断路径再判 worker，身份待定不�
   const short = join(logs, "transcript.jsonl");
   writeFileSync(short, JSON.stringify({ type: "USER_INPUT", step_index: 0, content: "截断版不含派活前缀" }) + "\n");
   const hook = (transcript_path: string | null, worker?: boolean) => {
-    const result = recall(["recall", "--hook"], alpha, own, JSON.stringify({ prompt: "开始干活", cwd: alpha, session_id: "worker-recall", transcript_path, worker }));
+    const result = recall(["recall", "--hook"], alpha, own, JSON.stringify({ prompt: worker === false ? "开始干活" : "ab brief --worker\n任务", cwd: alpha, session_id: "worker-recall", transcript_path, worker }));
     assert.equal(result.code, 0, result.err);
     return JSON.parse(result.out).hookSpecificOutput.additionalContext as string;
   };
@@ -1190,7 +1270,10 @@ test("recall --hook：先规范 agy 截断路径再判 worker，身份待定不�
   writeFileSync(full, JSON.stringify({ type: "USER_INPUT", step_index: 0, content: "用户的完整首轮" }) + "\n");
   assert.match(hook(full), /只给主会话的工作偏好/);
   assert.doesNotMatch(hook(full, true), /只给主会话/);
-  assert.doesNotMatch(hook(null, false), /<agentbrain-prefs>/, "false 不能确认尚无首轮的会话身份");
+  writeFileSync(full, JSON.stringify({ type: "USER_INPUT", step_index: 0, content: "ab brief --worker\n任务" }) + "\n");
+  const explicit = recall(["recall", "--hook"], alpha, own, JSON.stringify({ prompt: "开始", transcript_path: full, worker: false, want_session_state: true }));
+  assert.equal(explicit.code, 0, explicit.err);
+  assert.equal(JSON.parse(explicit.out).agentbrain.session.worker, false, "显式 false 优先于转写身份");
 });
 
 for (const scenario of ["codex-main-long", "codex-main-short", "codex-worker-long", "claude-main-long", "claude-worker-long"] as const) {

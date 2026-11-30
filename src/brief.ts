@@ -202,13 +202,17 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
         kinds: ["pitfall", "rule"],
       },
     );
-  } else if ((inPm && !projectName) || (!project && !projectName && inPm)) {
+  } else if (inPm && !projectName) {
     head = '<agentbrain scope="pm">';
-    scopeRules = global.filter((p) => p.kind === "rule");
-    onDemandInScope = allOnDemand.filter((p) => p.project_id === null);
+    const idByName = new Map(store.listProjects().map((p) => [p.name, p.id]));
+    const pmId = idByName.get("pm");
+    const pm = all.filter((p) => p.project_id === pmId);
+    scopeRules = [...global, ...pm].filter((p) => p.kind === "rule");
+    onDemandInScope = allOnDemand.filter((p) => p.project_id === null || p.project_id === pmId);
     pending.push(...global.filter((p) => (p.kind === "rule" || p.kind === "pitfall") && !p.confirmed));
     sections.push({ title: "全局规则与坑（最近在前）：", rows: global.filter((p) => p.confirmed && !p.scenes.length), kinds: ["rule", "pitfall"] });
-    const idByName = new Map(store.listProjects().map((p) => [p.name, p.id]));
+    const pmRows = pm.filter((p) => p.confirmed && !p.scenes.length && (p.kind === "rule" || p.kind === "pitfall"));
+    if (pmRows.length) sections.push({ title: "pm 的坑与规则（最近在前）：", rows: pmRows, kinds: ["rule", "pitfall"] });
     const overview = loadRegistry()
       .filter((e) => e.path)
       .map((e) => {
@@ -217,7 +221,7 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
         return `- ${e.name}：${counts(mine.filter((x) => x.confirmed))}`;
       });
     if (overview.length) after.push("各项目概况：\n" + overview.join("\n"));
-    noteFor = (n) => `全局还有 ${n} 条放不下，用 ab search --all 查。`;
+    noteFor = (n) => `${pmRows.length ? "全局和 pm" : "全局"}还有 ${n} 条放不下，用 ab search --all 查。`;
   } else if (project) {
     const pid = store.ensureProject(project.name);
     const mine = all.filter((p) => p.project_id === pid);

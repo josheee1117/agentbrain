@@ -7,7 +7,7 @@ import { CODEX_INJECTED, linesOf } from "./source.ts";
 import type { Host } from "./l2.ts";
 import { opencodeParts } from "./opencode.ts";
 import { ASSISTANT_CITATIONS, ASSISTANT_QUOTE_MARK, citationComments } from "./extract.ts";
-import { readTranscript } from "./transcript-file.ts";
+import { readTranscript, readTranscriptTail } from "./transcript-file.ts";
 
 export type TurnRole = "user" | "assistant" | "tool";
 
@@ -80,6 +80,11 @@ function workerPromptStart(text: string, truncated = false): string | null {
   return prompt;
 }
 
+export function isWorkerPrompt(content: string, truncated = false): boolean {
+  const text = workerPromptStart(content, truncated);
+  return text !== null && (WORKER_PROMPT_MARK.test(text) || T3_WORKER_PREFIX.test(text));
+}
+
 /** Pi 与 agy 共用首轮判断，身份识别先于正文去噪。 */
 function piAgyIdentity(lines: any[]): boolean | null {
   if (lines.some((e) =>
@@ -92,15 +97,12 @@ function piAgyIdentity(lines: any[]): boolean | null {
       // 读头可能截在首条输入的 JSON 字符串里，只检查这一条，不扫系统提示或后续正文。
       if (!/"type"\s*:\s*"USER_INPUT"/.test(e) && !(/"type"\s*:\s*"message"/.test(e) && /"role"\s*:\s*"user"/.test(e))) continue;
       const start = /"(?:content|text)"\s*:\s*"/.exec(e);
-      const text = workerPromptStart(start ? e.slice(start.index + start[0].length).replace(/\\"/g, '"').replace(/\\n/g, "\n") : "", true);
-      return text !== null && (WORKER_PROMPT_MARK.test(text) || T3_WORKER_PREFIX.test(text)) ? true : null;
+      const content = start ? e.slice(start.index + start[0].length).replace(/\\"/g, '"').replace(/\\n/g, "\n") : "";
+      return isWorkerPrompt(content, true) ? true : null;
     }
     const content = e?.type === "USER_INPUT" ? textOf(e.content)
       : e?.type === "message" && e.message?.role === "user" ? textOf(e.message.content) : null;
-    if (content !== null) {
-      const text = workerPromptStart(content);
-      return text !== null && (WORKER_PROMPT_MARK.test(text) || T3_WORKER_PREFIX.test(text));
-    }
+    if (content !== null) return isWorkerPrompt(content);
   }
   return null;
 }
@@ -235,11 +237,15 @@ function cwdOf(e: any): string | null {
   return null;
 }
 
+function isClaudeApiError(entry: { isApiErrorMessage?: unknown; message?: { model?: unknown } }): boolean {
+  return entry.isApiErrorMessage === true || entry.message?.model === "<synthetic>";
+}
+
 function readClaude(lines: any[], b: Builder): void {
   for (const e of lines) {
     if ((e.type !== "user" && e.type !== "assistant") || !e.uuid || e.isMeta || e.isSidechain) continue;
     // 模型调用失败时宿主自己写的提示（如额度用尽 "You've hit your session limit"），不是模型的回答
-    if (e.type === "assistant" && (e.isApiErrorMessage === true || e.message?.model === "<synthetic>")) continue;
+    if (e.type === "assistant" && isClaudeApiError(e)) continue;
     // 上下文压缩后宿主写进来的摘要（以 user 身份出现，但不是用户的话，内容是前面话题的复述）：不当成新一轮，免得压缩后把前一个话题再抽一遍（§8.6）
     if (e.isCompactSummary === true) {
       b.stripped++;
@@ -458,16 +464,19 @@ export function isWorkerTranscript(file: string | null | undefined, maxBytes = 1
 
 const TRANSCRIPT_HEAD_MAX_BYTES = 262_144;
 
-/** 只认宿主注入行，用户正文里的同名标签不能证明 brief 已注入。 */
-export function hasBriefInjected(file: string | null | undefined): boolean {
+function transcriptHasLine(file: string | null | undefined, matches: (line: string) => boolean): boolean {
   if (!file) return false;
-  let raw: string;
   try {
-    raw = readTranscript(file, TRANSCRIPT_HEAD_MAX_BYTES);
+    return readTranscript(file, TRANSCRIPT_HEAD_MAX_BYTES).split("\n").some(matches)
+      || readTranscriptTail(file, TRANSCRIPT_HEAD_MAX_BYTES).split("\n").some(matches);
   } catch {
     return false;
   }
-  return raw.split("\n").some((line) => {
+}
+
+/** 只认宿主注入行，用户正文里的同名标签不能证明 brief 已注入。 */
+export function hasBriefInjected(file: string | null | undefined): boolean {
+  return transcriptHasLine(file, (line) => {
     try {
       const entry: unknown = JSON.parse(line);
       return !!entry && typeof entry === "object" && "type" in entry && entry.type === "SYSTEM_MESSAGE"
@@ -479,47 +488,37 @@ export function hasBriefInjected(file: string | null | undefined): boolean {
   });
 }
 
-/** 会话是否已过首轮（已有宿主注入过偏好/brief，或已有过助手回复）：为 true 时不再每轮重复注入偏好与固定引用说明。 */
+function isSessionSeedLine(line: string): boolean {
+  if (!line.trim()) return false;
+  try {
+    const e = JSON.parse(line);
+    if (!e || typeof e !== "object") return false;
+    if (e.type === "SYSTEM_MESSAGE" && typeof e.content === "string") {
+      return e.content.includes("<agentbrain-prefs>") || e.content.includes("<agentbrain-brief>");
+    }
+    if (e.type === "assistant") return !isClaudeApiError(e);
+    if (e.type === "PLANNER_RESPONSE") return true;
+    if (e.type === "custom_message" && e.customType === "agentbrain-recall") return true;
+    if (e.type === "message" && e.message?.role === "assistant") return true;
+    return e.type === "response_item" && e.payload?.type === "message" && e.payload?.role === "assistant";
+  } catch {
+    const type = /^\s*\{[^{}]*"type"\s*:\s*"(PLANNER_RESPONSE|assistant|SYSTEM_MESSAGE)"/.exec(line)?.[1];
+    if (type === "assistant") return !/"isApiErrorMessage"\s*:\s*true|"model"\s*:\s*"<synthetic>"/.test(line);
+    if (type === "PLANNER_RESPONSE") return true;
+    return type === "SYSTEM_MESSAGE" && (line.includes("<agentbrain-prefs>") || line.includes("<agentbrain-brief>"));
+  }
+}
+
+/** 已有宿主注入或有效助手回复时，首轮交付已结束。 */
 export function hasSessionSeeded(file: string | null | undefined): boolean {
-  if (!file) return false;
-  if (file.startsWith("opencode://")) {
+  if (file?.startsWith("opencode://")) {
     try {
       return cleanTranscript("opencode", file).turns.some((t) => t.role === "assistant");
     } catch {
       return false;
     }
   }
-  let raw: string;
-  try {
-    raw = readTranscript(file, TRANSCRIPT_HEAD_MAX_BYTES);
-  } catch {
-    return false;
-  }
-  return raw.split("\n").some((line) => {
-    if (!line.trim()) return false;
-    try {
-      const e = JSON.parse(line) as any;
-      if (!e || typeof e !== "object") return false;
-      if (
-        e.type === "SYSTEM_MESSAGE" &&
-        typeof e.content === "string" &&
-        (e.content.includes("<agentbrain-prefs>") || e.content.includes("<agentbrain-brief>"))
-      ) {
-        return true;
-      }
-      if (e.type === "PLANNER_RESPONSE" || e.type === "assistant") return true;
-      if (e.type === "custom_message" && e.customType === "agentbrain-recall") return true;
-      if (e.type === "message" && e.message?.role === "assistant") return true;
-      if (e.type === "response_item" && e.payload?.type === "message" && e.payload?.role === "assistant") return true;
-      return false;
-    } catch {
-      return (
-        /^\s*\{[^{}]*"type"\s*:\s*"(?:PLANNER_RESPONSE|assistant)"/.test(line) ||
-        (/^\s*\{[^{}]*"type"\s*:\s*"SYSTEM_MESSAGE"/.test(line) &&
-          (line.includes("<agentbrain-prefs>") || line.includes("<agentbrain-brief>")))
-      );
-    }
-  });
+  return transcriptHasLine(file, isSessionSeedLine);
 }
 function readWorkerIdentity(file: string | null | undefined, maxBytes: number): boolean | null {
   if (!file) return null;

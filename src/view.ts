@@ -468,7 +468,7 @@ const ST={user:'用户确认',code:'代码核验',corroboration:'跨会话印证
 const STATE={active:'有效',archived:'已归档',superseded:'已被替代'};
 const LINK={merged_into:'已并入',merged_from:'合并自',refines:'补充了',refined_by:'被补充',conflicts:'冲突',supersedes:'替代了',supersedes_pending:'替代（未生效）',superseded_by:'被替代',pending_correction:'待确认纠正'};
 const EC={refines:'#64748b',refined_by:'#64748b',merged_into:'#60a5fa',merged_from:'#60a5fa',conflicts:'#ef4444',supersedes:'#e2e8f0',superseded_by:'#e2e8f0',supersedes_pending:'#f59e0b',pending_correction:'#f59e0b'};
-const PATH={recall:'相似度召回',brief:'brief',search:'主动搜索',get:'主动查看'};
+const PATH={recall:'相似度召回',brief:'brief',search:'主动搜索',get:'主动查看',prefs:'首轮偏好'};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
 const $=id=>document.getElementById(id),short=id=>id.slice(0,8),n=x=>Number(x||0).toLocaleString();
 const gen=new Date(D.generated),age=Math.floor((Date.now()-gen.getTime())/864e5);

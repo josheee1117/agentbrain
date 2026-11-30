@@ -143,8 +143,13 @@ export function createExtension(raw: Runner) {
       // 扩展用 sendMessage(triggerTurn) 发起的一轮没有用户原话：不召回，状态栏保持上一轮
       if ((e as { messageType?: string }).messageType === "custom") return undefined;
       // 带上 transcript_path：ab 据此认出被委派的 worker 会话，按子代理规矩召回（§21 2026-10-14）
-      const file = (ctx as SessionCtx | undefined)?.sessionManager?.getSessionFile?.() ?? null;
-      const r = await run(["recall", "--hook"], { prompt: (e as { prompt?: string }).prompt, cwd: cwdOf(ctx), transcript_path: file }, TIMEOUT_MS, cwdOf(ctx));
+      const sm = (ctx as SessionCtx | undefined)?.sessionManager;
+      const r = await run(["recall", "--hook"], {
+        prompt: (e as { prompt?: string }).prompt,
+        cwd: cwdOf(ctx),
+        transcript_path: sm?.getSessionFile?.() ?? null,
+        session_id: sm?.getSessionId?.() ?? null,
+      }, TIMEOUT_MS, cwdOf(ctx));
       if (!r.ok) {
         recallState = { error: r.reason };
         paint(ctx);

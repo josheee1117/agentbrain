@@ -48,6 +48,8 @@ console.log("verify-agentbrain feature map sync ok:", actual.length, "files");
     step cli-agy-path-pin node --test src/agy-path-pin.test.ts
     step cli-agy-worker node --test --test-name-pattern='Pi、agy|workerIdentity|先规范 agy' src/transcript.test.ts src/transcript-file.test.ts src/cli.test.ts
     step cli-agy-session-state node --test --test-name-pattern='会话状态' src/cli.test.ts
+    step cli-recall-first-turn node --test --test-name-pattern='首轮文件未创建契约' src/cli.test.ts
+    step cli-brief-pm node --test --test-name-pattern='pm 仓库 brief 加载自身' src/cli.test.ts
     step cli-agy-plugin node --test src/agy-plugin.test.ts
     step cli-agy-denoise node --test --test-name-pattern='agy 去噪|agy 定位点|agy 三处去噪|assistant_citations' src/agy.test.ts src/extract.test.ts
     step cli-conflicts node --test src/conflicts.test.ts
@@ -61,6 +63,7 @@ console.log("verify-agentbrain feature map sync ok:", actual.length, "files");
     step synthesize-unit node --test src/synthesize.test.ts
     step truth-jit-unit node --test src/truth-jit.test.ts
     step phase2-lifecycle-unit node --test src/phase2-lifecycle.test.ts
+    step cli-citations-before-lifecycle node --test --test-name-pattern='生命周期裁决前' src/phase2-lifecycle.test.ts
     step cli-synthesize-e2e env AB1_EVIDENCE="$EV/synthesize-e2e" node --test --test-name-pattern="^ab-4" src/stale-cli.test.ts
 
     # Isolate with scratch directory (resolve canonical path to satisfy opencode canonical DB check)

@@ -42,7 +42,7 @@ export default {
         const key = JSON.stringify([user.id ?? input.messages.indexOf(user), prompt]);
         if (!state || state.key !== key) {
           void capture(input.sessionID, "UserPromptSubmit", cwd);
-          const pending = safeRun(["recall", "--hook"], { prompt, cwd, transcript_path: `opencode://session/${input.sessionID}`, worker: !!session.parentID }, cwd).then((raw) => {
+          const pending = safeRun(["recall", "--hook"], { prompt, cwd, session_id: input.sessionID, transcript_path: `opencode://session/${input.sessionID}`, worker: !!session.parentID }, cwd).then((raw) => {
             try {
               const content = JSON.parse(raw)?.hookSpecificOutput?.additionalContext;
               return typeof content === "string" ? content : "";

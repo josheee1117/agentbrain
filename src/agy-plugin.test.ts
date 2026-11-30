@@ -31,7 +31,7 @@ const reply = JSON.parse(fs.readFileSync(${JSON.stringify(control)}, "utf8"));
 if (args[0] === "brief") { if (reply.brief === "fail") process.exit(1); console.log(reply.brief); }
 if (args[0] === "recall") { if (reply.recall === "fail") process.exit(1); console.log(typeof reply.recall === "string" ? reply.recall : JSON.stringify(reply.recall)); }
 `);
-  const answer = (session: { worker: boolean | null; brief_present: boolean } | null = { worker: false, brief_present: false }, brief = "全局规则：先结论后原因", recall?: string) => {
+  const answer = (session: { worker: boolean | null; brief_present: boolean } | null = { worker: false, brief_present: false }, brief = "全局规则：先结论后原因\n用 ab search 查历史记忆。", recall?: string) => {
     writeFileSync(control, JSON.stringify({ brief, recall: recall ?? { hookSpecificOutput: { additionalContext: prefs }, ...(session ? { agentbrain: { session } } : {}) } }));
   };
   answer();
@@ -65,7 +65,7 @@ for (const worker of [true, false, null]) test(`agy PreInvocation：worker=${wor
   if (worker === null) assert.doesNotMatch(out, /agentbrain-brief/);
   else {
     assert.match(out, /<agentbrain-brief>[\s\S]*先结论后原因[\s\S]*<\/agentbrain-brief>/);
-    assert.match(out, /ab search/);
+    assert.equal([...out.matchAll(/ab search/g)].length, 1);
     assert.ok(out.indexOf("agentbrain-brief") < out.indexOf("agentbrain-prefs"));
   }
 });
