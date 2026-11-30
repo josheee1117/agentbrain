@@ -302,12 +302,7 @@ async function cmdRecall(argv: string[]): Promise<void> {
     // 手动调用：ab recall <文本> 保留检索（评测 A 组用旧提交）
     const used: string[] = [];
     const stale: string[] = [];
-    let recalled: string;
-    try {
-      recalled = await recall(store, query, cwd, () => createEmbedder(RECALL_EMBED_TIMEOUT_MS).embedder, used, stale, undefined, false);
-    } catch (e) {
-      throw e;
-    }
+    const recalled = await recall(store, query, cwd, () => createEmbedder(RECALL_EMBED_TIMEOUT_MS).embedder, used, stale, undefined, false);
     let prefs = "";
     if (!query.trim().startsWith("/")) {
       try {
@@ -1437,7 +1432,7 @@ function cmdGuidance(argv: string[]): void {
       die(`[${short(p.id)}] 带场景标签（${p.scenes.join(",")}），不能同时标成干活偏好；先 ab tag ${short(p.id)} --scene none`);
     if (p.guidance === on) return console.log(`未变 [${short(p.id)}] ${p.text}`);
     store.lifecycle("tag", p.id, null, { guidance: on });
-    const note = on && !(p.project_id === null && p.confirmed && p.confirmed_by === "user") ? "（只有用户确认过的全局条目才会每轮常驻）" : "";
+    const note = on && !(p.project_id === null && p.confirmed && p.confirmed_by === "user") ? "（只有用户确认过的全局条目才会在会话首轮注入）" : "";
     console.log(`${on ? "已标为干活偏好" : "已取消干活偏好"} [${short(p.id)}] ${p.text}${note}`);
   } finally {
     store.close();
@@ -2074,8 +2069,8 @@ const USAGE = `用法:
               [--anchor <相对路径|项目:相对路径>… | --anchor none]
                                     追加一条替代旧记忆的纠正；未确认前不盖掉旧条目
                                     不继承旧条目的正文和否掉的方案，要沿用就显式重给；不传 --anchor 默认继承，--anchor none 清空
-  ab recall [--hook] [文本…]            每轮钩子（--hook 时注入常驻偏好与提醒，不再自动检索）或按文本检索相关记忆
-                                    --hook 从 stdin 读 {prompt,cwd}，命中时打一行 hook JSON
+  ab recall [--hook] [文本…]            按文本检索相关记忆，或用 --hook 在会话首轮注入偏好
+                                    --hook 从 stdin 读 JSON；第 2 轮起仅在条件命中时注入记忆线索
   ab search <关键词…> [--kind <种类>] [--project <项目名> | --all] [--archived]
                                     前 8 条全文并列出关联（带详情正文的显示前 300 字和 ab get 提示），第 9–16 名每条一行
                                     在已登记项目目录里还会多出一段「其他项目里相近的」（相似度 ≥0.65 的前 3 条）
@@ -2097,7 +2092,7 @@ const USAGE = `用法:
   ab lifecycle [--dry-run] [--json]   执行四层生命周期自动流转（印证/采纳自动转正、零引用衰减转按需、14天未使用抽取草稿归档）
   ab relate <id1> <id2> (--coexist | --refines) [--reason <说明>]
                                     显式解除误报冲突：--coexist 标记互补共存，--refines 标记 id1 补充细化 id2
-  ab guidance <id 前缀> [--off]          标成"指导干活方式的偏好"（确认过的全局偏好每轮常驻注入；带场景标签的不能标）
+  ab guidance <id 前缀> [--off]          标成"指导干活方式的偏好"（用户确认的全局偏好在会话首轮注入；带场景标签的不能标）
   ab audit worker-quotes [--apply]       找出只靠 worker 派活提示当"用户原话"的条目；--apply 撤销其自动转正
   ab review [--limit <n>] [--archive <id 前缀…> | --archive --all]
                                     到期复审：未确认、过了预计有效期、期间没被注入过的条目；--archive 归档（可撤销），已确认的永不进清单

@@ -1,27 +1,27 @@
-# 宿主接线（每轮偏好注入 + 切片 3 自动沉淀）
+# 宿主接线：首轮偏好与自动沉淀
 
 本目录只放样例，不改任何全局配置。装到用户机器上之前要先得到用户同意，改之前先备份。下文所有安装命令都在仓库根执行。
 
-四个宿主在用户每次发 prompt 时调用 `ab recall --hook`。它从 stdin 读宿主给的 JSON，用 `prompt`、`cwd`，以及 `transcript_path`（有就看首部，认出被派活的子代理会话；Pi 和 opencode 还会额外传 `worker`）。它不再按本轮提问检索，每次注入两块内容：
+Claude Code、Codex、Pi、opencode 和 agy 在用户发消息时调用 `ab recall --hook`。它从 stdin 读宿主 JSON，用 `prompt`、`cwd`、`session_id` 和 `transcript_path` 判断会话进度。opencode 还会传 `worker`。钩子在会话首轮正常提问时注入偏好，后续仅在提问命中特定线索时提示 `ab get`：
 
 ```
 <agentbrain-prefs>
-用户的干活偏好（每轮常驻）：
+用户的干活偏好（会话首轮）：
 - [2352b4ab] ……
 </agentbrain-prefs>
 <agentbrain-recall>
-要不要查历史记忆由你判断：涉及以前的决定、陌生模块或可能踩过的坑时，先 ab search；上下文已经够了就不用查。
+命中关联记忆线索：[7f3c2a1b] 坑（线索：组合索引）。动手前先跑 `ab get 7f3c2a1b` 读原文。
 </agentbrain-recall>
 ```
 
-整块包在 hook JSON 里输出，宿主本轮照常进行：
+钩子把本轮实际交付的内容放在 `additionalContext`，没有内容时该字段为空字符串：
 
 ```json
 {"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"<agentbrain-prefs>…</agentbrain-prefs>\n<agentbrain-recall>…</agentbrain-recall>"}}
 ```
 
 - 偏好块只放用户确认过、全局范围、标了 `ab guidance`、不带场景标签的条目，最多 800 字符；一条都没有时这个块不出现。子代理会话（`worker` 为真）只放标了 `--for-workers` 的全局偏好。
-- 提醒块每轮都有，内容就是上面那一句。`ab setup --cite on` 打开引用开关后，提醒块末尾再多一句报告要求。
+- `ab setup --cite on` 开启引用说明。开启后，首轮和后续命中线索的轮次会附带说明。后续未命中时不发送。
 - 空库、很短的 prompt、空字符串都照样有输出。只有这几种情况什么都不输出，退出码仍是 0：`prompt` 以 `/` 开头、`prompt` 不是字符串、stdin 是空的或不是合法 JSON、设了 `AGENTBRAIN_REVIEWER=1`（审稿子进程）、库打不开。
 - 手动 `ab recall <文本>` 仍然检索：命中条目最多 3 条、600 字符，embedding 超时 3 秒，都是代码常量；文本以 `/` 开头时不检索也不输出。钩子这条路径不调 embedding，也不发网络请求。
 
@@ -180,7 +180,7 @@ agy plugin install "$PWD/integrations/agy"
 
 2026-11-18 真实验收：在 pm_new 目录跑 `agy --print=…` 问模型上下文里有没有两个块。会话 `e86ab86d-aab1-406c-ae92-e3e19be73677` 的 transcript 里有 SessionStart 注入的 `<agentbrain-brief>`（`<agentbrain project="pm_new">`）和 PreInvocation 注入的 `<agentbrain-prefs>`，模型逐字引用了两块的首行。
 
-## 每轮注入装完后的验收（设计 §15.3）
+## 安装后的首轮注入验收
 
 在宿主里各做一次：在已登记仓库里 `ab remember --confirmed --global --kind rule --text … --summary …` 记一条全局规则，再 `ab guidance <id>` 标成干活偏好（或直接 `ab remember --confirmed --global --kind rule --text "汇报直接写回复正文" --summary …` 后打 guidance），开新会话，确认模型收到了 `<agentbrain-prefs>` 块里的这条偏好。钩子不再自动检索，所以“发一句和某个坑相关的话看它会不会被注入”这种验证已经不成立；要验检索，直接发 `ab search`。
 

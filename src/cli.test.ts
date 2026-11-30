@@ -1225,13 +1225,15 @@ for (const host of ["pi", "claude"] as const) test(`recall 首轮文件未创建
     const sid = "claude-error-" + i;
     rmSync(transcript_path);
     assert.match(hook("开始", sid), /<agentbrain-prefs>/);
-    const failed = { ...error, timestamp: new Date().toISOString() };
+    const timestamp = i === 0 ? new Date().toISOString() : new Date(Date.now() + 8 * 3_600_000).toISOString().replace("Z", "+08:00");
+    const failed = { ...error, timestamp };
     writeFileSync(transcript_path, [line(user), failed].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
     const retry = hook("重试", sid);
     assert.match(retry, /<agentbrain-prefs>/);
     assert.match(retry, /每个最终回答/, "同一个会话的合成报错后补发引用说明");
     assert.equal(hook("继续", sid), "", "同一条报错只允许补发一次");
     assert.deepEqual(citeFlags(sid), [1, 1, 0]);
+    t.diagnostic(JSON.stringify({ host, timestamp, cite: citeFlags(sid) }));
   }
 });
 
@@ -1265,16 +1267,25 @@ for (const host of ["pi", "codex"]) test(`recall 加固契约：${host} 无转�
   } finally { db.close(); }
 });
 
-for (const host of ["pi", "agy"]) test(`recall 加固契约：${host} 斜杠开场后仍交付首轮偏好`, (t) => {
-  const own = join(dir, `slash-first-${host}`);
+const slashOpeners = [
+  { host: "pi", label: "文本命令" },
+  { host: "agy", label: "请求包装" },
+  { host: "claude", label: "命令名在前", content: "<command-name>/plan</command-name><command-message>plan</command-message>" },
+  { host: "claude", label: "命令消息在前", content: "<command-message>plan</command-message><command-name>/plan</command-name>" },
+  { host: "claude", label: "仅本地输出", content: "<local-command-caveat>命令说明</local-command-caveat><local-command-stdout>计划已生成</local-command-stdout><local-command-stderr>诊断</local-command-stderr>" },
+];
+for (const [i, { host, label, content }] of slashOpeners.entries()) test(`recall 加固契约：${host} ${label}斜杠开场后仍交付首轮偏好`, (t) => {
+  const own = join(dir, `slash-first-${host}-${i}`);
   const pref = ab(["remember", "--global", "--confirmed", "--kind", "rule", "--text", "回答先给结论", "--summary", "偏好"], alpha, own);
   assert.equal(pref.code, 0, pref.err);
   assert.equal(ab(["guidance", pref.out.match(/\[([0-9a-f]{8})\]/)![1]], alpha, own).code, 0);
   assert.equal(ab(["setup", "--cite", "on"], alpha, own).code, 0);
-  const session_id = `slash-first-${host}`;
-  const root = host === "pi" ? transcriptDir : join(fakeHome, ".gemini/antigravity-cli/brain", session_id, ".system_generated/logs");
+  const session_id = `slash-first-${host}-${i}`;
+  const root = host === "pi" ? transcriptDir
+    : host === "claude" ? join(fakeHome, ".claude/projects/slash-first")
+    : join(fakeHome, ".gemini/antigravity-cli/brain", session_id, ".system_generated/logs");
   mkdirSync(root, { recursive: true });
-  const transcript_path = join(root, host === "pi" ? `2026-11-30_${session_id}.jsonl` : "transcript_full.jsonl");
+  const transcript_path = join(root, host === "agy" ? "transcript_full.jsonl" : `2026-11-30_${session_id}.jsonl`);
   const hook = (prompt: string) => {
     const result = recall(["recall", "--hook"], alpha, own, JSON.stringify({ prompt, session_id, transcript_path }));
     assert.equal(result.code, 0, result.err);
@@ -1284,6 +1295,9 @@ for (const host of ["pi", "agy"]) test(`recall 加固契约：${host} 斜杠开�
   const entries = host === "pi" ? [
     { type: "message", message: { role: "user", content: "/plan 开始" } },
     { type: "message", message: { role: "assistant", content: "计划已生成" } },
+  ] : host === "claude" ? [
+    { type: "user", uuid: "u1", message: { role: "user", content: [{ type: "text", text: content }] } },
+    { type: "assistant", uuid: "a1", message: { role: "assistant", content: "计划已生成" } },
   ] : [
     { type: "USER_INPUT", step_index: 0, content: "<USER_REQUEST>/plan 开始</USER_REQUEST>" },
     { type: "SYSTEM_MESSAGE", step_index: 1, content: "<agentbrain-brief>常驻规则</agentbrain-brief>" },
@@ -1294,7 +1308,7 @@ for (const host of ["pi", "agy"]) test(`recall 加固契约：${host} 斜杠开�
   assert.match(second, /<agentbrain-prefs>[\s\S]*回答先给结论/);
   assert.match(second, /每个最终回答/);
   assert.equal(hook("再继续"), "");
-  t.diagnostic(JSON.stringify({ host, second }));
+  t.diagnostic(JSON.stringify({ host, label, second }));
 });
 
 test("recall 加固契约：只传静态转写路径时 cite=on 的重复请求幂等", () => {

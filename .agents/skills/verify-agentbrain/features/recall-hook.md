@@ -5,7 +5,7 @@
 - 已提供的布尔 `worker` 优先，否则先读取规范转写中的身份。转写未落盘时，首轮偏好按当前提问判断子代理。会话状态仍保留身份待定 `null`。
 - 文本检索保留：`ab recall <文本>` 仍支持按关键词和向量召回记忆（供手动查或对照评测使用）
 - 钩子由 Claude Code、Codex、Pi、opencode 和 agy 调用。
-- 结果格式化输出：生成 `<agentbrain-recall>` 与 `<agentbrain-prefs>` 注入块，不再输出 `want_count`
+- 钩子按需生成 `<agentbrain-recall>` 和 `<agentbrain-prefs>`。`want_count` 已废弃。
 - 容灾与静默退出机制：未命中、超时或内部异常时自动接住，以退出码 0 静默退出，绝不阻断宿主正常对话
 
 ## How to get to it (user POV)
@@ -13,8 +13,8 @@
 
 ## Driving it with verify.sh
 - `printf '{"prompt":"验证规范","cwd":"%s"}\n' "$REPO" | env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node src/cli.ts recall --hook`
-- `cli-recall-first-turn` 首次调用前确认 Pi、Claude 转写不存在。核对首轮偏好和引用说明，写入首轮消息后核对静默，以及 SQLite 中后续 `cite=0`。超长首行和 Claude 同一会话 id 的合成错误重试也走真实 CLI。
-- `cli-recall-review` 核对 Pi、Codex 无转写子代理保持静默、斜杠开场后的首次交付、静态转写重复调用、后续命中时 SQLite 的 `cite=1` 和 `ab view` 的采用统计。
+- `cli-recall-first-turn` 首次调用前确认 Pi、Claude 转写不存在。核对首轮偏好和引用说明，写入首轮消息后核对静默，以及 SQLite 中后续 `cite=0`。超长首行和 Claude 合成错误重试也走真实 CLI。核对同一会话 id 在带时区偏移的合成错误后只补发一次。
+- `cli-recall-review` 核对 Pi、Codex 无转写子代理保持静默、斜杠开场后的首次交付（含 Claude 两种命令 XML 顺序和仅本地输出）、静态转写重复调用、后续命中时 SQLite 的 `cite=1` 和 `ab view` 的采用统计。
 
 ## Gotchas
 - 钩子内部必须自我 swallow 异常，异常逃逸会导致宿主阻断，因此必须保证 exit code 0

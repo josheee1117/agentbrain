@@ -125,10 +125,11 @@ export function isCodexSubagent(lines: any[]): boolean {
 const TOOL_KEEP_CHARS = 300;
 const TOOL_CALL_CHARS = 200;
 const ERRORISH = /exit code:?\s*[1-9]|exit status [1-9]|\berror\b|failed|traceback|exception|ERR_|not found|denied|panic|fatal/i;
+const LOCAL_COMMAND_OUTPUT = /<local-command-(stdout|stderr|caveat)>[\s\S]*?(?:<\/local-command-\1>|$)/g;
 const INJECTED_BLOCKS = [
   /<(agentbrain(?:-recall)?)(?:\s[^>]*)?>[\s\S]*?<\/\1>/g,
   /<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/g,
-  /<local-command-(stdout|stderr|caveat)>[\s\S]*?(?:<\/local-command-\1>|$)/g,
+  LOCAL_COMMAND_OUTPUT,
   // 宿主注入的 skill 正文、后台任务通知、Codex app 页面事件、Pi 子代理提示（§21 2026-10-13）
   /<skill\s+name="[^"]*"[^>]*>[\s\S]*?(?:<\/skill>|$)/g,
   /<task-notification>[\s\S]*?(?:<\/task-notification>|$)/g,
@@ -512,11 +513,16 @@ function sessionDeliveryEvent(line: string): SessionDeliveryEvent {
   if (e.type === "SYSTEM_MESSAGE" && typeof e.content === "string" && e.content.includes("<agentbrain-prefs>")) return "delivered";
   if (e.type === "custom_message" && e.customType === "agentbrain-recall") return "delivered";
   if (e.type === "assistant" && isClaudeApiError(e)) {
-    return { failedAt: typeof e.timestamp === "string" ? e.timestamp : null };
+    const failedAt = typeof e.timestamp === "string" ? Date.parse(e.timestamp) : NaN;
+    return { failedAt: Number.isFinite(failedAt) ? new Date(failedAt).toISOString() : null };
   }
   if (e.type === "assistant" || e.type === "PLANNER_RESPONSE") return "reply";
   if (e.type === "USER_INPUT") return isRecallPrompt(agyUserText(e.content)) ? "prompt" : undefined;
-  if (e.type === "user" && !e.isMeta && !e.isCompactSummary) return isRecallPrompt(textOf(e.message?.content)) ? "prompt" : undefined;
+  if (e.type === "user" && !e.isMeta && !e.isCompactSummary) {
+    const content = textOf(e.message?.content).replace(LOCAL_COMMAND_OUTPUT, "");
+    if (!/^\s*<command-(?:name|message)>/.test(content) && isRecallPrompt(content)) return "prompt";
+    return;
+  }
   const message = e.type === "message" ? e.message : e.type === "response_item" && e.payload?.type === "message" ? e.payload : undefined;
   if (message?.role === "assistant") return "reply";
   if (message?.role !== "user") return;
