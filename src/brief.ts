@@ -12,7 +12,7 @@ export { BriefError };
 export const BRIEF_MAX_CHARS = 2000;
 /** 场景段的单独预算（§11.10，写死的常量；整个 brief 的上限是两段之和）。 */
 export const BRIEF_SCENE_MAX_CHARS = 3000;
-/** 每个场景被动注入的规则上限（Progressive Disclosure）：高信号核心留 brief，长尾走按需触发器。 */
+/** 每个场景被动注入的规则与坑上限（Progressive Disclosure）：高信号核心留 brief，长尾走按需触发器。 */
 export const BRIEF_SCENE_MAX_RULES = 8;
 export const BRIEF_WORKER_GLOBAL_MAX_RULES = 8;
 
@@ -56,6 +56,14 @@ function lines(list: Proposition[], kinds: PropKind[], budget: number, used: str
 }
 
 const CLOSE = "\n</agentbrain>\n";
+
+/** brief 的一个通用段：rows 是范围内该段的全部已确认候选，带场景的由场景段接走。 */
+interface Section {
+  title: string;
+  rows: Proposition[];
+  kinds: PropKind[];
+  maxItems?: number;
+}
 
 /** 只在范围里有自动转正的条目时才多这一行（算进固定预算，所以尽量短；哪种来源出现了才解释哪种）。 */
 export function trustLegend(rows: readonly Proposition[]): string | null {
@@ -178,9 +186,10 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
   let head = "";
   const before: string[] = [];
   const after: string[] = [];
-  const sections: { title: string; rows: Proposition[]; kinds: PropKind[]; maxItems?: number }[] = [];
-  // 场景筛选前先定范围（§11.10）：这里放范围内所有被动规则（含未确认与带场景的，排除 on_demand）。
-  let scopeRules: Proposition[] = [];
+  const sections: Section[] = [];
+  // 场景筛选前先定范围（§11.10）：这里放范围内所有被动条目（含未确认、带场景、全部种类，排除 on_demand）。
+  // 索引行按它数，所以决定和事实也算；进不进 brief 由各段的 kinds 决定。
+  let scopeAll: Proposition[] = [];
   let onDemandInScope: Proposition[] = [];
   let noteFor = (n: number) => `还有 ${n} 条放不下，用 ab search 查。`;
 
@@ -190,15 +199,15 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
     const mine = all.filter((p) => p.project_id === pid);
     head = `<agentbrain project="${project.name}" worker>`;
     const rules = global.filter((p) => p.kind === "rule" && p.for_workers);
-    scopeRules = [...rules, ...mine.filter((p) => p.kind === "rule")];
+    scopeAll = [...global.filter((p) => p.for_workers), ...mine];
     onDemandInScope = allOnDemand.filter((p) => (p.project_id === null ? p.for_workers && p.kind === "rule" : p.project_id === pid));
     pending.push(...rules.filter((p) => !p.confirmed));
     pending.push(...mine.filter((p) => (p.kind === "pitfall" || p.kind === "rule") && !p.confirmed));
     sections.push(
-      { title: "全局规则（子代理也要看）：", rows: rules.filter((p) => p.confirmed && !p.scenes.length), kinds: ["rule"], maxItems: BRIEF_WORKER_GLOBAL_MAX_RULES },
+      { title: "全局规则（子代理也要看）：", rows: rules.filter((p) => p.confirmed), kinds: ["rule"], maxItems: BRIEF_WORKER_GLOBAL_MAX_RULES },
       {
         title: `${project.name} 的坑与规则（最近在前；与现场证据冲突时信现场）：`,
-        rows: mine.filter((p) => p.confirmed && !p.scenes.length),
+        rows: mine.filter((p) => p.confirmed),
         kinds: ["pitfall", "rule"],
       },
     );
@@ -207,11 +216,11 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
     const idByName = new Map(store.listProjects().map((p) => [p.name, p.id]));
     const pmId = idByName.get("pm");
     const pm = all.filter((p) => p.project_id === pmId);
-    scopeRules = [...global, ...pm].filter((p) => p.kind === "rule");
+    scopeAll = [...global, ...pm];
     onDemandInScope = allOnDemand.filter((p) => p.project_id === null || p.project_id === pmId);
     pending.push(...global.filter((p) => (p.kind === "rule" || p.kind === "pitfall") && !p.confirmed));
-    sections.push({ title: "全局规则与坑（最近在前）：", rows: global.filter((p) => p.confirmed && !p.scenes.length), kinds: ["rule", "pitfall"] });
-    const pmRows = pm.filter((p) => p.confirmed && !p.scenes.length && (p.kind === "rule" || p.kind === "pitfall"));
+    sections.push({ title: "全局规则与坑（最近在前）：", rows: global.filter((p) => p.confirmed), kinds: ["rule", "pitfall"] });
+    const pmRows = pm.filter((p) => p.confirmed && (p.kind === "rule" || p.kind === "pitfall"));
     if (pmRows.length) sections.push({ title: "pm 的坑与规则（最近在前）：", rows: pmRows, kinds: ["rule", "pitfall"] });
     const overview = loadRegistry()
       .filter((e) => e.path)
@@ -226,15 +235,15 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
     const pid = store.ensureProject(project.name);
     const mine = all.filter((p) => p.project_id === pid);
     head = `<agentbrain project="${project.name}">`;
-    scopeRules = [...global.filter((p) => p.kind === "rule"), ...mine.filter((p) => p.kind === "rule")];
+    scopeAll = [...global, ...mine];
     onDemandInScope = allOnDemand.filter((p) => p.project_id === null || p.project_id === pid);
     pending.push(...global.filter((p) => (p.kind === "rule" || p.kind === "pitfall") && !p.confirmed));
     pending.push(...mine.filter((p) => !p.confirmed));
     sections.push(
-      { title: "全局规则与坑：", rows: global.filter((p) => p.confirmed && !p.scenes.length), kinds: ["rule", "pitfall"] },
+      { title: "全局规则与坑：", rows: global.filter((p) => p.confirmed), kinds: ["rule", "pitfall"] },
       {
         title: `${project.name} 的坑与规则（最近在前；与现场证据冲突时信现场）：`,
-        rows: mine.filter((p) => p.confirmed && !p.scenes.length),
+        rows: mine.filter((p) => p.confirmed),
         kinds: ["pitfall", "rule"],
       },
     );
@@ -243,21 +252,25 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
     after.push(`决定 ${decisions} 条、事实 ${notes} 条：用 ab search 查，ab get 看当时的讨论。`);
   } else {
     head = '<agentbrain scope="unregistered">';
-    scopeRules = global.filter((p) => p.kind === "rule");
+    scopeAll = global;
     onDemandInScope = allOnDemand.filter((p) => p.project_id === null);
     before.push("当前目录不是已登记项目，只给出全局记忆。");
     pending.push(...global.filter((p) => (p.kind === "rule" || p.kind === "pitfall") && !p.confirmed));
-    sections.push({ title: "全局规则与坑：", rows: global.filter((p) => p.confirmed && !p.scenes.length), kinds: ["rule", "pitfall"] });
+    sections.push({ title: "全局规则与坑：", rows: global.filter((p) => p.confirmed), kinds: ["rule", "pitfall"] });
   }
 
-  const inScopeRules = scopeRules.filter((p) => p.confirmed);
-  const sceneTitle = scenes.length ? `场景规则（${scenes.map((s) => SCENE_LABEL[s]).join("、")}）：` : "";
-  const sceneRows = scenes.length ? inScopeRules.filter((p) => p.scenes.some((s) => scenes.includes(s))) : [];
+  // 带场景的条目改走场景段，各通用段只留不分场景的（§11.10，2026-12-01 起坑也能带场景）
+  const generalRows = (s: Section): Proposition[] => s.rows.filter((p) => !p.scenes.length);
+  const sceneTitle = scenes.length ? `场景规则与坑（${scenes.map((s) => SCENE_LABEL[s]).join("、")}）：` : "";
+  const sceneRows = scenes.length
+    ? sections.flatMap((s) => s.rows.filter((p) => s.kinds.includes(p.kind) && p.scenes.some((x) => scenes.includes(x))))
+    : [];
   if (scenes.length) head = head.slice(0, -1) + ` scene="${scenes.join(",")}">`;
   else {
-    // 没给场景时只多一行索引（同一范围计数；0 条的场景不列）
-    const per = SCENES.map((s) => [SCENE_LABEL[s], inScopeRules.filter((p) => p.scenes.includes(s)).length] as const).filter(([, n]) => n > 0);
-    if (per.length) before.push(`场景规则：${per.map(([label, n]) => `${label} ${n}`).join(" / ")} 条；进入该场景先 ab search --scene <场景>`);
+    // 没给场景时只多一行索引（同一范围、全部种类计数；0 条的场景不列）
+    const indexed = scopeAll.filter((p) => p.confirmed);
+    const per = SCENES.map((s) => [SCENE_LABEL[s], indexed.filter((p) => p.scenes.includes(s)).length] as const).filter(([, n]) => n > 0);
+    if (per.length) before.push(`场景条目：${per.map(([label, n]) => `${label} ${n}`).join(" / ")} 条；进入该场景先 ab search --scene <场景>`);
   }
 
   const tails = [
@@ -273,9 +286,9 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
         : `另有 ${pending.length} 条 agent 自记未确认（ab search 可见）。用户明确说认可才执行 ab confirm <id>，不要自己确认。`,
     );
 
-  const legend = trustLegend([...sections.flatMap((s) => s.rows.filter((p) => s.kinds.includes(p.kind))), ...sceneRows]);
+  const legend = trustLegend([...sections.flatMap((s) => generalRows(s).filter((p) => s.kinds.includes(p.kind))), ...sceneRows]);
   if (legend) before.push(legend);
-  const candidates = sections.reduce((n, s) => n + s.rows.filter((p) => s.kinds.includes(p.kind)).length, 0);
+  const candidates = sections.reduce((n, s) => n + generalRows(s).filter((p) => s.kinds.includes(p.kind)).length, 0);
   const noteReserve = candidates > 0 ? noteFor(candidates) : "";
   // 冲突提醒和到期摘要算进固定预算，跟 SEARCH_HINT 同级：超预算时先截条目，不截这行（§8.13.7、§8.14）。
   const conflict = conflictReminder(store, project?.name);
@@ -293,7 +306,7 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
     const inbox = briefInboxBlock(store, pmScope ? undefined : project?.name, pmScope);
     if (inbox) {
       const baseAvail = contentBudgets(baseFixed, titles, BRIEF_MAX_CHARS - sceneReserve).reduce((a, b) => a + b, 0);
-      const minRules = sections.some((s) => s.rows.length > 0) ? Math.min(MIN_RULES_BUDGET, Math.floor(baseAvail / 2)) : 0;
+      const minRules = sections.some((s) => generalRows(s).length > 0) ? Math.min(MIN_RULES_BUDGET, Math.floor(baseAvail / 2)) : 0;
       const inboxCap = Math.max(0, baseAvail - minRules - 1);
       const fitted = fitInboxBlock(inbox, inboxCap);
       if (fitted) tails.push(fitted);
@@ -307,7 +320,7 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
   let hidden = 0;
   const body: string[] = [];
   sections.forEach((s, i) => {
-    const got = lines(s.rows, s.kinds, budgets[i] ?? 0, used, s.maxItems);
+    const got = lines(generalRows(s), s.kinds, budgets[i] ?? 0, used, s.maxItems);
     hidden += got.hidden;
     if (got.text) body.push(s.title + "\n" + got.text.trimEnd());
   });
@@ -318,7 +331,7 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
     const triggerCost = rawTrigger ? rawTrigger.length + 2 : 0;
     const got = lines(
       sceneRows,
-      ["rule"],
+      ["rule", "pitfall"],
       Math.max(0, BRIEF_SCENE_MAX_CHARS - sceneTitle.length - 1 - SCENE_OVERHEAD_RESERVE - triggerCost),
       used,
       BRIEF_SCENE_MAX_RULES,

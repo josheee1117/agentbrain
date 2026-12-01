@@ -128,9 +128,9 @@ export interface RememberBody extends ModelProvenance {
   guidance?: boolean;
   /** 按需检索条目：保持已确认与可检索，但不进被动 brief 注入。 */
   on_demand?: boolean;
-  /** 永久安全红线（L0）：豁免使用率衰减降级与超期归档，必须常驻（上限 15 条）。 */
+  /** 永久安全红线（红线档，§10.3）：豁免使用率衰减降级与超期归档，必须常驻（上限 15 条）。 */
   redline?: boolean;
-  /** 只对规则有意义（§11.10）。空/缺省表示不分场景。 */
+  /** 场景标签（§11.10）：2026-12-01 起四种 kind 都能打。空/缺省表示不分场景。 */
   scenes?: Scene[];
   /** 旧版本（v3 候选区，§8.8 前）写下的候选标记。投影时忽略：条目照常是有效的未确认条目。 */
   candidate?: boolean;
@@ -298,7 +298,7 @@ export interface Proposition {
   guidance: boolean;
   /** 按需检索标记：true 时不进被动 brief，仍留在 search / get。 */
   on_demand: boolean;
-  /** 永久安全红线（L0）：豁免衰减降级与归档。 */
+  /** 永久安全红线（红线档，§10.3）：豁免衰减降级与归档。 */
   redline: boolean;
   /** 场景标签（§11.10）；旧数据缺字段为 []。 */
   scenes: Scene[];

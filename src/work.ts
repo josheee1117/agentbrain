@@ -656,7 +656,7 @@ export function admit(
       ...(c.valid_days ? { valid_days: c.valid_days } : {}),
       ...(c.said_at ? { said_at: c.said_at } : {}),
       ...(c.guidance ? { guidance: true } : {}),
-      ...(c.scenes?.length && !c.guidance && c.kind === "rule" ? { scenes: c.scenes } : {}),
+      ...(c.scenes?.length && !c.guidance ? { scenes: c.scenes } : {}),
       ...(c.on_demand && !c.guidance ? { on_demand: true } : {}),
       ...(c.body ? { body: c.body } : {}),
       ...(c.alternatives ? { alternatives: c.alternatives } : {}),

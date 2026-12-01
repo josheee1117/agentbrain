@@ -48,7 +48,7 @@ test("SCENES 扩展支持 test 阶段，且 SCHEMA_VERSION 保持 1 不变", () 
     });
     const out = brief(s, alpha, undefined, true, [], ["test"]);
     assert.match(out, /scene="test"/);
-    assert.match(out, /场景规则（测试）：/);
+    assert.match(out, /场景规则与坑（测试）：/);
     assert.match(out, new RegExp(id.slice(0, 8)));
     assert.match(out, /按需触发器：本地起实例防串流/);
   } finally {
@@ -162,7 +162,7 @@ test("Progressive Disclosure：--on-demand 移出被动 brief、专属性优先�
   // 单场景专属规则（KW9..KW2）优先于三场景跨标规则（KW11, KW10）
   assert.match(briefOut.stdout, /KW9/);
   assert.doesNotMatch(briefOut.stdout, /KW11/);
-  const sceneLines = (briefOut.stdout.split("场景规则（开发）：")[1] ?? "")
+  const sceneLines = (briefOut.stdout.split("场景规则与坑（开发）：")[1] ?? "")
     .split("\n")
     .filter((l) => l.startsWith("- ["));
   assert.equal(sceneLines.length, BRIEF_SCENE_MAX_RULES);

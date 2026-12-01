@@ -210,7 +210,7 @@ db.close();
     # 3b. scene tags (§11.10): remember --scene → brief index line → tag 改 → brief --worker --scene
     step cli-scene-remember env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" remember --confirmed --global --for-workers --kind rule --text "场景规范：开发先写测试（verify）" --summary "场景标签" --scene design
     SCENE_ID=$(sed -n 's/^已记住 \[\([0-9a-f]\{8\}\)\].*/\1/p' "$EV/cli-scene-remember.log" 2>/dev/null | head -1)
-    step cli-scene-brief-index bash -c "(cd '$REPO' && env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' brief) > '$EV/cli-scene-brief-index.log' 2>&1; grep -qF '场景规则：设计 1 条；进入该场景先 ab search --scene <场景>' '$EV/cli-scene-brief-index.log'"
+    step cli-scene-brief-index bash -c "(cd '$REPO' && env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' brief) > '$EV/cli-scene-brief-index.log' 2>&1; grep -qF '场景条目：设计 1 条；进入该场景先 ab search --scene <场景>' '$EV/cli-scene-brief-index.log'"
     step cli-scene-brief-index-out bash -c "! grep -qF '场景规范：开发先写测试（verify）' '$EV/cli-scene-brief-index.log'"
     step cli-scene-tag env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" tag "$SCENE_ID" --scene design,code
     drive_brief_worker_scene(){
@@ -219,6 +219,7 @@ db.close();
     step cli-scene-brief-worker drive_brief_worker_scene
     step cli-scene-brief-worker-text bash -c "grep -qF '场景规范：开发先写测试（verify）' '$EV/cli-scene-brief-worker.log'"
     step cli-scene-brief-worker-head bash -c "grep -qF 'worker scene=\"code\"' '$EV/cli-scene-brief-worker.log'"
+    step cli-scene-brief-worker-title bash -c "grep -qF '场景规则与坑（开发）：' '$EV/cli-scene-brief-worker.log'"
     step cli-scene-search env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" search --scene code
     step cli-scene-search-text bash -c "grep -qF '场景规范：开发先写测试（verify）' '$EV/cli-scene-search.log'"
     step cli-scene-search-mixed bash -c "! env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene code 测试 >/dev/null 2>&1"
@@ -226,12 +227,26 @@ db.close();
     step cli-scene-remember-unconfirmed env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" remember --global --kind rule --text "未确认场景规则（verify）" --summary "场景标签" --scene code
     step cli-scene-search-unconfirmed env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" search --scene code
     step cli-scene-search-unconfirmed-mark bash -c "grep -qE '\[未确认.*\].*未确认场景规则（verify）' '$EV/cli-scene-search-unconfirmed.log'"
-    # 边界报错：非 rule 带 --scene、未知场景值、search --scene 配其他 --kind、场景与 guidance 互斥
-    step cli-scene-reject-non-rule bash -c "! env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' remember --global --confirmed --kind pitfall --text 坑 --summary 验证 --scene code 2>'$EV/cli-scene-reject-non-rule.log'"
-    step cli-scene-reject-non-rule-text bash -c "grep -qF '只能用于规则' '$EV/cli-scene-reject-non-rule.log'"
+    # 2026-12-01：场景对全部种类开放。坑进场景段、决定只在 search 里列、tag 对坑开放（§11.10.2）
+    drive_scene_pitfall(){
+      (cd "$REPO" && env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" remember --confirmed --kind pitfall --text "场景坑：测试先起测试环境（verify）" --summary "场景标签" --scene test)
+    }
+    step cli-scene-pitfall drive_scene_pitfall
+    SCENE_PIT_ID=$(sed -n 's/^已记住 \[\([0-9a-f]\{8\}\)\].*/\1/p' "$EV/cli-scene-pitfall.log" 2>/dev/null | head -1)
+    drive_scene_decision(){
+      (cd "$REPO" && env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" remember --confirmed --kind decision --text "场景决定：验收走真实环境（verify）" --summary "场景标签" --scene test)
+    }
+    step cli-scene-decision drive_scene_decision
+    step cli-scene-brief-test bash -c "(cd '$REPO' && env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' brief --scene test) > '$EV/cli-scene-brief-test.log' 2>&1; grep -qF '场景规则与坑（测试）：' '$EV/cli-scene-brief-test.log' && grep -qF '场景坑：测试先起测试环境（verify）' '$EV/cli-scene-brief-test.log'"
+    step cli-scene-brief-test-decision-out bash -c "! grep -qF '场景决定：验收走真实环境（verify）' '$EV/cli-scene-brief-test.log'"
+    step cli-scene-brief-test-general-out bash -c "! grep -B100 '场景规则与坑（测试）：' '$EV/cli-scene-brief-test.log' | grep -qF '场景坑：测试先起测试环境（verify）'"
+    step cli-scene-search-test bash -c "(cd '$REPO' && env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene test) > '$EV/cli-scene-search-test.log' 2>&1; grep -qF '场景坑：测试先起测试环境（verify）' '$EV/cli-scene-search-test.log' && grep -qF '场景决定：验收走真实环境（verify）' '$EV/cli-scene-search-test.log'"
+    step cli-scene-search-test-kind bash -c "(cd '$REPO' && env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene test --kind pitfall) > '$EV/cli-scene-search-test-kind.log' 2>&1; grep -qF '场景坑：测试先起测试环境（verify）' '$EV/cli-scene-search-test-kind.log' && ! grep -qF '场景决定：验收走真实环境（verify）' '$EV/cli-scene-search-test-kind.log'"
+    step cli-scene-tag-pitfall env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" tag "$SCENE_PIT_ID" --scene code
+    # 边界报错：未知场景值、未知 --kind、场景与 guidance 互斥
     step cli-scene-reject-unknown bash -c "! env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene nope 2>'$EV/cli-scene-reject-unknown.log'"
     step cli-scene-reject-unknown-text bash -c "grep -qF '必须是 design|code|test|review' '$EV/cli-scene-reject-unknown.log'"
-    step cli-scene-search-kind bash -c "env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene code --kind pitfall 2>&1 | grep -qF '只列规则'"
+    step cli-scene-search-bad-kind bash -c "! env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene code --kind nope >/dev/null 2>&1"
     step cli-scene-guidance-conflict bash -c "! env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' guidance '$SCENE_ID' 2>'$EV/cli-scene-guidance-conflict.log'"
     step cli-scene-guidance-conflict-text bash -c "grep -qF '不能同时标成干活偏好' '$EV/cli-scene-guidance-conflict.log'"
 

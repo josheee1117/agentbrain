@@ -1,11 +1,11 @@
 /**
- * 四层记忆生命周期自动流转（L0 永久安全红线 / L1 常驻核心 / L2 按需温层 / L3 抽取草稿试用期）：
+ * 四档注入档位之间的自动流转（红线 / 常驻 / 按需 / 草稿，§10.3；档位名 2026-12-01 从 L0–L3 改过来）：
  * - 只发标准 L1 事件（confirm / tag / archive），SCHEMA_VERSION 保持 1，全部动作可逆；
- * - L0（redline=true，上限 15 条）：永久豁免使用率衰减降级与超期归档；
- * - L3 → L1/L2 自动转正：无争议未确认条目满足跨会话印证（≥2 独立会话）或实盘采纳（≥2 会话引用/查看）自动 confirm；
- * - 单会话代码核验（confirmed_by="code" 且 0 采纳、<2 会话）：落入 L2（on_demand=true），不挤占被动 brief；
- * - L1 → L2 衰减降级：cite 开启时，按零采纳窗口将机器确认的条目标为按需。
- * - L3 超期归档：未确认抽取草稿满 14 天，从未交付或采纳，且没有独立印证或代码证据。
+ * - 红线（redline=true，上限 15 条）：永久豁免使用率衰减降级与超期归档；
+ * - 草稿 → 常驻/按需 自动转正：无争议未确认条目满足跨会话印证（≥2 独立会话）或实盘采纳（≥2 会话引用/查看）自动 confirm；
+ * - 单会话代码核验（confirmed_by="code" 且 0 采纳、<2 会话）：落入按需档（on_demand=true），不挤占被动 brief；
+ * - 常驻 → 按需 衰减降级：cite 开启时，按零采纳窗口将机器确认的条目标为按需。
+ * - 草稿超期归档：未确认抽取草稿满 14 天，从未交付或采纳，且没有独立印证或代码证据。
  */
 import { ownClock } from "./expiry.ts";
 import type { ArchiveBody, ConfirmBody, Proposition, TagBody } from "./l2.ts";
@@ -160,7 +160,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
   const activeList = [...props.values()].filter((p) => p.state === "active").sort((a, b) => a.seq - b.seq);
 
   for (const p of activeList) {
-    if (p.redline) continue; // L0 安全红线永久豁免自动降级与归档
+    if (p.redline) continue; // 红线档永久豁免自动降级与归档
 
     const tel = telemetry.get(p.id);
     const sessions = distinctSessionKeys(p);
@@ -177,7 +177,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
         !p.superseded_draft &&
         p.pending_corrections.length === 0;
 
-      // 1. L3 -> L1/L2 隐式自动转正（跨会话印证优先，其次多会话实盘采纳）
+      // 1. 草稿 -> 常驻/按需 隐式自动转正（跨会话印证优先，其次多会话实盘采纳）
       if (cleanUnconfirmed && sessions.length >= PROMOTE_MIN_SESSIONS) {
         const body: ConfirmBody = { by: "corroboration", sessions };
         appends.push({ kind: "confirm", project_id: p.project_id, session_id: null, target_id: p.id, body });
@@ -205,7 +205,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
         continue;
       }
 
-      // 2. L3 满 14 天仍无交付或采纳的抽取草稿归档。
+      // 2. 草稿满 14 天仍无交付或采纳的抽取草稿归档。
       const targetsConfirmed = !!(p.supersedes && props.get(p.supersedes)?.confirmed);
       if (
         p.origin === "extract" &&
@@ -231,7 +231,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
 
     if (p.on_demand) continue;
 
-    // 3. 单会话代码核验转正条目：未获实盘采纳前留在 L2 温层（on_demand=true），避免直接挤占被动 brief
+    // 3. 单会话代码核验转正条目：未获实盘采纳前留在按需档（on_demand=true），避免直接挤占被动 brief
     if (p.confirmed_by === "code" && !tel?.adoptedEver && sessions.length < PROMOTE_MIN_SESSIONS) {
       const body: TagBody = { on_demand: true };
       appends.push({ kind: "tag", project_id: p.project_id, session_id: null, target_id: p.id, body });
@@ -246,7 +246,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
       continue;
     }
 
-    // 4. L1 -> L2 使用率衰减降级：高频注入零采纳，或满 60 天有注入仍零采纳
+    // 4. 常驻 -> 按需 使用率衰减降级：高频注入零采纳，或满 60 天有注入仍零采纳
     if (!cite || p.confirmed_by === "user" || !tel) continue;
     const highInjectZeroCite = tel.briefInj30d >= DEMOTE_MIN_BRIEF_INJECTIONS && tel.adopted30d === 0;
     const idleLongZeroCite =
@@ -282,12 +282,12 @@ export function formatLifecycleReport(r: LifecycleReport): string {
     r.archivedDrafts.length;
 
   const lines: string[] = [
-    `${r.dryRun ? "预演，未写入。" : "已执行四层生命周期流转。"}当前 L0 安全红线 ${r.redlineCount}/${REDLINE_MAX} 条；本次变更 ${totalChanged} 条：`,
+    `${r.dryRun ? "预演，未写入。" : "已执行四档注入档位流转。"}当前红线 ${r.redlineCount}/${REDLINE_MAX} 条；本次变更 ${totalChanged} 条：`,
     `  自动转正（跨会话印证）: ${r.promotedCorroboration.length} 条`,
     `  自动转正（实盘采纳）: ${r.promotedAdoption.length} 条`,
-    `  代码核验归入按需温层（L2）: ${r.warmTieredCode.length} 条`,
-    `  衰减降级为按需温层（L1→L2）: ${r.demotedToOnDemand.length} 条`,
-    `  超 ${UNUSED_EXTRACT_ARCHIVE_DAYS} 天零使用草稿归档（L3）: ${r.archivedDrafts.length} 条`,
+    `  代码核验归入按需档: ${r.warmTieredCode.length} 条`,
+    `  常驻衰减降级为按需档: ${r.demotedToOnDemand.length} 条`,
+    `  超 ${UNUSED_EXTRACT_ARCHIVE_DAYS} 天零使用草稿归档: ${r.archivedDrafts.length} 条`,
   ];
 
   const section = (title: string, items: LifecycleActionItem[]) => {
@@ -301,8 +301,8 @@ export function formatLifecycleReport(r: LifecycleReport): string {
 
   section("跨会话印证转正", r.promotedCorroboration);
   section("实盘采纳转正", r.promotedAdoption);
-  section("代码核验归入按需温层", r.warmTieredCode);
-  section("L1→L2 衰减降级", r.demotedToOnDemand);
-  section("L3 草稿自动归档", r.archivedDrafts);
+  section("代码核验归入按需档", r.warmTieredCode);
+  section("常驻衰减降级为按需档", r.demotedToOnDemand);
+  section("草稿自动归档", r.archivedDrafts);
   return lines.join("\n");
 }

@@ -669,3 +669,41 @@ test("回归 5：下游展示口径对齐 origin=auto（brief、view、ab get �
   assert.equal(getOut.status, 0);
   assert.match(getOut.out, new RegExp(`\\[${createdId.slice(0, 8)}\\] 收口提炼: mock-auto`));
 });
+
+test("场景扩到全部种类（S1）：规则、坑、决定的 scenes 都写进库，非法值丢掉", async (t) => {
+  const e = setupSandbox(t);
+  const store = new Store(join(e.ab, "store.db"), join(e.ab, "index.db"));
+  t.after(() => store.close());
+  store.ensureProject("alpha");
+  const spec = join(e.dir, "spec.md");
+  writeFileSync(spec, "# 场景\n收口时给每条结论判场景。\n");
+
+  const chat: Chat = async () => ({
+    message: {
+      role: "assistant",
+      content: JSON.stringify({
+        candidates: [
+          { kind: "rule", text: "收口规则带开发场景", scenes: ["code"], anchors: ["src/synth.ts"] },
+          { kind: "pitfall", text: "收口坑带测试场景", scenes: ["test", "bogus"], anchors: ["src/core.ts"] },
+          { kind: "decision", text: "收口决定带设计场景", scenes: ["design"], anchors: ["src/中文模块.ts"] },
+        ],
+      }),
+    },
+    tokens: 30,
+  });
+
+  const res = await synthesizeProject({
+    store,
+    project: "alpha",
+    registry: e.registry,
+    specs: [spec],
+    chat,
+    model: "mock-scene",
+  });
+  assert.equal(res.created.length, 3, JSON.stringify(res.skipped));
+  const props = store.project().props;
+  const sceneOf = (needle: string) => props.get(res.created.find((c) => c.text.includes(needle))!.id!)!.scenes;
+  assert.deepEqual(sceneOf("规则"), ["code"]);
+  assert.deepEqual(sceneOf("坑"), ["test"]);
+  assert.deepEqual(sceneOf("决定"), ["design"]);
+});

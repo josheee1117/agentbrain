@@ -379,7 +379,7 @@ project：这条记到哪个项目名下，取已登记项目清单里的名字�
 project_anchor：指向非会话项目时必填，写本窗口或前置背景里出现该项目名或仓库路径的那一轮编号（格式同 anchor，前缀照抄：#3 或 #c1）。
 body：决定、事实（note）、坑的详情正文，最多 ${MAX_BODY_CHARS} 字；rule 不能带正文。
 alternatives：最多 ${ALTERNATIVES_MAX} 项，option 和 rejected_because 各最多 ${ALTERNATIVE_FIELD_MAX_CHARS} 字。
-suggested_scenes（可选，仅 kind="rule" 且 guidance=false 时填）：数组，元素取自 design|code|test|review（只在某阶段用得上的规则填对应阶段；全阶段通用填 []）。
+suggested_scenes（可选，guidance=false 时填，四种 kind 都能填）：数组，元素取自 design|code|test|review（只在某阶段用得上才填对应阶段；全阶段通用填 []）。
 tier（可选，guidance=false 时填 "core" 或 "on_demand"）：每次做同类任务都会用到的高频核心规则/大坑填 "core"；只在特定模块、特定中间件、特定命令或偶发边缘条件下才用得上的窄域经验填 "on_demand"（入库后走按需检索与条件触发，不挤占常驻上下文）。
 valid_days（可选）：你估计这条多少天内仍然有效（7 到 730 的整数）。拿不准就不写。
 
@@ -716,7 +716,8 @@ export function validate(raw: unknown, win: ExtractWindow, neighbors: Propositio
     // 旧条目还带着旧键：候选本身没有正文和方案时同一条内容，不该再写一遍；带详情的是新内容，照常写入（§21 2026-11-03）。
     const legacyKey = sha256(`${windowId}|${c.kind}|${norm(cleanText)}`);
     const rawScenes = Array.isArray(c.suggested_scenes) ? c.suggested_scenes : Array.isArray(c.scenes) ? c.scenes : [];
-    const scenes = c.kind === "rule" && c.guidance !== true
+    // 2026-12-01：场景对全部种类开放（§11.10.2），只和 guidance 互斥
+    const scenes = c.guidance !== true
       ? [...new Set(rawScenes.filter((s: unknown): s is Scene => typeof s === "string" && (SCENES as readonly string[]).includes(s)))]
       : [];
     const onDemand = c.guidance !== true && (c.tier === "on_demand" || c.on_demand === true);

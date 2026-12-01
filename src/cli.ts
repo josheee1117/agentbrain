@@ -636,7 +636,6 @@ async function cmdRemember(argv: string[]): Promise<void> {
   const kind = values.kind as PropKind | undefined;
   if (!kind || !KINDS.includes(kind)) die(`--kind 必须是 ${KINDS.join("|")}`);
   const scenes = values.scene === undefined ? undefined : parseScenes(values.scene, false);
-  if (scenes && kind !== "rule") die("--scene 只能用于规则（--kind rule）");
   if (!values.text) die("缺少 --text");
   if (!values.summary) die("缺少 --summary");
   if (values["for-workers"] && !values.global) die("--for-workers 只能和 --global 一起用");
@@ -721,11 +720,10 @@ async function cmdSearch(argv: string[]): Promise<void> {
   });
   const scenes = values.scene === undefined ? [] : parseScenes(values.scene, false);
   const query = positionals.join(" ");
-  if (scenes.length && query) die("ab search --scene 只列出该场景的规则，不和关键词同用");
+  if (scenes.length && query) die("ab search --scene 只列出该场景的条目，不和关键词同用");
   if (!query && !scenes.length) die("用法: ab search <关键词…>");
   if (values.kind && !KINDS.includes(values.kind as PropKind)) die(`--kind 必须是 ${KINDS.join("|")}`);
-  // 场景分支只列规则、只看有效条目（brief 的已确认门槛不变）
-  if (scenes.length && values.kind && values.kind !== "rule") die("ab search --scene 只列规则，不能配 --kind 其他种类");
+  // 场景分支列范围内全部种类（2026-12-01，§11.10.2），--kind 再筛一层；只看有效条目
   if (scenes.length && values.archived) die("ab search --scene 不查归档条目，--archived 不能和 --scene 同用");
   if (values.project && values.all) die("--project 与 --all 不能同时用");
 
@@ -755,10 +753,11 @@ async function cmdSearch(argv: string[]): Promise<void> {
       // 未确认的也列（带 [未确认] 标记）：场景内条目本来就少，用户要看得全。
       const inScope = (p: Proposition) =>
         projects === "all" || (p.project_id === null ? includeGlobal : projects.includes(p.project_id));
+      const onlyKind = values.kind as PropKind | undefined;
       const rows = [...props.values()]
-        .filter((p) => p.state === "active" && p.kind === "rule" && p.scenes.some((s) => scenes.includes(s)) && inScope(p))
+        .filter((p) => p.state === "active" && (!onlyKind || p.kind === onlyKind) && p.scenes.some((s) => scenes.includes(s)) && inScope(p))
         .sort((a, b) => b.seq - a.seq);
-      if (!rows.length) console.log("没有该场景的规则。");
+      if (!rows.length) console.log(`没有该场景的${onlyKind ? KIND_LABEL[onlyKind] : "条目"}。`);
       const links = linkIndex(props, projection.relations);
       for (const p of rows) {
         console.log(`[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${searchDetail(p.text, p)}`);
@@ -1333,7 +1332,6 @@ function cmdTag(argv: string[]): void {
     const p = findByPrefix(store, positionals[0]);
     const body: TagBody = {};
     if (hasScene) {
-      if (p.kind !== "rule") die(`--scene 只能用于规则，这条是 ${KIND_LABEL[p.kind]}: ${short(p.id)}`);
       if (scenes!.length && p.guidance)
         die(`[${short(p.id)}] 是干活偏好（guidance），不能带场景；先 ab guidance ${short(p.id)} --off`);
       body.scenes = scenes;
@@ -1341,12 +1339,12 @@ function cmdTag(argv: string[]): void {
     if (hasRedline) {
       const wantRedline = values.redline === true;
       if (wantRedline && (!p.confirmed || p.confirmed_by !== "user")) {
-        die(`[${short(p.id)}] 必须先由用户本人确认，才能标为安全红线（L0）`);
+        die(`[${short(p.id)}] 必须先由用户本人确认，才能标为安全红线`);
       }
       if (wantRedline && !p.redline) {
         const cur = countActiveRedlines(store.project().props.values());
         if (cur >= REDLINE_MAX) {
-          die(`安全红线（L0）上限为 ${REDLINE_MAX} 条，当前已有 ${cur} 条；请先用 ab tag <id> --no-redline 腾出名额`);
+          die(`安全红线上限为 ${REDLINE_MAX} 条，当前已有 ${cur} 条；请先用 ab tag <id> --no-redline 腾出名额`);
         }
       }
       body.redline = wantRedline;
@@ -1356,7 +1354,7 @@ function cmdTag(argv: string[]): void {
       if (values["on-demand"] && p.guidance)
         die(`[${short(p.id)}] 是常驻干活偏好（guidance），不能同时标成按需；先 ab guidance ${short(p.id)} --off`);
       if (values["on-demand"] && (body.redline ?? p.redline))
-        die(`[${short(p.id)}] 是安全红线（L0），不能同时标成按需；先 ab tag ${short(p.id)} --no-redline`);
+        die(`[${short(p.id)}] 是安全红线，不能同时标成按需；先 ab tag ${short(p.id)} --no-redline`);
       body.on_demand = values["on-demand"] === true;
     }
     let anchorInfo: { anchors?: string[]; anchorHead?: string; isNone: boolean } | null = null;
@@ -1370,7 +1368,7 @@ function cmdTag(argv: string[]): void {
     const out: string[] = [];
     if (hasScene) out.push(scenes!.length ? `已设场景 [${short(p.id)}] ${scenes!.join(",")}: ${p.text}` : `已清空场景 [${short(p.id)}]: ${p.text}`);
     if (anchorInfo) out.push(anchorInfo.isNone ? `已清空锚点 [${short(p.id)}]: ${p.text}` : `已设锚点 [${short(p.id)}] ${anchorInfo.anchors!.join("，")}: ${p.text}`);
-    if (hasRedline) out.push(body.redline ? `已设为安全红线（L0 豁免衰减） [${short(p.id)}]: ${p.text}` : `已取消安全红线 [${short(p.id)}]: ${p.text}`);
+    if (hasRedline) out.push(body.redline ? `已设为安全红线（豁免衰减） [${short(p.id)}]: ${p.text}` : `已取消安全红线 [${short(p.id)}]: ${p.text}`);
     if (hasOnDemand) out.push(body.on_demand ? `已设为按需检索（不进被动 brief） [${short(p.id)}]: ${p.text}` : `已恢复进被动 brief [${short(p.id)}]: ${p.text}`);
     console.log(out.join("\n"));
   } finally {
@@ -2082,7 +2080,7 @@ function cmdStatus(argv: string[] = []): void {
 const USAGE = `用法:
   ab brief [项目名] [--worker] [--scene design,code,test,review]
                                     开工先跑：全局规则 + 当前项目的坑与规则；--worker 给被派活的子代理
-                                    --scene 另加载该场景的规则（设计/开发/测试/review，可逗号多选）；不给只多一行索引
+                                    --scene 另加载该场景的规则与坑（设计/开发/测试/review，可逗号多选）；不给只多一行索引
   ab inbox [项目名] [--all] [--noise] [--kind stale|correction|synth|review|conflict] [--limit <n>] [--json]
                                     只读列出高信号待用户拍板清单（不符/纠正/收口提炼/复审/冲突）；--noise 扫描高注入低引用规则；不写库
   ab remember --kind <rule|decision|pitfall|note> --text <内容> --summary <当时在讨论什么>
@@ -2097,7 +2095,7 @@ const USAGE = `用法:
                                     --body-file 给决定/事实/坑补详情正文（≤40000 字，规则不能带）
                                     --alternative 记讨论时否掉的方案，只用于决定，最多 5 项
                                     --from-worker 把来源指回子代理会话，当前主会话记在转记人上
-                                    --scene 只用于规则：按场景打标签，brief 按场景加载
+                                    --scene 按场景打标签（四种 kind 都能打）；brief 的场景段收规则和坑
                                     --anchor 挂代码路径锚点（最多 5 个；全局记忆必须带 <项目>:<路径>）
   ab correct <id 前缀> --text <新内容> --summary <当时在讨论什么>
               [--why <理由>] [--confirmed] [--body-file <文件>] [--alternative "<方案>::<原因>"]…
@@ -2110,7 +2108,8 @@ const USAGE = `用法:
   ab search <关键词…> [--kind <种类>] [--project <项目名> | --all] [--archived]
                                     前 8 条全文并列出关联（带详情正文的显示前 300 字和 ab get 提示），第 9–16 名每条一行
                                     在已登记项目目录里还会多出一段「其他项目里相近的」（相似度 ≥0.65 的前 3 条）
-  ab search --scene <design,code,test,review>  只列出该场景的全部规则（含未确认；不和关键词、--archived、--kind 其他种类同用）
+  ab search --scene <design,code,test,review> [--kind <种类>]
+                                    只列出该场景的全部条目（含未确认；--kind 再按种类筛；不和关键词、--archived 同用）
   ab get <id 前缀> [--expand]       看一条：为什么、否掉的方案、详情正文、全部原话（带角色和时间），
                                     再列双向关联（补充/合并/纠正/冲突，含已归档的）、待确认的纠正、向量近邻；
                                     --expand 展开记下这条时的原始讨论；原对话不在时先列库里存的原话
@@ -2124,7 +2123,7 @@ const USAGE = `用法:
   ab confirm <id 前缀>
   ab archive <id 前缀> [--reactivate]
   ab tag <id 前缀> [--scene <design,code,test,review|none>] [--anchor <路径>… | --anchor none] [--on-demand | --no-on-demand] [--redline | --no-redline]
-                                    改元数据标记（至少传一项）：--scene 仅限规则；--anchor 挂/清代码锚点；--on-demand 退出被动 brief；--redline 设为 L0 永久安全红线（上限 15 条）
+                                    改元数据标记（至少传一项）：--scene 打场景标签；--anchor 挂/清代码锚点；--on-demand 退出被动 brief；--redline 设为永久安全红线（红线档，上限 15 条）
   ab lifecycle [--dry-run] [--json]   执行四层生命周期自动流转（印证/采纳自动转正、零引用衰减转按需、14天未使用抽取草稿归档）
   ab relate <id1> <id2> (--coexist | --refines) [--reason <说明>]
                                     显式解除误报冲突：--coexist 标记互补共存，--refines 标记 id1 补充细化 id2

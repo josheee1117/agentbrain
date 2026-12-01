@@ -1468,14 +1468,14 @@ test("场景标签：remember --scene、ab tag 改与清空、brief/search 按�
 
   // 无场景：只有索引行，场景规则不进通用段
   const plain = ab(["brief"], alpha, own);
-  assert.match(plain.out, /场景规则：开发 1 条；进入该场景先 ab search --scene <场景>/);
+  assert.match(plain.out, /场景条目：开发 1 条；进入该场景先 ab search --scene <场景>/);
   assert.doesNotMatch(plain.out, /开发先写测试/);
 
   // --worker --scene code 输出该条（全局规则要 for_workers）
   const worker = ab(["brief", "--worker", "--scene", "code"], alpha, own);
   assert.equal(worker.code, 0, worker.err);
   assert.match(worker.out, /worker scene="code"/);
-  assert.match(worker.out, /场景规则（开发）：/);
+  assert.match(worker.out, /场景规则与坑（开发）：/);
   assert.match(worker.out, /开发先写测试/);
   const main = ab(["brief", "--scene", "code"], alpha, own);
   assert.match(main.out, /^<agentbrain project="alpha" scene="code">/);
@@ -1487,7 +1487,7 @@ test("场景标签：remember --scene、ab tag 改与清空、brief/search 按�
   assert.equal(tag.code, 0, tag.err);
   assert.match(tag.out, /design,review/);
   assert.doesNotMatch(ab(["brief", "--scene", "code"], alpha, own).out, /开发先写测试/);
-  assert.match(ab(["brief", "--scene", "review"], alpha, own).out, /场景规则（review）：[\s\S]*开发先写测试/);
+  assert.match(ab(["brief", "--scene", "review"], alpha, own).out, /场景规则与坑（review）：[\s\S]*开发先写测试/);
 
   // ab tag --scene none 清空，回到通用段
   assert.equal(ab(["tag", id, "--scene", "none"], alpha, own).code, 0);
@@ -1527,15 +1527,27 @@ test("场景标签：remember --scene、ab tag 改与清空、brief/search 按�
     assert.equal(ab(args, alpha, own).code, 1, args.join(" "));
   }
 
-  // 配非 rule、未知值报错；tag 也只能用于规则
-  const pit = ab(["remember", "--confirmed", "--kind", "pitfall", "--text", "坑", "--summary", "场景", "--scene", "code"], alpha, own);
-  assert.equal(pit.code, 1);
-  assert.match(pit.err, /--scene 只能用于规则/);
+  // 2026-12-01：场景对全部种类开放。坑带场景进场景段、不进通用段；决定和事实只进索引行与 search
+  const pit = ab(["remember", "--confirmed", "--kind", "pitfall", "--text", "带场景的坑：先起测试环境", "--summary", "场景", "--scene", "test"], alpha, own);
+  assert.equal(pit.code, 0, pit.err);
+  assert.match(ab(["brief", "--scene", "test"], alpha, own).out, /场景规则与坑（测试）：[\s\S]*先起测试环境/);
+  assert.doesNotMatch(ab(["brief"], alpha, own).out, /先起测试环境/);
   const pitOk = ab(["remember", "--confirmed", "--kind", "pitfall", "--text", "普通坑", "--summary", "场景"], alpha, own);
   const pitId = /\[([0-9a-f]{8})\]/.exec(pitOk.out)![1];
   const pitTag = ab(["tag", pitId, "--scene", "code"], alpha, own);
-  assert.equal(pitTag.code, 1);
-  assert.match(pitTag.err, /--scene 只能用于规则/);
+  assert.equal(pitTag.code, 0, pitTag.err);
+  assert.match(pitTag.out, /已设场景/);
+  const dec = ab(["remember", "--confirmed", "--kind", "decision", "--text", "带场景的决定：测试走真实环境", "--summary", "场景", "--scene", "test"], alpha, own);
+  assert.equal(dec.code, 0, dec.err);
+  const note = ab(["remember", "--confirmed", "--kind", "note", "--text", "带场景的事实：测试库每晚重建", "--summary", "场景", "--scene", "test"], alpha, own);
+  assert.equal(note.code, 0, note.err);
+  const testScene = ab(["brief", "--scene", "test"], alpha, own);
+  assert.doesNotMatch(testScene.out, /测试走真实环境|测试库每晚重建/);
+  const testList = ab(["search", "--scene", "test"], alpha, own);
+  assert.equal(testList.code, 0, testList.err);
+  for (const text of ["先起测试环境", "测试走真实环境", "测试库每晚重建"]) assert.match(testList.out, new RegExp(text));
+  // 索引行按范围内全部种类计数
+  assert.match(ab(["brief"], alpha, own).out, /场景条目：[^\n]*测试 3 [/条]/);
   const bad = ab(["remember", "--confirmed", "--global", "--kind", "rule", "--text", "x", "--summary", "场景", "--scene", "bogus"], alpha, own);
   assert.equal(bad.code, 1);
   assert.match(bad.err, /--scene/);
@@ -1547,6 +1559,13 @@ test("场景标签：remember --scene、ab tag 改与清空、brief/search 按�
   const gtag = ab(["tag", gid, "--scene", "code"], alpha, own);
   assert.equal(gtag.code, 1);
   assert.match(gtag.err, /干活偏好/);
+  // 非规则种类同样和 guidance 互斥
+  const gp = ab(["remember", "--confirmed", "--global", "--kind", "pitfall", "--text", "偏好坑", "--summary", "场景"], alpha, own);
+  const gpId = /\[([0-9a-f]{8})\]/.exec(gp.out)![1];
+  assert.equal(ab(["guidance", gpId], alpha, own).code, 0);
+  const gpTag = ab(["tag", gpId, "--scene", "code"], alpha, own);
+  assert.equal(gpTag.code, 1);
+  assert.match(gpTag.err, /干活偏好/);
   assert.equal(ab(["tag", id, "--scene", "code"], alpha, own).code, 0);
   const guid = ab(["guidance", id], alpha, own);
   assert.equal(guid.code, 1);
@@ -1587,21 +1606,30 @@ test("search --scene 列未确认规则并带标记；brief 的已确认门槛�
   assert.doesNotMatch(b.out, /未确认的开发规范待认可/);
 });
 
-test("search --scene 配 --kind 非 rule、配 --archived 在 CLI 边界报错退出 1；--kind rule 可接受", () => {
+test("search --scene 列出全部种类，配 --kind 按种类再筛；配 --archived 仍报错退出 1", () => {
   const own = join(dir, "scene-args");
   const r = ab(["remember", "--confirmed", "--global", "--kind", "rule", "--text", "找到的开发规范", "--summary", "场景", "--scene", "code"], alpha, own);
   assert.equal(r.code, 0, r.err);
-  for (const kind of ["pitfall", "decision", "note"]) {
-    const bad = ab(["search", "--scene", "code", "--kind", kind], alpha, own);
-    assert.equal(bad.code, 1, `--kind ${kind}`);
-    assert.match(bad.err, /--scene/);
+  for (const [kind, text] of [["pitfall", "找到的开发坑"], ["decision", "找到的开发决定"], ["note", "找到的开发事实"]]) {
+    const w = ab(["remember", "--confirmed", "--global", "--kind", kind, "--text", text, "--summary", "场景", "--scene", "code"], alpha, own);
+    assert.equal(w.code, 0, w.err);
+  }
+  const all = ab(["search", "--scene", "code"], alpha, own);
+  assert.equal(all.code, 0, all.err);
+  for (const text of ["找到的开发规范", "找到的开发坑", "找到的开发决定", "找到的开发事实"]) assert.match(all.out, new RegExp(text));
+  for (const [kind, text] of [["pitfall", "找到的开发坑"], ["decision", "找到的开发决定"], ["note", "找到的开发事实"], ["rule", "找到的开发规范"]]) {
+    const only = ab(["search", "--scene", "code", "--kind", kind], alpha, own);
+    assert.equal(only.code, 0, only.err);
+    assert.match(only.out, new RegExp(text));
+    const others = ["找到的开发规范", "找到的开发坑", "找到的开发决定", "找到的开发事实"].filter((t) => t !== text);
+    for (const other of others) assert.doesNotMatch(only.out, new RegExp(other), `--kind ${kind} 不该列出 ${other}`);
   }
   const arch = ab(["search", "--scene", "code", "--archived"], alpha, own);
   assert.equal(arch.code, 1);
   assert.match(arch.err, /--archived/);
-  const ok = ab(["search", "--scene", "code", "--kind", "rule"], alpha, own);
-  assert.equal(ok.code, 0, ok.err);
-  assert.match(ok.out, /找到的开发规范/);
+  const unknownKind = ab(["search", "--scene", "code", "--kind", "bogus"], alpha, own);
+  assert.equal(unknownKind.code, 1);
+  assert.match(unknownKind.err, /--kind/);
 });
 
 test("brief --scene 的交付记录（prop_usage / inject_log）与场景段实际输出的 id 完全一致", () => {
@@ -1620,7 +1648,7 @@ test("brief --scene 的交付记录（prop_usage / inject_log）与场景段实�
 
   const out = ab(["brief", "--scene", "review"], alpha, own);
   assert.equal(out.code, 0, out.err);
-  const sceneSection = out.out.slice(out.out.indexOf("场景规则（review）："));
+  const sceneSection = out.out.slice(out.out.indexOf("场景规则与坑（review）："));
   for (const id of ids) assert.ok(sceneSection.includes(`[${id}]`), `场景段里应出现 ${id}`);
   assert.doesNotMatch(sceneSection, /开发场景规则不入 review 段/);
   const printed = [...out.out.matchAll(/^- \[([0-9a-f]{8})\]/gm)].map((m) => m[1]).sort();

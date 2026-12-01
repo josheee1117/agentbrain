@@ -2433,11 +2433,11 @@ box 上 `/workspace/agentbrain-review/viewer/`：`overview.png`、`graph.png`、
 - 场景只来自 `--scene <s>[,<s>]` 参数（不读环境变量：环境变量跟进程走，`send` 换任务和嵌套启动都会带错场景）。
 - **先定范围再筛场景**：项目目录或显式项目名加载全局和本项目规则。pm 主仓默认也加载自身的规则和坑，并显示各项目概况。未登记目录只加载全局。`--worker` 只加载标有 `for_workers` 的全局规则，并加载本项目规则。
 - 有场景时多一段「场景规则（<场景>）：」，收范围内 `scenes` 与之相交且非 `on_demand` 的已确认规则，按专属性优先（`scenes.length` 升序，同专属性再按 `seq` 倒序）最多取 `BRIEF_SCENE_MAX_RULES = 8` 条（预算 `BRIEF_SCENE_MAX_CHARS = 3000`），后附按需检索触发器，优先用当前范围内该场景的 `on_demand` 条目动态生成，无匹配时用 `SCENE_TRIGGERS`；放不下的计入提示 `ab search --scene <场景>`。整个 brief 的上限为 `BRIEF_MAX_CHARS + BRIEF_SCENE_MAX_CHARS`，各段先按自己的预算整条取舍，末尾硬截断只作兜底；`markUsed` / `inject_log` 记的必须是最终实际输出的 id。
-- 没有场景时只多一行索引（用同一范围计数）：`场景规则：设计 N / 开发 N / 测试 N / review N 条；进入该场景先 ab search --scene <场景>`（N 为 0 的场景不列；一条都没有时整行不出）。
+- 没有场景时只多一行索引（用同一范围计数）：`场景条目：设计 N / 开发 N / 测试 N / review N 条；进入该场景先 ab search --scene <场景>`（N 为 0 的场景不列；一条都没有时整行不出）。2026-12-01 前这行叫「场景规则：」、只数规则。
 - 头标签带上场景，便于核对：`<agentbrain project="x" worker scene="code">`。
-- **2026-12-01 扩到全部种类**：带场景的坑和规则一样不进通用段，进场景段（段名改为「场景规则与坑（<场景>）：」），排序、预算、按需排除不变；`--worker` 照旧只收规则和坑。决定和事实本来不进 brief，带场景后也不进，只计入索引行，用 `ab search --scene` 查。索引行按范围内全部种类计数。知识层上线后（D 单），场景段按知识要点的场景筛：要点的场景是它引用条目场景的并集，引用了不带场景的条目视为全阶段；要点的引用要全部合格才进（§5.7"读路径"）。
+- **2026-12-01 扩到全部种类**：带场景的坑和规则一样不进通用段，进场景段（段名改为「场景规则与坑（<场景>）：」），排序、预算、按需排除不变；`--worker` 照旧只收规则和坑（全局部分仍要 `for_workers`）。决定和事实本来不进 brief，带场景后也不进，只计入索引行，用 `ab search --scene` 查。索引行按范围内全部种类计数，文案改为「场景条目：」。知识层上线后（D 单），场景段按知识要点的场景筛：要点的场景是它引用条目场景的并集，引用了不带场景的条目视为全阶段；要点的引用要全部合格才进（§5.7"读路径"）。
 
-**search**：`ab search --scene <s>` 列出范围内该场景的全部条目（2026-12-01 起含坑、事实、决定；全文，按 seq 倒序，直接遍历投影，不走混合检索），照常记交付。`--scene` 不和关键词同用（同用报错）：混合检索两条通道都先截断再融合，事后过滤会漏（review 第 3 条）；场景内条目少，全列即可。
+**search**：`ab search --scene <s>` 列出范围内该场景的全部条目（2026-12-01 起含坑、事实、决定，可配 `--kind <种类>` 再筛一层；全文，按 seq 倒序，直接遍历投影，不走混合检索），照常记交付。`--scene` 不和关键词同用（同用报错）：混合检索两条通道都先截断再融合，事后过滤会漏（review 第 3 条）；场景内条目少，全列即可。
 
 **派活**：`tools/herdr-dispatch` 在 `start` 和 `send` 时按派活单类别算场景，在发出的文本里加一行显式指令「开工跑 `ab brief --worker --scene <场景>`（代替不带 --scene 的那次）」。这一行放在 pstack 命令前缀**之后**、单子正文之前，`/pstack`、`/skill:pstack-*` 仍在第一位（Pi 只认开头的斜杠命令）；opencode 的前缀是自然语言，同样放其后。
 
@@ -2460,9 +2460,10 @@ box 上 `/workspace/agentbrain-review/viewer/`：`overview.png`、`graph.png`、
 
 #### 11.10.4 验收
 
-1. 单测（先红后绿）：投影 `scenes`（remember、tag 替换、没给字段不动、`none` 清空、旧数据缺省、correct 继承）；brief 有场景 / 无场景 / `--worker` / pm 目录 / 未登记目录 / 项目目录，项目甲的场景规则不出现在项目乙；带场景规则不出现在通用段；场景段预算、提示和总上限；`markUsed` 与实际输出 id 一致；`--scene` 非法值、配非 rule、与 guidance 同用报错；search `--scene` 列全、与关键词同用报错。`herdr-dispatch`：类别到场景的映射和指令行位置（带 pstack 前缀时仍在前缀之后）。
-2. 真实库：给 23 条打标签后，`ab brief data-asset` 的全局段恢复显示 29f68f98 等原规则，并有索引行；`ab brief data-asset --worker --scene code` 含 G、C、D4–D6、D8，不含 R。
-3. 真实派活：用 `herdr-dispatch` 派一个 `review/代码`、`- pstack：` 非「无」的免费模型试运行单，pi 会话记录里 pstack 技能照常展开，`ab brief --worker --scene review` 的输出含 `scene="review"` 和 R0；再派一个 `调研` 单，没有场景指令行。按坑 3bf3029b，再看 review 单的回答有没有按 R0 回答"会不会重选路线"。
+1. 单测（先红后绿）：投影 `scenes`（remember、tag 替换、没给字段不动、`none` 清空、旧数据缺省、correct 继承）；brief 有场景 / 无场景 / `--worker` / pm 目录 / 未登记目录 / 项目目录，项目甲的场景规则不出现在项目乙；带场景规则不出现在通用段；场景段预算、提示和总上限；`markUsed` 与实际输出 id 一致；`--scene` 非法值、与 guidance 同用报错；search `--scene` 列全、与关键词同用报错。`herdr-dispatch`：类别到场景的映射和指令行位置（带 pstack 前缀时仍在前缀之后）。
+2. 扩到全部种类（S1，2026-12-01）单测：抽取解析与 `ab work` 入库对坑、事实、决定保留 `suggested_scenes`，`guidance=true` 仍丢弃；`ab remember --kind pitfall --scene test`、`ab tag <坑> --scene code` 成功，非规则与 guidance 同用仍报错；`ab synthesize` 三类都保留 `scenes`；brief 的场景段收规则和坑（带场景的已确认坑进场景段、不进通用段，`--worker` 同样），带场景的决定和事实不进 brief 但计入「场景条目：」索引行，`on_demand` 的坑不进场景段；`ab search --scene test` 列出全部种类、配 `--kind` 再筛；`ab lifecycle` 输出不再含 L0–L3 档位叫法。
+3. 真实库：给 23 条打标签后，`ab brief data-asset` 的全局段恢复显示 29f68f98 等原规则，并有索引行；`ab brief data-asset --worker --scene code` 含 G、C、D4–D6、D8，不含 R。
+4. 真实派活：用 `herdr-dispatch` 派一个 `review/代码`、`- pstack：` 非「无」的免费模型试运行单，pi 会话记录里 pstack 技能照常展开，`ab brief --worker --scene review` 的输出含 `scene="review"` 和 R0；再派一个 `调研` 单，没有场景指令行。按坑 3bf3029b，再看 review 单的回答有没有按 R0 回答"会不会重选路线"。
 
 ### 11.11 场景分组目录（CANDIDATE，2026-10-15，10-22 复核；继续搁置）
 
@@ -3287,7 +3288,7 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 
 ## 21. 修订记录
 
-- 2026-12-01 用户定稿知识层（pm 需求 `agentbrain/2026-12-01-knowledge-layer`，方案第 3 版经 gpt-6.2-astra 两轮反方评审）。§5.1 改为 L1 证据 / L2 条目 / L3 知识，原"运行索引层 L3"改名检索索引；新增 §5.7 知识层：条目指纹 `fp` 代替 `seq` 作版本、多目标关系、主题与成员事件、确定性标脏、原句优先的 `derive` 知识版本、条件覆盖与忠实度校验、早停与比较后发布、自动生效加变更通知与回退、清除按关系与成员判定反查、search 先列知识、brief 逐要点判资格。§9.4.5 关系判定扩到新增和变更条目、不限来源，模型建议与用户确认分开，已确认条目不被自动归档或替代。§10.3 交付层改名注入档位。§11.10.2 场景标签扩到全部种类。§16 TencentDB 内容抽象层改为派生知识层吸收。A1 已实现（条目指纹 `fp`、关系判定输入指纹 `relateInput` 与 `Proposition.judged`、投影输出全部关系对 `Projection.relations`、删掉 `Proposition.related`）；其余未写代码。
+- 2026-12-01 用户定稿知识层（pm 需求 `agentbrain/2026-12-01-knowledge-layer`，方案第 3 版经 gpt-6.2-astra 两轮反方评审）。§5.1 改为 L1 证据 / L2 条目 / L3 知识，原"运行索引层 L3"改名检索索引；新增 §5.7 知识层：条目指纹 `fp` 代替 `seq` 作版本、多目标关系、主题与成员事件、确定性标脏、原句优先的 `derive` 知识版本、条件覆盖与忠实度校验、早停与比较后发布、自动生效加变更通知与回退、清除按关系与成员判定反查、search 先列知识、brief 逐要点判资格。§9.4.5 关系判定扩到新增和变更条目、不限来源，模型建议与用户确认分开，已确认条目不被自动归档或替代。§10.3 交付层改名注入档位。§11.10.2 场景标签扩到全部种类。§16 TencentDB 内容抽象层改为派生知识层吸收。A1 已实现（条目指纹 `fp`、关系判定输入指纹 `relateInput` 与 `Proposition.judged`、投影输出全部关系对 `Projection.relations`、删掉 `Proposition.related`）。S1 已实现（场景标签对四种 kind 开放：抽取提示词与解析、`ab work` 入库、`ab synthesize`、`ab remember --scene`、`ab tag --scene`、`ab search --scene [--kind]`；brief 场景段改收规则和坑并改名「场景规则与坑（<场景>）：」，无场景时索引行改名「场景条目：」并按全部种类计数；§10.3 档位名 L0–L3 在代码与输出里改成红线 / 常驻 / 按需 / 草稿。存量未回填，归数据线 M1）；其余未写代码。
 - 2026-11-30 AGY 和 Pi 保留调用方的非系统目录顺序，只将四个系统默认目录移到末尾。这样既能避开 ApacheBench，也不会让 Homebrew 抢在用户原有的 Python 等工具前面。
 
 - 2026-11-30 AGY 和 Pi 的钩子路径优先搜索本地安装目录，避免 macOS 把 `ab` 解析为 ApacheBench。检测到 `~/.local/bin/ab` 时，Pi 扩展加载时也更新 Pi 进程的 `PATH`，让内置 bash 工具从 GUI 启动后仍能找到 agentbrain 和 Homebrew Node。

@@ -62,15 +62,22 @@ function seeded(): Seeded {
   ids.bReview = s.remember(bp, "s", false, { kind: "rule", text: "beta review 规范 RB", confirmed: true, scenes: ["review"], source: src });
   // 乙也有一条同场景（code）的规则：范围筛选漏了就会串到甲
   ids.bCode = s.remember(bp, "s", false, { kind: "rule", text: "beta 开发规范 CB", confirmed: true, scenes: ["code"], source: src });
+  // 2026-12-01：场景扩到全部种类。坑进场景段；决定和事实只进索引行；按需的坑哪一段都不进
+  ids.gPitDesign = s.remember(null, "s", false, { kind: "pitfall", text: "全局设计坑 PD", confirmed: true, scenes: ["design"], source: src });
+  ids.aPitTest = s.remember(ap, "s", false, { kind: "pitfall", text: "alpha 测试坑 PT", confirmed: true, scenes: ["test"], source: src });
+  ids.aPitTestOnDemand = s.remember(ap, "s", false, { kind: "pitfall", text: "alpha 按需测试坑 PTOD", confirmed: true, scenes: ["test"], on_demand: true, source: src });
+  ids.aDecTest = s.remember(ap, "s", false, { kind: "decision", text: "alpha 测试决定 DT", confirmed: true, scenes: ["test"], source: src });
+  ids.gNoteReview = s.remember(null, "s", false, { kind: "note", text: "全局 review 事实 NR", confirmed: true, scenes: ["review"], source: src });
   return { s, ids };
 }
 
-test("无场景：场景规则不进通用段，只多一行按范围计数的索引", () => {
+test("无场景：带场景的条目不进通用段，只多一行按范围全部种类计数的索引", () => {
   const { s } = seeded();
   try {
     const out = brief(s, alpha, undefined, false);
-    assert.match(out, /场景规则：设计 2 \/ 开发 3 条；进入该场景先 ab search --scene <场景>/);
+    assert.match(out, /场景条目：设计 3 \/ 开发 3 \/ 测试 2 \/ review 1 条；进入该场景先 ab search --scene <场景>/);
     assert.doesNotMatch(out, /全局设计规范 D1|全局开发规范 C1|alpha 开发规范 CA|beta review 规范 RB/);
+    assert.doesNotMatch(out, /全局设计坑 PD|alpha 测试坑 PT|alpha 测试决定 DT|全局 review 事实 NR/);
     assert.match(out, /通用规则 G0/);
     assert.match(out, /alpha 坑 P/);
   } finally {
@@ -84,12 +91,12 @@ test("有场景：带场景规则移出通用段，按场景单独成段；项�
     const used: string[] = [];
     const out = brief(s, alpha, undefined, false, used, ["code"]);
     assert.match(out, /^<agentbrain project="alpha" scene="code">/);
-    assert.match(out, /场景规则（开发）：/);
+    assert.match(out, /场景规则与坑（开发）：/);
     assert.match(out, /全局开发规范 C1/);
     assert.match(out, /全局开发规范 C2 主会话专用/);
     assert.match(out, /alpha 开发规范 CA/);
     assert.doesNotMatch(out, /设计规范|beta review 规范 RB/);
-    const general = out.split("场景规则（")[0];
+    const general = out.split("场景规则与坑（")[0];
     assert.doesNotMatch(general, /全局开发规范|alpha 开发规范/);
     // used 只收最终实际输出的 id
     assert.deepEqual(new Set(used), new Set([ids.plain, ids.aPit, ids.gCodeWorker, ids.gCodeMain, ids.aCode]));
@@ -107,6 +114,57 @@ test("--worker：全局场景规则要 for_workers，本项目场景规则不要
     assert.match(out, /全局开发规范 C1/);
     assert.doesNotMatch(out, /全局开发规范 C2 主会话专用/);
     assert.match(out, /alpha 开发规范 CA/);
+  } finally {
+    s.close();
+  }
+});
+
+test("场景段收规则和坑：带场景的已确认坑进场景段、不进通用段；按需的坑哪段都不进", () => {
+  const { s, ids } = seeded();
+  try {
+    const used: string[] = [];
+    const out = brief(s, alpha, undefined, false, used, ["test"]);
+    assert.match(out, /场景规则与坑（测试）：/);
+    assert.match(out, /alpha 测试坑 PT/);
+    assert.doesNotMatch(out, /alpha 按需测试坑 PTOD/);
+    assert.doesNotMatch(out.split("场景规则与坑（")[0], /alpha 测试坑 PT/);
+    assert.ok(used.includes(ids.aPitTest), "场景段里的坑要计入交付");
+    assert.ok(!used.includes(ids.aPitTestOnDemand), "按需的坑不算交付");
+    // 全局带场景的坑同样进场景段（主会话范围含全局坑）
+    const design = brief(s, alpha, undefined, false, [], ["design"]);
+    assert.match(design, /场景规则与坑（设计）：[\s\S]*全局设计坑 PD/);
+    assert.doesNotMatch(design.split("场景规则与坑（")[0], /全局设计坑 PD/);
+  } finally {
+    s.close();
+  }
+});
+
+test("带场景的决定和事实不进 brief，只计入索引行", () => {
+  const { s, ids } = seeded();
+  try {
+    const used: string[] = [];
+    const out = brief(s, alpha, undefined, false, used, ["test"]);
+    assert.doesNotMatch(out, /alpha 测试决定 DT/);
+    assert.ok(!used.includes(ids.aDecTest));
+    const review = brief(s, alpha, undefined, false, [], ["review"]);
+    assert.doesNotMatch(review, /全局 review 事实 NR/);
+    assert.doesNotMatch(review, /场景规则与坑（review）：/);
+    // 索引行照样数到它们
+    assert.match(brief(s, alpha, undefined, false), /测试 2 \/ review 1 条/);
+  } finally {
+    s.close();
+  }
+});
+
+test("--worker 的场景段照旧只收规则和坑：本项目的坑进，全局非 for_workers 的坑不进", () => {
+  const { s } = seeded();
+  try {
+    const out = brief(s, alpha, undefined, true, [], ["test"]);
+    assert.match(out, /场景规则与坑（测试）：/);
+    assert.match(out, /alpha 测试坑 PT/);
+    assert.doesNotMatch(out, /alpha 测试决定 DT/);
+    assert.doesNotMatch(out, /alpha 按需测试坑 PTOD/);
+    assert.doesNotMatch(brief(s, alpha, undefined, true, [], ["design"]), /全局设计坑 PD/);
   } finally {
     s.close();
   }
@@ -160,7 +218,7 @@ test("预算：通用段和场景段同时挤满，场景段正文不超场景�
     }
     const out = brief(s, alpha, undefined, false, [], ["code"]);
     const sceneBody = out
-      .slice(out.indexOf("场景规则（"))
+      .slice(out.indexOf("场景规则与坑（"))
       .split("\n")
       .filter((l) => l.startsWith("- ["))
       .join("\n");
@@ -171,7 +229,7 @@ test("预算：通用段和场景段同时挤满，场景段正文不超场景�
     const none = brief(s, alpha, undefined, false, [], ["review"]);
     assert.ok(none.length <= BRIEF_MAX_CHARS, `总长 ${none.length}`);
     assert.match(none, /scene="review"/);
-    assert.doesNotMatch(none, /场景规则（review）：/);
+    assert.doesNotMatch(none, /场景规则与坑（review）：/);
   } finally {
     s.close();
   }
@@ -191,7 +249,7 @@ test("场景段有自己的预算，放不下给 ab search --scene 提示，总�
     assert.ok(out.includes(SEARCH_HINT), "尾部提示还在");
     assert.match(out, /条放不下，用 ab search --scene code 查。/);
     assert.doesNotMatch(out, /已截断/);
-    const sceneBody = out.split("场景规则（")[1] ?? "";
+    const sceneBody = out.split("场景规则与坑（")[1] ?? "";
     assert.ok(sceneBody.length <= BRIEF_SCENE_MAX_CHARS + 200, `场景段 ${sceneBody.length}`);
     // markUsed 的 id 与输出里出现的 id 一致
     const printed = new Set([...out.matchAll(/\[([0-9a-f]{8})\]/g)].map((m) => m[1]));

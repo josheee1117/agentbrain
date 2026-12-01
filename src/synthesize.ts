@@ -36,11 +36,12 @@ const SYSTEM = `你是 agentbrain 的需求收口综合沉淀助手。给定需�
 规则：
 1. 只提炼明确落定且长期有效的三类结论，不记过程碎片、临时状态或与现有记忆同义重复的内容；没有值得长期保留的新结论时返回 {"candidates":[]}：
    - "decision"：落定的架构、契约、数据模型或关键工程取舍（可带 alternatives）；
-   - "rule"：本次变更或复盘确立、后续改同类模块必须遵守的项目硬约束（可带 scenes，元素取自 design|code|test|review）；
+   - "rule"：本次变更或复盘确立、后续改同类模块必须遵守的项目硬约束；
    - "pitfall"：本次实锤暴露、换个任务改这片代码还会再踩的反直觉陷阱与防坑做法。
 2. 每条候选必须至少带 1 个真实存在的代码或契约锚点（最多 ${ANCHORS_MAX} 个），只能从给定仓内文件清单挑选相对路径，或写成 "<已知项目名>:<相对路径>"，绝不编造不存在的路径。
 3. 若本次定稿明确替代了现有记忆清单里的某条同项目条目，可将 supersedes 设为该条的 8 位短 id 或完整 id；否则省略或设为 null。
-4. 只输出严格 JSON 对象：
+4. scenes（可选，三类都能填）：元素取自 design|code|test|review，只在某阶段用得上才填对应阶段，全阶段通用填 []。
+5. 只输出严格 JSON 对象：
 {"candidates":[{"kind":"decision|rule|pitfall","text":"一句话说清结论","why":"为什么这样定或为什么会踩坑","scenes":[],"anchors":["相对路径"],"alternatives":[{"option":"否掉的方案","rejected_because":"原因"}],"supersedes":null}]}`;
 
 export const SYNTH_PROMPT_VERSION = promptVersion(SYSTEM);
@@ -517,7 +518,8 @@ export async function synthesizeProject(opts: SynthesizeOptions): Promise<Synthe
 
     const why = typeof rec.why === "string" && rec.why.trim() ? rec.why.trim() : undefined;
     const alternatives = kind === "decision" ? parseAlternatives(rec.alternatives) : undefined;
-    const scenes = kind === "rule" && Array.isArray(rec.scenes)
+    // 2026-12-01：场景对全部种类开放（§11.10.2）
+    const scenes = Array.isArray(rec.scenes)
       ? [...new Set(rec.scenes.filter((s): s is Scene => typeof s === "string" && (SCENES as readonly string[]).includes(s)))]
       : [];
     const onDemand = kind !== "decision";

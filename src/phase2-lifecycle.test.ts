@@ -12,7 +12,7 @@ import { admit } from "./work.ts";
 import { applyVerdict, buildRelateMessages, parseRelate } from "./relate.ts";
 import { conditionalTriggerHint } from "./recall.ts";
 import { synthesizeProject } from "./synthesize.ts";
-import { REDLINE_MAX, runLifecyclePass } from "./lifecycle.ts";
+import { REDLINE_MAX, formatLifecycleReport, runLifecyclePass } from "./lifecycle.ts";
 import type { Chat } from "./llm.ts";
 import type { RememberBody } from "./l2.ts";
 
@@ -84,6 +84,8 @@ test("源头四分流（E2）：validate 与 admit 解析 suggested_scenes + tie
     context: [],
     turns: [
       { anchor: "#1", role: "user", text: "以后写跨层 DTO 对象转换一律用 MapStruct，不要手写 BeanUtils；另外向我汇报时先给结论。" },
+      { anchor: "#2", role: "tool", text: "Error: 本地起实例注册到测试注册中心，请求被串流到同事机器" },
+      { anchor: "#3", role: "assistant", text: "alpha 的查询缓存由 src/cache.ts 一处负责，接口层只读不写" },
     ],
   };
   const raw = {
@@ -114,15 +116,44 @@ test("源头四分流（E2）：validate 与 admit 解析 suggested_scenes + tie
         evidence: [{ anchor: "#1", role: "user", quote: "另外向我汇报时先给结论" }],
         relation: { type: "new", target: null },
       },
+      {
+        // 2026-12-01：场景扩到全部种类，坑也能带场景
+        kind: "pitfall",
+        project: "alpha",
+        scenario: "当本地起实例连测试环境时",
+        text: "本地起实例要关掉服务注册，否则请求被串流",
+        why: "注册到测试注册中心后同事的请求会打到本机",
+        basis: "observed_failure",
+        guidance: false,
+        suggested_scenes: ["test", "invalid_scene"],
+        evidence: [{ anchor: "#2", role: "tool", quote: "本地起实例注册到测试注册中心，请求被串流到同事机器" }],
+        relation: { type: "new", target: null },
+      },
+      {
+        kind: "note",
+        project: "alpha",
+        scenario: "当查 alpha 缓存写入口时",
+        text: "alpha 的查询缓存只在 src/cache.ts 一处写",
+        body: "接口层只读缓存，不写缓存",
+        basis: "agent_inference",
+        guidance: false,
+        suggested_scenes: ["design"],
+        evidence: [{ anchor: "#3", role: "assistant", quote: "alpha 的查询缓存由 src/cache.ts 一处负责，接口层只读不写" }],
+        relation: { type: "new", target: null },
+      },
     ],
   };
   const v = validate(raw, win, [], "win-e2", { name: "alpha", docs: "", registry: "", confirmed: "" });
-  assert.equal(v.candidates.length, 2);
+  assert.equal(v.candidates.length, 4, JSON.stringify(v.dropped));
   assert.deepEqual(v.candidates[0].scenes, ["code", "review"]);
   assert.equal(v.candidates[0].on_demand, true);
   assert.equal(v.candidates[1].guidance, true);
   assert.equal(v.candidates[1].scenes, undefined);
   assert.equal(v.candidates[1].on_demand, undefined);
+  assert.equal(v.candidates[2].kind, "pitfall");
+  assert.deepEqual(v.candidates[2].scenes, ["test"]);
+  assert.equal(v.candidates[3].kind, "note");
+  assert.deepEqual(v.candidates[3].scenes, ["design"]);
 
   const admitted = admit(
     v.candidates.map((c) => ({ ...c, unreconciled: false })),
@@ -145,13 +176,18 @@ test("源头四分流（E2）：validate 与 admit 解析 suggested_scenes + tie
     new Map(),
     "m-test",
   );
-  const b0 = admitted.appends[0].body as RememberBody;
-  const b1 = admitted.appends[1].body as RememberBody;
+  const bodies = admitted.appends.filter((a) => a.kind === "remember").map((a) => a.body as RememberBody);
+  const byText = (needle: string) => bodies.find((b) => b.text.includes(needle))!;
+  const b0 = byText("MapStruct");
+  const b1 = byText("结论先行");
   assert.deepEqual(b0.scenes, ["code", "review"]);
   assert.equal(b0.on_demand, true);
   assert.equal(b1.guidance, true);
   assert.equal(b1.on_demand, undefined);
   assert.equal(b1.scenes, undefined);
+  // 坑和事实写入时同样保留场景
+  assert.deepEqual(byText("关掉服务注册").scenes, ["test"]);
+  assert.deepEqual(byText("src/cache.ts").scenes, ["design"]);
 });
 
 test("关系判定演进（R2）：输入附带时间与触发条件，supersedes 自动隐藏旧抽取草稿或登记待确认纠正，零误报冲突", () => {
@@ -430,7 +466,7 @@ test("收口扩展（synthesize）：支持 decision / rule / pitfall 三类，r
   }
 });
 
-test("四层生命周期（L0-L3）与 inbox 收敛：红线豁免与 15 条上限、印证/采纳自动转正、零引用降级、14天草稿归档、双草稿冲突屏蔽", () => {
+test("四档注入档位流转（红线/常驻/按需/草稿）与 inbox 收敛：红线豁免与 15 条上限、印证/采纳自动转正、零引用降级、14天草稿归档、双草稿冲突屏蔽", () => {
   const sb = makeSandbox();
   const prevReg = process.env.AB_REGISTRY;
   process.env.AB_REGISTRY = sb.repos;
@@ -608,7 +644,7 @@ test("四层生命周期（L0-L3）与 inbox 收敛：红线豁免与 15 条上�
     assert.deepEqual(rep.archivedDrafts.map((x) => x.id), [oldExtractDraft]);
 
     const afterProps = verifyStore.project().props;
-    assert.equal(afterProps.get(redIds[0])?.on_demand, false, "L0 红线虽 30 次零引用仍豁免降级");
+    assert.equal(afterProps.get(redIds[0])?.on_demand, false, "红线档虽 30 次零引用仍豁免降级");
     assert.equal(afterProps.get(redIds[REDLINE_MAX - 1])?.redline, true);
     assert.equal(afterProps.get(redIds[REDLINE_MAX - 1])?.on_demand, false);
     assert.equal(afterProps.get(corrCand)?.confirmed_by, "corroboration");
@@ -699,4 +735,27 @@ for (const args of [["work", "--sweep"], ["lifecycle", "--json"]]) test(args.joi
     assert.equal(checked.project().props.get(id)?.on_demand, false);
   } finally { checked.close(); }
   t.diagnostic(r.stdout.trim());
+});
+
+test("注入档位改名（§10.3）：lifecycle 输出用红线 / 常驻 / 按需 / 草稿，不再出现 L0–L3 档位叫法", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    const now = new Date("2026-11-28T12:00:00Z");
+    const pid = s.ensureProject("alpha");
+    s.remember(null, "s", false, { kind: "rule", text: "红线规则", confirmed: true, redline: true, source: SRC });
+    s.remember(pid, "s1", false, {
+      kind: "pitfall",
+      text: "满 20 天零使用的抽取草稿",
+      confirmed: false,
+      origin: "extract",
+      said_at: new Date(now.getTime() - 20 * 86_400_000).toISOString(),
+      source: SRC,
+    });
+    const out = formatLifecycleReport(runLifecyclePass(s, { now, dryRun: true }));
+    assert.match(out, /草稿自动归档/);
+    assert.match(out, /当前红线 1\//);
+    assert.doesNotMatch(out, /L0|L1|L2|L3/);
+  } finally {
+    s.close();
+  }
 });

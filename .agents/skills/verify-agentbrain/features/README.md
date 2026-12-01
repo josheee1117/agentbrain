@@ -5,7 +5,7 @@
 | status / doctor | [status.md](status.md) | 数据库状态摘要、宿主与接线诊断、状态栏单行指标 |
 | brief | [brief.md](brief.md) | 开工速览。覆盖全局、当前项目、pm 自身规则与子代理模式。 |
 | inbox | [inbox.md](inbox.md) | 待用户确认高信号清单 `ab inbox`（5 类优先级、`--noise` 低引用规则扫描、只读零写入）与主会话 `ab brief` 前 5 条展开 |
-| scene | [scene.md](scene.md) | 规则四场景标签（`design`/`code`/`test`/`review`）、专属性优先 `≤8` 条路由 + 按需触发器、`--on-demand` 与 `search --scene` 列举 |
+| scene | [scene.md](scene.md) | 四场景标签（`design`/`code`/`test`/`review`，四种 kind 都能打）、专属性优先 `≤8` 条路由 + 按需触发器、`--on-demand` 与 `search --scene [--kind]` 列举 |
 | remember / search / get / correct | [memory.md](memory.md) | 显式记忆记录、纠正替代、混合检索与详情关联查看、模型产出记录（模型与提示词版本） |
 | stale 护栏与草稿退场 | [stale-guard.md](stale-guard.md) | 按确认来源停注或警告，confirm 清 stale，单条 verify 只读 ref，未确认 extract 草稿可逆退场 |
 | 变更驱动重核 | [change-verify.md](change-verify.md) | 只读主干扫描、非祖先三分支、机械预筛、20 条入队上限、持租约同步消费和默认关闭的每日扫描 |
