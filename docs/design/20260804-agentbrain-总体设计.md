@@ -297,8 +297,15 @@ Proposition 必须保留正交 facets：
 
 **数据形状**：
 
-- **条目指纹 `fp`**：投影时确定性计算，取条目当前有效内容、状态和注入资格的规范化哈希：种类、范围、正文、为什么、详情正文、否掉的方案、锚点、场景、子代理可见、按需、红线、指导偏好、状态（有效 / 归档 / 被替代 / 被合并 / 过期）、确认状态与确认人、与代码不符、待确认纠正、冲突对象。`seq` 是创建序号，纠正、替代、恢复都不变，不能当版本。
-- **关系**：投影按"两条一对"保留关系（方向、类型、判定来源：模型 / 用户），一条可以有多个关系目标（原 `Proposition.related` 只存一个）。
+- **条目指纹 `fp`**（A1 已实现，`src/l2.ts`）：投影时确定性计算，取条目当前有效内容、状态和注入资格的规范化哈希。`Proposition.fp: string`，sha256 十六进制前 16 位；规范化序列化自己写（对象按键名排序、`undefined` 与缺省同值），不新增依赖。`seq` 是创建序号，纠正、替代、恢复都不变，不能当版本。
+
+| | 列 |
+|---|---|
+| 进指纹 | `kind`、`project_id`、`text`、`why`、`trigger`、`body`、`alternatives`、`anchors`、`scenes`、`for_workers`、`on_demand`、`redline`、`guidance`、`state`、`expired`、`merged_into`、`supersedes`、`superseded_by`、`superseded_draft`、`confirmed`、`confirmed_by`、`demoted`、`stale` 是否非空、`pending_corrections`、`conflicts`（字符串数组排序后再进） |
+| 不进 | `seq` / `ts` / `id`；来源与证据（`source`、`evidence`、`extra_sources`、`model_outputs`、`code_evidence`）；使用统计（`prop_usage` / `inject_log` 不在事件流里）；`said_at` / `valid_days`（到期的结果已由 `expired` 表示）；`written_by` / `confirmed_event` / `anchor_head` / `import_ref` / `value` / `topic_run`；`unreconciled` |
+
+- **关系判定输入指纹 `relateInput(p)`**（A1 已实现）：只对关系判定第 2 层真正读到的内容取哈希（`kind`、`text`、`why`、`trigger`、`body`、`alternatives`），算法与 `fp` 同口径。`relate` 事件写 `RelateBody.input?: string`，投影成 `Proposition.judged: { input: string \| null; seq: number } \| null`——本单之前的 relate 事件没记 input 为 `null`，整个字段为 `null` 表示第 2 层从没以本条为主语判过。**必须和 `fp` 分开**：`fp` 含 `conflicts`、`pending_corrections`、`merged_into`、`superseded_by`，而这些正是关系判定自己写出来的结果，拿 `fp` 当重判信号会让每条判完立刻又显示为脏、无限重判。**标脏用 `fp`，重判用 `judged.input`。**
+- **关系**（A1 已实现）：投影按"两条一对"保留关系，一条可以有多个关系目标（原 `Proposition.related` 单值已删，它每来一条 relate 就覆盖，第二个目标就丢了）。`Projection.relations: Relation[]`，每项 `{ ids: [字典序小, 大]; from; to; outcome; source: "extract" \| "relate"; event_id; session_id; seq; ts }`：`from` 是判定时的主语（方向），同一对只留 `seq` 最新那次判定，保留 `unrelated` / `unsure`（读方自己筛 outcome），两端都还在库里才算一对，按 `ids` 排序（不吃 Map 遍历顺序）。`source` 区分第 1 层（`remember.relation`）与第 2 层（`relate` 事件），`session_id` 是作出判定的会话，供清除反查。`links.ts` / `view.ts` 读它列全多目标。
 - **主题**：`topic_id`、范围（项目 / 全局）、标题、成员集合（L2 id，多对多）。成员变化写 `member` 事件（加入 / 退出、理由、模型与提示词版本、所在会话）。全自动维护，不提供手动拆分合并；`ab get <主题>` 看成员。
 - **知识版本**：`derive` 事件：`topic_id`、生成方式（原句 / 归纳）、要点列表（每点带引用的 L2 id、独立存放的适用条件与范围、由引用推出的场景）、依据快照 `{L2 id → fp}`、模型与提示词版本、校验结论、依赖的会话集合（成员来源会话 ∪ 判定成员关系与主题归属的会话）。
 
@@ -3280,7 +3287,7 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 
 ## 21. 修订记录
 
-- 2026-12-01 用户定稿知识层（pm 需求 `agentbrain/2026-12-01-knowledge-layer`，方案第 3 版经 gpt-6.2-astra 两轮反方评审）。§5.1 改为 L1 证据 / L2 条目 / L3 知识，原"运行索引层 L3"改名检索索引；新增 §5.7 知识层：条目指纹 `fp` 代替 `seq` 作版本、多目标关系、主题与成员事件、确定性标脏、原句优先的 `derive` 知识版本、条件覆盖与忠实度校验、早停与比较后发布、自动生效加变更通知与回退、清除按关系与成员判定反查、search 先列知识、brief 逐要点判资格。§9.4.5 关系判定扩到新增和变更条目、不限来源，模型建议与用户确认分开，已确认条目不被自动归档或替代。§10.3 交付层改名注入档位。§11.10.2 场景标签扩到全部种类。§16 TencentDB 内容抽象层改为派生知识层吸收。未写代码。
+- 2026-12-01 用户定稿知识层（pm 需求 `agentbrain/2026-12-01-knowledge-layer`，方案第 3 版经 gpt-6.2-astra 两轮反方评审）。§5.1 改为 L1 证据 / L2 条目 / L3 知识，原"运行索引层 L3"改名检索索引；新增 §5.7 知识层：条目指纹 `fp` 代替 `seq` 作版本、多目标关系、主题与成员事件、确定性标脏、原句优先的 `derive` 知识版本、条件覆盖与忠实度校验、早停与比较后发布、自动生效加变更通知与回退、清除按关系与成员判定反查、search 先列知识、brief 逐要点判资格。§9.4.5 关系判定扩到新增和变更条目、不限来源，模型建议与用户确认分开，已确认条目不被自动归档或替代。§10.3 交付层改名注入档位。§11.10.2 场景标签扩到全部种类。§16 TencentDB 内容抽象层改为派生知识层吸收。A1 已实现（条目指纹 `fp`、关系判定输入指纹 `relateInput` 与 `Proposition.judged`、投影输出全部关系对 `Projection.relations`、删掉 `Proposition.related`）；其余未写代码。
 - 2026-11-30 AGY 和 Pi 保留调用方的非系统目录顺序，只将四个系统默认目录移到末尾。这样既能避开 ApacheBench，也不会让 Homebrew 抢在用户原有的 Python 等工具前面。
 
 - 2026-11-30 AGY 和 Pi 的钩子路径优先搜索本地安装目录，避免 macOS 把 `ab` 解析为 ApacheBench。检测到 `~/.local/bin/ab` 时，Pi 扩展加载时也更新 Pi 进程的 `PATH`，让内置 bash 工具从 GUI 启动后仍能找到 agentbrain 和 Homebrew Node。
