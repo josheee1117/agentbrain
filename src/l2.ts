@@ -258,6 +258,9 @@ export interface Proposition {
   confirmed: boolean;
   state: PropState;
   supersedes?: string;
+  /** supersedes 来自第 2 层模型判定（relate 事件）而不是用户的明确纠正（remember 带的 supersedes）。
+   *  这种替代只是建议：目标已确认时只进目标的 pending_corrections，不改它的状态（§9.4.5 2026-12-01 修订）。 */
+  supersedes_by_relate: boolean;
   superseded_by?: string;
   /** 指向本条、仍 active 且未获用户确认的纠正，读路径必须标出（§9.2）。 */
   pending_corrections: string[];
@@ -330,8 +333,9 @@ export interface Relation {
   from: string;
   to: string;
   outcome: RelationType | RelateBody["outcome"];
-  /** 第 1 层（remember 事件带的 relation）还是第 2 层（relate 事件）。 */
-  source: "extract" | "relate";
+  /** 第 1 层（remember 事件带的 relation）、第 2 层（模型的 relate 事件）还是用户（ab relate，model 为 "user"）。
+   *  一对的最新用户裁决之后，模型的判定不再改变这一对。 */
+  source: "extract" | "relate" | "user";
   event_id: string;
   /** 该事件的 session_id（清除反查要用，见 §5.7"清除"）。 */
   session_id: string | null;
@@ -442,6 +446,8 @@ function fingerprint(p: Proposition): string {
   }));
 }
 
+export const pairKey = (a: string, b: string): string => JSON.stringify(a < b ? [a, b] : [b, a]);
+
 /** 确定性投影：同一事件序列必然产生同一结果；不调用任何外部状态。 */
 export function fold(rows: EventRow[]): Projection {
   const props = new Map<string, Proposition>();
@@ -449,7 +455,9 @@ export function fold(rows: EventRow[]): Projection {
   const judgePair = (from: string, to: string | null, outcome: RelationType | RelateBody["outcome"], source: Relation["source"], r: EventRow) => {
     if (!to || from === to) return;
     const ids: [string, string] = from < to ? [from, to] : [to, from];
-    const key = JSON.stringify(ids);
+    const key = pairKey(from, to);
+    // 用户裁决过的一对，模型之后的判定不覆盖
+    if (pairs.get(key)?.source === "user" && source !== "user") return;
     if ((pairs.get(key)?.seq ?? -1) < r.seq) pairs.set(key, { ids, from, to, outcome, source, event_id: r.id, session_id: r.session_id, seq: r.seq, ts: r.ts });
   };
   let orphans = 0;
@@ -492,6 +500,7 @@ export function fold(rows: EventRow[]): Projection {
         confirmed: b.confirmed !== false,
         state: "active",
         supersedes: b.supersedes,
+        supersedes_by_relate: false,
         pending_corrections: [],
         superseded_draft: null,
         origin: b.origin ?? "manual",
@@ -631,13 +640,19 @@ export function fold(rows: EventRow[]): Projection {
     }
     if (r.kind === "relate") {
       const b = JSON.parse(r.body) as RelateBody;
-      if ((target.judged?.seq ?? -1) < r.seq) target.judged = { input: typeof b.input === "string" ? b.input : null, seq: r.seq };
+      const byUser = b.model === "user";
+      // judged 只记模型判过：用户的 ab relate 没有 input，不能让主语被当成"判过且内容变了"
+      if (!byUser && (target.judged?.seq ?? -1) < r.seq) target.judged = { input: typeof b.input === "string" ? b.input : null, seq: r.seq };
       // 第 2 层判出了确定关系才解除"关系未判定"；unsure 照旧，之后只有用户能解除
       if (b.outcome !== "unsure") target.unreconciled = false;
-      // 时间演进替代：补充第 2 层判出的 supersedes，由后续统一替代循环标记 superseded_draft 或 pending_corrections
-      if (b.outcome === "supersedes" && b.target && !target.supersedes) target.supersedes = b.target;
+      // 时间演进替代：补充第 2 层判出的 supersedes，由后续统一替代循环标记 superseded_draft 或 pending_corrections；
+      // 用户已裁决过的一对不收模型的建议
+      if (b.outcome === "supersedes" && b.target && !target.supersedes && !byUser && pairs.get(pairKey(target.id, b.target))?.source !== "user") {
+        target.supersedes = b.target;
+        target.supersedes_by_relate = true;
+      }
       // 冲突只标记，不写 supersedes；另一端的判定也只更新同一对。
-      judgePair(target.id, b.target, b.outcome, "relate", r);
+      judgePair(target.id, b.target, b.outcome, byUser ? "user" : "relate", r);
       continue;
     }
     // 走到这里的只剩 archive 和 reactivate；其他种类上面都已处理或计入 unknown
@@ -646,11 +661,24 @@ export function fold(rows: EventRow[]): Projection {
     target.expired = ab?.reason === "expired";
     target.merged_into = ab?.reason === "duplicate" ? (ab.into ?? null) : null;
   }
+  // 模型建议的替代只认这一对的最新判定：之后被重判成别的关系、或被用户裁决过，建议作废
+  for (const p of props.values()) {
+    if (!p.supersedes_by_relate) continue;
+    const last = pairs.get(pairKey(p.id, p.supersedes!));
+    if (last && last.source === "relate" && last.outcome === "supersedes" && last.from === p.id) continue;
+    p.supersedes = undefined;
+    p.supersedes_by_relate = false;
+  }
   // 未确认的纠正不改旧条目：agent 的推断不能盖掉已确认的结论。
   // 纠正只有用户确认才生效（§8.4"待确认的纠正不走自动转正"）；被印证或代码核验转正的纠正仍只是待确认。
   for (const p of props.values()) {
     if (!p.supersedes || p.state !== "active") continue;
     const target = props.get(p.supersedes);
+    // 模型建议的替代永远不改已确认的目标，即使本条是用户确认的；只进待确认纠正
+    if (p.supersedes_by_relate && target?.confirmed) {
+      target.pending_corrections.push(p.id);
+      continue;
+    }
     if (!p.confirmed || p.confirmed_by !== "user") {
       target?.pending_corrections.push(p.id);
       continue;

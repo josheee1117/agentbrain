@@ -12,8 +12,8 @@ export const INBOX_DEFAULT_LIMIT = 10;
 export const BRIEF_INBOX_MAX_ITEMS = 5;
 export const BRIEF_INBOX_MAX_CHARS = 450;
 
-export type InboxKind = "stale" | "correction" | "synth" | "review" | "conflict";
-export const INBOX_KINDS: readonly InboxKind[] = ["stale", "correction", "synth", "review", "conflict"];
+export type InboxKind = "stale" | "correction" | "synth" | "review" | "conflict" | "duplicate";
+export const INBOX_KINDS: readonly InboxKind[] = ["stale", "correction", "synth", "review", "conflict", "duplicate"];
 
 export class BriefError extends Error {}
 export const InboxError = BriefError;
@@ -24,6 +24,7 @@ export interface InboxCounts {
   synth: number;
   review: number;
   conflict: number;
+  duplicate: number;
   total: number;
 }
 
@@ -76,6 +77,7 @@ const KIND_ZH: Record<InboxKind, string> = {
   synth: "收口提炼",
   review: "复审",
   conflict: "冲突",
+  duplicate: "疑似重复",
 };
 
 function oneLine(text: string, maxChars?: number): string {
@@ -127,13 +129,14 @@ function gatherInboxItems(
       };
     });
 
-  // 2. correction: 有效条目的 pending_corrections 指向的未确认 active 且 !superseded_draft 纠正条
+  // 2. correction: 有效条目的 pending_corrections 指向的未确认 active 且 !superseded_draft 纠正条；
+  //    模型建议替代已确认条目的（relate 判出），主语已确认也列出，因为确认主语改不了已确认的目标
   const correctionRows: { item: InboxItem; seq: number }[] = [];
   for (const t of props.values()) {
     if (t.state !== "active") continue;
     for (const cid of t.pending_corrections) {
       const c = props.get(cid);
-      if (!c || c.state !== "active" || c.confirmed || c.superseded_draft || seenSingle.has(c.id)) continue;
+      if (!c || c.state !== "active" || (c.confirmed && !c.supersedes_by_relate) || c.superseded_draft || seenSingle.has(c.id)) continue;
       if (!inScope(c.project_id) && !inScope(t.project_id)) continue;
       seenSingle.add(c.id);
       correctionRows.push({
@@ -145,7 +148,9 @@ function gatherInboxItems(
           scope: scopeName(c.project_id, names),
           propKind: c.kind,
           text: oneLine(c.text),
-          action: `ab confirm ${short(c.id)} | ab archive ${short(c.id)}`,
+          action: c.supersedes_by_relate && t.confirmed
+            ? `ab get ${short(c.id)} ${short(t.id)} | ab archive ${short(t.id)}（采纳替代） | ab relate ${short(c.id)} ${short(t.id)} --coexist（不采纳）`
+            : `ab confirm ${short(c.id)} | ab archive ${short(c.id)}`,
           targetId: t.id,
           targetShortId: short(t.id),
           ts: c.ts,
@@ -228,13 +233,41 @@ function gatherInboxItems(
     return a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0;
   });
 
-  const items = [...staleItems, ...correctionItems, ...synthItems, ...reviewItems, ...conflictItems];
+  // 6. duplicate: 模型判为重复、但两端有已确认的对（模型的建议不能归档已确认条目，交用户处理）
+  const duplicateItems: InboxItem[] = [];
+  for (const rel of proj.relations) {
+    if (rel.outcome !== "duplicate") continue;
+    const a = props.get(rel.from);
+    const b = props.get(rel.to);
+    if (!a || !b || a.state !== "active" || b.state !== "active" || !(a.confirmed || b.confirmed)) continue;
+    if (!inScope(a.project_id) && !inScope(b.project_id)) continue;
+    duplicateItems.push({
+      kind: "duplicate",
+      id: a.id,
+      shortId: short(a.id),
+      scope: scopeName(a.project_id, names),
+      propKind: a.kind,
+      text: oneLine(a.text),
+      action: `ab get ${short(a.id)} ${short(b.id)} | ab archive <id> | ab relate ${short(a.id)} ${short(b.id)} --coexist`,
+      pairIds: [a.id, b.id],
+      pairShortIds: [short(a.id), short(b.id)],
+      otherScope: scopeName(b.project_id, names),
+      otherPropKind: b.kind,
+      otherText: oneLine(b.text),
+      confirmedAny: true,
+      ts: rel.ts,
+    });
+  }
+  duplicateItems.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+
+  const items = [...staleItems, ...correctionItems, ...synthItems, ...reviewItems, ...conflictItems, ...duplicateItems];
   const counts: InboxCounts = {
     stale: staleItems.length,
     correction: correctionItems.length,
     synth: synthItems.length,
     review: reviewItems.length,
     conflict: conflictItems.length,
+    duplicate: duplicateItems.length,
     total: items.length,
   };
   return { items, counts };
@@ -310,7 +343,7 @@ export function formatInboxText(data: InboxResult, opts: { kind?: InboxKind } = 
   const c = data.counts;
   const summary = opts.kind
     ? `${KIND_ZH[opts.kind]} ${data.totalFiltered} 条`
-    : `共 ${data.totalFiltered} 条：不符 ${c.stale}、纠正 ${c.correction}、收口提炼 ${c.synth}、复审 ${c.review}、冲突 ${c.conflict}`;
+    : `共 ${data.totalFiltered} 条：不符 ${c.stale}、纠正 ${c.correction}、收口提炼 ${c.synth}、复审 ${c.review}、冲突 ${c.conflict}、疑似重复 ${c.duplicate}`;
   const lines: string[] = [`待确认清单（范围：${scopeStr}，${summary}）：`];
 
   for (const it of data.items) {
@@ -325,6 +358,10 @@ export function formatInboxText(data: InboxResult, opts: { kind?: InboxKind } = 
       lines.push(`    处理: ${it.action}`);
     } else if (it.kind === "review") {
       lines.push(`  [${it.shortId}] [${KIND_ZH.review}·超期${it.overdueDays}天] ${it.scope} ${KIND_LABEL[it.propKind]}: ${oneLine(it.text, 80)}`);
+      lines.push(`    处理: ${it.action}`);
+    } else if (it.kind === "duplicate") {
+      const [id1, id2] = it.pairShortIds!;
+      lines.push(`  [${id1}↔${id2}] [${KIND_ZH.duplicate}·含已确认] ${it.scope} ${KIND_LABEL[it.propKind]}: ${oneLine(it.text, 40)} ∥ ${it.otherScope} ${KIND_LABEL[it.otherPropKind!]}: ${oneLine(it.otherText!, 40)}`);
       lines.push(`    处理: ${it.action}`);
     } else {
       const [id1, id2] = it.pairShortIds!;
@@ -368,6 +405,7 @@ export function briefInboxBlock(
   const seen = new Set<string>();
   for (const it of items) {
     if (it.kind === "conflict" && !it.confirmedAny) continue;
+    if (it.kind === "duplicate") continue; // 疑似重复不进 brief 的高信号块，只在 ab inbox 里看
     const key = it.kind === "conflict" ? `conflict:${it.pairIds!.join(":")}` : it.id;
     if (seen.has(key)) continue;
     seen.add(key);

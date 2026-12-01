@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store, VEC_TEXT_MAX_CHARS, type Embedder } from "./store.ts";
 import type { Chat, ChatMessage } from "./llm.ts";
-import { admit, runWork, type WorkDeps } from "./work.ts";
+import { admit, ensureRelateWatermark, runWork, type WorkDeps } from "./work.ts";
 import * as intake from "./intake.ts";
 import { linkIndex } from "./links.ts";
 import { recall } from "./recall.ts";
@@ -76,6 +76,7 @@ function env(): Env {
   writeFileSync(join(regDir, "alpha.md"), "- 路径：`x`\n");
   writeFileSync(join(regDir, "beta.md"), "- 路径：`y`\n");
   const store = new Store(join(dir, "store.db"), join(dir, "index.db"));
+  ensureRelateWatermark(store); // 夹具模拟"库早已在用，之后才写的条目"：覆盖水位之前的存量不由 worker 判
   const pid = store.ensureProject("alpha");
   const betaPid = store.ensureProject("beta");
   const registry = [{ name: "alpha", path: repo }, { name: "beta", path: betaRepo }];

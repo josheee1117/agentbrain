@@ -680,6 +680,9 @@ import('$ROOT/src/store.ts').then(({ Store }) => {
   s.remember(pid, 's', false, { kind: 'rule', text: '含已确认冲突乙', confirmed: false, relation: { type: 'conflicts', target: c1 }, source: src });
   const u1 = s.remember(pid, 's', false, { kind: 'pitfall', text: '双未确认冲突甲', confirmed: false, source: src });
   s.remember(pid, 's', false, { kind: 'pitfall', text: '双未确认冲突乙', confirmed: false, relation: { type: 'conflicts', target: u1 }, source: src });
+  const d1 = s.remember(pid, 's', false, { kind: 'rule', text: '疑似重复甲', confirmed: true, source: src });
+  const d2 = s.remember(pid, 's', false, { kind: 'rule', text: '疑似重复乙', confirmed: false, source: src });
+  s.commit([{ kind: 'relate', project_id: pid, session_id: null, target_id: d2, body: { outcome: 'duplicate', target: d1, reason: '验证', model: 'verify-fixture' } }], () => {});
   console.log(s.eventCount());
   s.close();
 });
@@ -689,12 +692,14 @@ import('$ROOT/src/store.ts').then(({ Store }) => {
     step cli-inbox-json inbox_ab inbox --json
     step cli-inbox-json-check node -e "
 const j = JSON.parse(require('fs').readFileSync('$EV/cli-inbox-json.log', 'utf8'));
-if (j.counts.total !== 3 || j.counts.synth !== 1 || j.counts.conflict !== 2) process.exit(1);
-if (j.items[0].kind !== 'synth' || j.items[1].kind !== 'conflict' || !j.items[1].confirmedAny || j.items[2].confirmedAny) process.exit(1);
+if (j.counts.total !== 4 || j.counts.synth !== 1 || j.counts.conflict !== 2 || j.counts.duplicate !== 1) process.exit(1);
+if (j.items[0].kind !== 'synth' || j.items[1].kind !== 'conflict' || !j.items[1].confirmedAny || j.items[2].confirmedAny || j.items[3].kind !== 'duplicate') process.exit(1);
 if (j.items.some((x) => x.text.includes('普通未确认条目不应入inbox'))) process.exit(1);
 "
     step cli-inbox-kind inbox_ab inbox --kind conflict --limit 1
     step cli-inbox-kind-check bash -c "grep -qF '含已确认冲突甲' '$EV/cli-inbox-kind.log' && ! grep -qF '收口提炼待拍板决定' '$EV/cli-inbox-kind.log'"
+    step cli-inbox-duplicate inbox_ab inbox --kind duplicate
+    step cli-inbox-duplicate-check bash -c "grep -qF '疑似重复甲' '$EV/cli-inbox-duplicate.log' && grep -qF '疑似重复乙' '$EV/cli-inbox-duplicate.log' && grep -qF 'ab archive' '$EV/cli-inbox-duplicate.log'"
     step cli-inbox-uninit inbox_ab inbox uninitrepo --json
     step cli-inbox-brief inbox_ab brief
     step cli-inbox-brief-check bash -c "grep -qF '待用户拍板' '$EV/cli-inbox-brief.log' && grep -qF '收口提炼待拍板决定' '$EV/cli-inbox-brief.log' && grep -qF '含已确认冲突甲' '$EV/cli-inbox-brief.log' && ! grep -qF '双未确认冲突甲' '$EV/cli-inbox-brief.log' && grep -qF 'ab inbox --kind conflict 看清单' '$EV/cli-inbox-brief.log'"
@@ -704,7 +709,7 @@ if (j.items.some((x) => x.text.includes('普通未确认条目不应入inbox')))
 const { DatabaseSync } = require('node:sqlite');
 const db = new DatabaseSync('$INBOX_AB/store.db', { readOnly: true });
 const ev = db.prepare('SELECT COUNT(*) AS n FROM events').get().n;
-const inj = db.prepare('SELECT COUNT(*) AS n FROM inject_log WHERE prop_id NOT IN (SELECT id FROM events WHERE body LIKE ?)').get('%含已确认冲突甲%').n;
+const inj = db.prepare('SELECT COUNT(*) AS n FROM inject_log WHERE prop_id NOT IN (SELECT id FROM events WHERE body LIKE ? OR body LIKE ?)').get('%含已确认冲突甲%', '%疑似重复甲%').n;
 const uninit = db.prepare('SELECT COUNT(*) AS n FROM projects WHERE name=?').get('uninitrepo').n;
 db.close();
 if (ev !== $INBOX_EV_BEFORE || inj !== 0 || uninit !== 0) { console.error({ ev, expected: $INBOX_EV_BEFORE, inj, uninit }); process.exit(1); }

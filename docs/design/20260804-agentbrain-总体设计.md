@@ -1570,6 +1570,18 @@ Unreconciled 的解除必须由 Human 明确确认“无需替代”或“与哪
 - **模型建议与用户确认分开**：模型判定只写关系建议。关系两端有用户确认的条目时，`duplicate` / `supersedes` 不自动归档或替代它（原 `relate.ts` 判重即归档本条的路径对已确认条目关闭），只标"疑似重复"或"待确认纠正"进 `ab inbox`；两端都未确认时保留现有自动处理。
 - **会话血缘**：每个关系判定事件记下作出判定的会话，供清除反查（§5.7"清除"）。
 
+**A2 落地写法（2026-12-01）**：
+
+- **待判集合**（`relateTodo`）：active、非话题沉淀，不限来源和确认状态；两种情况进：从没判过且写入在覆盖水位之后；判过且判定事件记了 `input`、而主语现在的 `relateInput` 不同（比如 `detail` 补了正文）。判出冲突、`fp` 变了但 `relateInput` 没变的不重判。
+- **覆盖水位**：work 库 `work_meta` 里的 `relate_watermark_seq`，值是 L1 最大 seq。`ab work` 每次非试运行开头调 `ensureRelateWatermark`，没有才记，之后不再变。水位之前从没判过的存量，和旧事件判过的（`judged.input` 为 null），都不由 worker 自动判，交数据线 M2 用 A3 的回填命令先在副本上演练、抽查、备份，再跑正式库。没有水位键时（从没跑过 `ab work`）没有"新"条目，只剩内容变了的。
+- **近邻规则**：候选是同范围余弦 ≥ `RELATE_SIM` 的 active 条目，不限来源和确认状态，取前 `RELATE_TOP`；`RELATE_SIM`、`RELATE_TOP`、批大小、每轮调用上限和提示词都没动（A2b 再改成一题多目标）。每对只判一次：主语是新条目时，排除"同一轮待判或已判过、seq 比它大"的条目（轮到它们时会以它们为主语判回来）；主语是"内容变了重判"时不排除，补完正文要和所有近邻重新比。
+- **模型建议与用户确认分开**：
+  - `duplicate`：`applyVerdict` 的 absorb-new（`ab work`）下，主语或目标任一 `confirmed`（不论 `confirmed_by`）就只追加 relate 事件，不追加 evidence / confirm / archive；两边都未确认时并法不变。user-confirmed-wins（`ab import` 的 pensieve 导入，导入条本身就是用户确认的）不变。
+  - `supersedes`：投影里 `Proposition.supersedes_by_relate` 区分来源。remember 事件带的 supersedes（`ab correct`，用户明确纠正）是 `false`；relate 事件补上的是 `true`，只是建议。fold 的替代循环里，建议遇到已确认的目标只进目标的 `pending_corrections`，永远不把它置为 `superseded`，即使主语是用户确认的；目标未确认时行为不变（草稿退场 `superseded_draft`，主语用户确认则替代）。建议只认这一对的最新判定：之后被重判成别的关系，或被用户用 `ab relate` 裁决，建议作废（`supersedes` 清空）。
+  - `conflicts`、`refines`：只记关系，行为不变。已确认的主语也判，但只走上面的建议路径。
+- **用户裁决的关系对**：`ab relate` 写的 relate 事件（`model: "user"`）在投影里 `Relation.source` 为 `"user"`。一对的最新用户裁决之后，模型的判定不改变这一对的结论，两层保证：fold 里 `judgePair` 不覆盖用户裁决、模型的 supersedes 不写进 `supersedes`；近邻里直接排除用户裁决过的对，不白调模型，也不会写 duplicate 的并入事件。用户事件不更新 `Proposition.judged`（`judged` 只记模型判过），所以用户裁决的主语不会因缺 `input` 被当成内容变了。
+- **收件箱**：新增"疑似重复"（`ab inbox --kind duplicate`）：最新判定为 `duplicate`、两端 active、至少一端已确认的对，显示双方、给 `ab archive` 和 `ab relate --coexist`；不进 `ab brief` 的高信号块。"待确认纠正"另列 relate 判出、主语已确认的建议替代（处理：采纳就 `ab archive` 目标，不采纳 `ab relate --coexist`）。`ab get` 在目标上分别标"疑似重复"和"模型建议替代本条"。
+
 #### 9.4.6 两级门槛（LOCKED 两级结构，阈值待定）
 
 | 门槛 | 获得什么 | 错误代价 |
@@ -3288,7 +3300,7 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 
 ## 21. 修订记录
 
-- 2026-12-01 用户定稿知识层（pm 需求 `agentbrain/2026-12-01-knowledge-layer`，方案第 3 版经 gpt-6.2-astra 两轮反方评审）。§5.1 改为 L1 证据 / L2 条目 / L3 知识，原"运行索引层 L3"改名检索索引；新增 §5.7 知识层：条目指纹 `fp` 代替 `seq` 作版本、多目标关系、主题与成员事件、确定性标脏、原句优先的 `derive` 知识版本、条件覆盖与忠实度校验、早停与比较后发布、自动生效加变更通知与回退、清除按关系与成员判定反查、search 先列知识、brief 逐要点判资格。§9.4.5 关系判定扩到新增和变更条目、不限来源，模型建议与用户确认分开，已确认条目不被自动归档或替代。§10.3 交付层改名注入档位。§11.10.2 场景标签扩到全部种类。§16 TencentDB 内容抽象层改为派生知识层吸收。A1 已实现（条目指纹 `fp`、关系判定输入指纹 `relateInput` 与 `Proposition.judged`、投影输出全部关系对 `Projection.relations`、删掉 `Proposition.related`）。S1 已实现（场景标签对四种 kind 开放：抽取提示词与解析、`ab work` 入库、`ab synthesize`、`ab remember --scene`、`ab tag --scene`、`ab search --scene [--kind]`；brief 场景段改收规则和坑并改名「场景规则与坑（<场景>）：」，无场景时索引行改名「场景条目：」并按全部种类计数；§10.3 档位名 L0–L3 在代码与输出里改成红线 / 常驻 / 按需 / 草稿。存量未回填，归数据线 M1）；其余未写代码。
+- 2026-12-01 用户定稿知识层（pm 需求 `agentbrain/2026-12-01-knowledge-layer`，方案第 3 版经 gpt-6.2-astra 两轮反方评审）。§5.1 改为 L1 证据 / L2 条目 / L3 知识，原"运行索引层 L3"改名检索索引；新增 §5.7 知识层：条目指纹 `fp` 代替 `seq` 作版本、多目标关系、主题与成员事件、确定性标脏、原句优先的 `derive` 知识版本、条件覆盖与忠实度校验、早停与比较后发布、自动生效加变更通知与回退、清除按关系与成员判定反查、search 先列知识、brief 逐要点判资格。§9.4.5 关系判定扩到新增和变更条目、不限来源，模型建议与用户确认分开，已确认条目不被自动归档或替代。§10.3 交付层改名注入档位。§11.10.2 场景标签扩到全部种类。§16 TencentDB 内容抽象层改为派生知识层吸收。A1 已实现（条目指纹 `fp`、关系判定输入指纹 `relateInput` 与 `Proposition.judged`、投影输出全部关系对 `Projection.relations`、删掉 `Proposition.related`）。S1 已实现（场景标签对四种 kind 开放：抽取提示词与解析、`ab work` 入库、`ab synthesize`、`ab remember --scene`、`ab tag --scene`、`ab search --scene [--kind]`；brief 场景段改收规则和坑并改名「场景规则与坑（<场景>）：」，无场景时索引行改名「场景条目：」并按全部种类计数；§10.3 档位名 L0–L3 在代码与输出里改成红线 / 常驻 / 按需 / 草稿。存量未回填，归数据线 M1）；A2 已实现（第 2 层关系判定扩到全部来源和确认状态，覆盖水位 `relate_watermark_seq` 挡住存量，模型判定不归档、不替代已确认条目也不覆盖用户 `ab relate` 的裁决，`Relation.source` 加 `"user"`、`Proposition.supersedes_by_relate`，收件箱新增疑似重复和建议替代；存量判定归数据线 M2 / A3）；其余未写代码。
 - 2026-11-30 AGY 和 Pi 保留调用方的非系统目录顺序，只将四个系统默认目录移到末尾。这样既能避开 ApacheBench，也不会让 Homebrew 抢在用户原有的 Python 等工具前面。
 
 - 2026-11-30 AGY 和 Pi 的钩子路径优先搜索本地安装目录，避免 macOS 把 `ab` 解析为 ApacheBench。检测到 `~/.local/bin/ab` 时，Pi 扩展加载时也更新 Pi 进程的 `PATH`，让内置 bash 工具从 GUI 启动后仍能找到 agentbrain 和 Homebrew Node。

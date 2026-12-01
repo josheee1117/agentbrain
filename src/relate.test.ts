@@ -62,9 +62,21 @@ test("absorb-new（work）：新条并入已有条；证据挂已有条；corrob
   const r2 = applyVerdict(p, t, v, "m", { mode: "absorb-new", corroborate: () => null });
   assert.deepEqual(shape(r2), [["relate", "new", "old"], ["evidence", "old", "relate:new"], ["archive", "new", "old"]]);
   assert.equal(r2.corroborated, false);
-  // 即便已有条是用户确认的，absorb-new 也是新条并入已有条（不反向）
-  const r3 = applyVerdict(p, full("old", { confirmed: true, confirmed_by: "user" }), v, "m", { mode: "absorb-new", corroborate: () => null });
-  assert.equal(r3.merge, "new-into-target");
+});
+
+test("absorb-new（work）：两端任一已确认就只记 relate，不并、不挂证据、不转正、不归档（A2 保护）", () => {
+  const never: MergePolicy = { mode: "absorb-new", corroborate: () => { throw new Error("不该调"); } };
+  const cases: [string, Proposition, Proposition][] = [
+    ["目标用户确认", full("new"), full("old", { confirmed: true, confirmed_by: "user" })],
+    ["目标代码确认", full("new"), full("old", { confirmed: true, confirmed_by: "code" })],
+    ["目标印证转正", full("new"), full("old", { confirmed: true, confirmed_by: "corroboration" })],
+    ["主语已确认", full("new", { confirmed: true, confirmed_by: "user" }), full("old")],
+  ];
+  for (const [name, p, t] of cases) {
+    const r = applyVerdict(p, t, { outcome: "duplicate", target: t, reason: "同一件事" }, "m", never);
+    assert.deepEqual(shape(r), [["relate", "new", "old"]], name);
+    assert.deepEqual([r.merge, r.corroborated, r.outcome], [null, false, "duplicate"], name);
+  }
 });
 
 test("user-confirmed-wins（pensieve）：已有条是用户确认的 → 导入条并进去且不动已有条；否则已有条并进导入条", () => {

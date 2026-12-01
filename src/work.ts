@@ -10,7 +10,7 @@ import { closeSync, existsSync, mkdirSync, writeFileSync, readdirSync, readFileS
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
-import { checkAlternatives, checkBodyField, checkRememberBody, parseAnchor, sameAlternatives, sameBody } from "./l2.ts";
+import { checkAlternatives, checkBodyField, checkRememberBody, pairKey, parseAnchor, relateInput, sameAlternatives, sameBody } from "./l2.ts";
 import { VEC_MIN_SIM, vectorTextOf, type Store, type Embedder, type PendingAppend } from "./store.ts";
 import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody, SourcePointer, TopicProvenance, VerifyBody } from "./l2.ts";
 import { applyVerdict, buildRelateMessages, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
@@ -1296,26 +1296,57 @@ async function onePassWindow(
   return { ...out, meta };
 }
 
+/** 第 2 层覆盖水位在 work_meta 里的键：L1 最大 seq，第一次运行时记下，之后不再变（§9.4.5 2026-12-01 修订）。 */
+export const RELATE_WATERMARK_KEY = "relate_watermark_seq";
+
 /**
- * 待判关系的条目：自动沉淀、未确认、active、还没判过，且有余弦 ≥ RELATE_SIM 的近邻。
- * 每对只从一侧判：近邻须比它早，或是已确认 / 非自动沉淀（这些自己不会被判）。
+ * 水位之前从没判过的存量不由 worker 自动判，由数据线用回填命令在副本上演练后再跑正式库；
+ * 不设这道线，覆盖放开当天 worker 会把几千条存量自动判一遍。已有水位不动。
+ */
+export function ensureRelateWatermark(store: Store): void {
+  const db = store.workDb;
+  if (intake.meta(db, RELATE_WATERMARK_KEY) !== null) return;
+  const max = db.prepare("SELECT COALESCE(MAX(seq), 0) AS max FROM events").get() as { max: number };
+  intake.setMeta(db, RELATE_WATERMARK_KEY, String(max.max));
+}
+
+/**
+ * 待判关系的条目：active、非话题沉淀，不限来源和确认状态；满足其一才进：
+ * - 从没判过，且写入在覆盖水位之后（"new"）；
+ * - 判过且判定时记了内容指纹，而内容现在变了（"changed"，比如 detail 补了正文）。
+ * 近邻是同范围余弦 ≥ RELATE_SIM 的 active 条目，不限来源和确认状态，用户用 ab relate 裁决过的对不再判。
+ * 每对只判一次：新条目不以"同一轮待判或已判过、seq 比自己大"的条目为目标（轮到它们时已经以本条为目标判过了）。
+ * 没有水位（从没跑过 ab work）时没有"新"条目，只剩内容变了的。
  */
 export function relateTodo(store: Store): RelateItem[] {
-  const props = [...store.project().props.values()]
-    // 话题沉淀写的条目不进关系判定：判成重复会给旧条目追加来源并归档本条，这一步整次撤销撤不回（§8.6 第 12 点）；它们和库里高相似时已标"关系未判定"交给用户
-    .filter((p) => p.state === "active" && p.origin === "extract" && !p.confirmed && !p.judged && !p.topic_run)
-    .sort((a, b) => a.seq - b.seq);
+  const watermark = Number(intake.meta(store.workDb, RELATE_WATERMARK_KEY) ?? Infinity);
+  const proj = store.project();
+  const userPairs = new Set(proj.relations.filter((r) => r.source === "user").map((r) => pairKey(r.ids[0], r.ids[1])));
+  const why = new Map<string, "new" | "changed">();
+  // 话题沉淀写的条目不进关系判定：判成重复会给旧条目追加来源并归档本条，这一步整次撤销撤不回（§8.6 第 12 点）；它们和库里高相似时已标"关系未判定"交给用户
+  for (const p of proj.props.values()) {
+    if (p.state !== "active" || p.topic_run) continue;
+    if (!p.judged) {
+      if (p.seq > watermark) why.set(p.id, "new");
+    } else if (p.judged.input !== null && p.judged.input !== relateInput(p)) {
+      why.set(p.id, "changed");
+    }
+  }
   const items: RelateItem[] = [];
-  for (const p of props) {
+  for (const p of [...proj.props.values()].filter((x) => why.has(x.id)).sort((a, b) => a.seq - b.seq)) {
     const ns = store.neighbors(p.id);
     if (!ns) continue;
-    const near = ns.filter((n) => n.similarity >= RELATE_SIM && (n.prop.seq < p.seq || n.prop.confirmed || n.prop.origin !== "extract"));
+    const near = ns.filter((n) => {
+      if (n.similarity < RELATE_SIM || userPairs.has(pairKey(p.id, n.prop.id))) return false;
+      const turnComesLater = why.get(p.id) === "new" && n.prop.seq > p.seq && (why.has(n.prop.id) || n.prop.judged !== null);
+      return !turnComesLater;
+    });
     if (near.length) items.push({ prop: p, neighbors: near.slice(0, RELATE_TOP).map((n) => n.prop) });
   }
   return items;
 }
 
-/** 关系判定第 2 层：重复 → 来源并入旧条目并归档本条（可 reactivate 撤销）；补充 / 无关 → 解除关系未判定；冲突 → 待确认纠正；拿不准 → 照旧。 */
+/** 关系判定第 2 层：重复（两端都未确认才并）→ 来源并入旧条目并归档本条（可 reactivate 撤销）；补充 / 无关 → 解除关系未判定；冲突 → 待确认纠正；拿不准 → 照旧。 */
 async function relatePass(deps: WorkDeps, report: WorkReport, holder: string): Promise<void> {
   if ("error" in deps.chat || !deps.embedder) return;
   const db = deps.store.workDb;
@@ -1355,8 +1386,8 @@ async function relatePass(deps: WorkDeps, report: WorkReport, holder: string): P
       const props = deps.store.project().props;
       const p = props.get(batch[k].prop.id);
       const target = v.target ? props.get(v.target.id) : null;
-      // 同一次运行里前面的并入可能已让本条被印证转正：已确认的条目一律不再自动改
-      if (!p || p.state !== "active" || p.confirmed || p.judged || (v.target && target?.state !== "active")) continue;
+      // 已确认的条目也判，但模型的建议到不了它：applyVerdict 和 fold 保证只记关系、不归档不替代（§9.4.5 2026-12-01 修订）
+      if (!p || p.state !== "active" || (v.target && target?.state !== "active")) continue;
       const { appends, corroborated, outcome } = applyVerdict(p, target ?? null, v, model, {
         mode: "absorb-new",
         corroborate: (np, t, basis) => corroborationConfirm(t, { source: np.source, basis, evidence: np.evidence }),
@@ -1550,6 +1581,7 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions): Promise<WorkRe
     return report;
   }
   try {
+    if (!opts.dryRun) ensureRelateWatermark(deps.store);
     const agy = agyDiscover(agyRoots(), deps.now(), (id) => intake.knownSession(db, "agy", id));
     const conflictIds = new Set(agy.conflicts.map((c) => c.id));
     for (const c of agy.conflicts) report.problems.push(`agy 会话 ${c.id} 在多处有完整日志，已跳过：${c.roots.join("，")}`);

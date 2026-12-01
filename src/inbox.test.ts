@@ -101,7 +101,7 @@ test("5 类高信号收集与严格优先级排序（含已确认冲突优于双
     s.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: codeStaleId, body: { outcome: "contradicted", head: "abcdef1234567890", refs: [], model: "m" } }], () => {});
 
     const res = collectInbox(s, { cwd: alpha, now, clock: ownClock, limit: 20 });
-    assert.deepEqual(res.counts, { stale: 1, correction: 1, synth: 1, review: 2, conflict: 2, total: 7 });
+    assert.deepEqual(res.counts, { stale: 1, correction: 1, synth: 1, review: 2, conflict: 2, duplicate: 0, total: 7 });
     assert.deepEqual(
       res.items.map((x) => [x.kind, x.id]),
       [
@@ -369,7 +369,7 @@ test("同一条目同时命中 correction + synth + review 时仅归入最高优
     const now = new Date("2026-11-26T00:00:00Z");
 
     const allRes = collectInbox(s, { cwd: alpha, all: true, now, clock: ownClock });
-    assert.deepEqual(allRes.counts, { stale: 0, correction: 1, synth: 0, review: 0, conflict: 0, total: 1 });
+    assert.deepEqual(allRes.counts, { stale: 0, correction: 1, synth: 0, review: 0, conflict: 0, duplicate: 0, total: 1 });
     assert.equal(allRes.items.length, 1);
     assert.equal(allRes.items[0].kind, "correction");
     assert.equal(allRes.items[0].id, multi);

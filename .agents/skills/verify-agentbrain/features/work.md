@@ -43,3 +43,4 @@
 - 话题一步式的 `prompt_version` 改成只 hash 实发的系统提示词（worker 说明在 user 消息里，不再混进 hash）；旧 `topic.prompt_version` 保留原口径，不回填
 - `superseded` 只是窗口的 `error_code` 取值，没有新的窗口状态、事件类型或配置键；`WindowErrorCode` 类型把它和 `WorkError` 分开，状态栏统计靠 `error_code!='superseded'` 排除
 - 重放去重的边界就三条：同一条目、同宿主同会话、同 `quote_sha256`。不解析 Codex 的 `history_base` / `edit_user_message`，`codexContinues` 的判定没改（只看首轮 ordinal 是否更大），去重放在 `admit` 里
+- 关系判定覆盖（A2）：第 2 层判全部来源和确认状态的 active 条目，条件是水位（`work_meta.relate_watermark_seq`，第一次 `ab work` 时记下，之后不变）之后新写且没判过、或判过后内容（`relateInput`）变了；水位之前的存量不自动判。两端任一已确认的 duplicate 只记关系（不并入、不归档），模型建议的 supersedes 不替代已确认目标（进 `pending_corrections`），用户 `ab relate` 裁决过的对不被模型覆盖。覆盖由 `src/relate-coverage.test.ts` 的确定性假模型夹具验证，`verify.sh run` 的离线校验不调用真实模型。

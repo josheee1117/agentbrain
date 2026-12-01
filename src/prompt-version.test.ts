@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Store, type Embedder } from "./store.ts";
-import { runWork, type WorkDeps } from "./work.ts";
+import { ensureRelateWatermark, runWork, type WorkDeps } from "./work.ts";
 import { upsertSession } from "./intake.ts";
 import { buildMessages } from "./extract.ts";
 import { buildOnePassMessages, ONE_PASS_SYSTEM } from "./onepass.ts";
@@ -38,6 +38,7 @@ function fixture() {
   mkdirSync(repo);
   mkdirSync(registry);
   const store = new Store(join(home, "store.db"), join(home, "index.db"));
+  ensureRelateWatermark(store); // 夹具模拟"库早已在用，之后才写的条目"：覆盖水位之前的存量不由 worker 判
   const pid = store.ensureProject("fixture");
   const get = (id: string) => execFileSync(process.execPath, [join(root, "src/cli.ts"), "get", id], {
     cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],

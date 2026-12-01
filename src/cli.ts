@@ -880,7 +880,15 @@ function cmdGet(argv: string[]): void {
       }),
       ...p.pending_corrections.map((id) => {
         const c = store.project().props.get(id)!;
+        // 模型建议替代已确认条目：确认建议方改不了本条，要采纳就归档本条
+        if (c.supersedes_by_relate && p.confirmed) return `模型建议替代本条 [${short(id)}]: ${c.text}（采纳用 ab archive ${short(p.id)}，不采纳用 ab relate ${short(id)} ${short(p.id)} --coexist）`;
         return `待确认的纠正 [${short(id)}]: ${c.text}（认可用 ab confirm ${short(id)}，否决用 ab archive ${short(id)}）`;
+      }),
+      ...store.project().relations.flatMap((r) => {
+        if (r.outcome !== "duplicate" || !r.ids.includes(p.id)) return [];
+        const other = store.project().props.get(r.ids[0] === p.id ? r.ids[1] : r.ids[0])!;
+        if (other.state !== "active" || p.state !== "active" || !(p.confirmed || other.confirmed)) return [];
+        return [`疑似重复 [${short(other.id)}]（关系判定）: ${other.text}（确属重复就 ab archive 多余的那条；不是重复用 ab relate ${short(p.id)} ${short(other.id)} --coexist）`];
       }),
       `来源: ${p.source.summary}（${p.source.host ?? "命令行"}）${p.source.transcript ? "" : "（没有可展开的对话记录）"}${p.source.relayed_by ? `（经 ${p.source.relayed_by.host} 主会话转记）` : ""}  记录于 ${p.ts.slice(0, 10)}`,
     ].filter(Boolean);
@@ -1842,7 +1850,7 @@ async function cmdWork(argv: string[]): Promise<void> {
         `窗口: 完成 ${r.windows.done}，延后 ${r.windows.deferred}，失败 ${r.windows.failed}，跳过 ${r.windows.skipped}${r.split ? `，拆开重试 ${r.split}` : ""}${r.scanned ? `；扫描补登记 ${r.scanned}` : ""}${r.backlogLeft ? `；补登记会话留到下次 ${r.backlogLeft}（每次 sweep 最多 ${BACKLOG_WINDOWS_PER_SWEEP} 个窗口）` : ""}`,
         `产出: 候选 ${x.candidates}，提议 ${x.proposals}，附加来源 ${x.attached}，待确认纠正 ${x.corrections}，关系未判定 ${x.unreconciled}，跨会话印证转正 ${x.corroborated}，同窗口合并 ${x.merged}`,
         `丢弃: 整条候选 ${fmtCounts(x.dropped)}；单条证据 ${fmtCounts(x.evidence_dropped)}`,
-        Object.values(r.relate).some(Boolean) ? `关系判定: 重复并入 ${r.relate.duplicate}，补充 ${r.relate.refines}，替代 ${r.relate.supersedes}，冲突 ${r.relate.conflicts}，无关 ${r.relate.unrelated}，拿不准 ${r.relate.unsure}，并入后跨会话印证转正 ${r.relate.corroborated}，出错 ${r.relate.errors}` : "",
+        Object.values(r.relate).some(Boolean) ? `关系判定: 重复 ${r.relate.duplicate}（两端有已确认条目的只标疑似重复，不并入），补充 ${r.relate.refines}，替代 ${r.relate.supersedes}，冲突 ${r.relate.conflicts}，无关 ${r.relate.unrelated}，拿不准 ${r.relate.unsure}，并入后跨会话印证转正 ${r.relate.corroborated}，出错 ${r.relate.errors}` : "",
         values.sweep ? `代码核验: 转正 ${r.verify.verified}，与代码不符 ${r.verify.contradicted}，代码无法核验 ${r.verify.not_verifiable}，证据不足 ${r.verify.inconclusive}，出错 ${r.verify.errors}` : "",
         r.lifecycle
           ? `生命周期: 印证转正 ${r.lifecycle.promotedCorroboration.length}，采纳转正 ${r.lifecycle.promotedAdoption.length}，核验入温层 ${r.lifecycle.warmTieredCode.length}，衰减转按需 ${r.lifecycle.demotedToOnDemand.length}，超14天草稿归档 ${r.lifecycle.archivedDrafts.length}`
@@ -2081,7 +2089,7 @@ const USAGE = `用法:
   ab brief [项目名] [--worker] [--scene design,code,test,review]
                                     开工先跑：全局规则 + 当前项目的坑与规则；--worker 给被派活的子代理
                                     --scene 另加载该场景的规则与坑（设计/开发/测试/review，可逗号多选）；不给只多一行索引
-  ab inbox [项目名] [--all] [--noise] [--kind stale|correction|synth|review|conflict] [--limit <n>] [--json]
+  ab inbox [项目名] [--all] [--noise] [--kind stale|correction|synth|review|conflict|duplicate] [--limit <n>] [--json]
                                     只读列出高信号待用户拍板清单（不符/纠正/收口提炼/复审/冲突）；--noise 扫描高注入低引用规则；不写库
   ab remember --kind <rule|decision|pitfall|note> --text <内容> --summary <当时在讨论什么>
               [--why <理由>] [--global | --project <项目名>] [--for-workers] [--confirmed]

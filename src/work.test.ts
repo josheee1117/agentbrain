@@ -14,7 +14,7 @@ import { Store, type Embedder } from "./store.ts";
 import { WorkFailure, chatClient, fallbackChat, type Chat, type ChatMessage } from "./llm.ts";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { admit, BACKLOG_WINDOWS_PER_SWEEP, chunk, nextVerifyOutcome, runWork, scan, skipVerify, type WorkDeps } from "./work.ts";
+import { admit, BACKLOG_WINDOWS_PER_SWEEP, chunk, ensureRelateWatermark, nextVerifyOutcome, runWork, scan, skipVerify, type WorkDeps } from "./work.ts";
 import { allowedTranscript } from "./transcript-file.ts";
 import { expandSource } from "./source.ts";
 import * as intake from "./intake.ts";
@@ -79,6 +79,7 @@ function env(): Env {
   mkdirSync(regDir);
   writeFileSync(join(regDir, "alpha.md"), "- 路径：`x`\n- 业务：个人记忆系统\n");
   const store = new Store(join(dir, "store.db"), join(dir, "index.db"));
+  ensureRelateWatermark(store); // 夹具模拟"库早已在用，之后才写的条目"：覆盖水位之前的存量不由 worker 判
   const pid = store.ensureProject("alpha");
   return {
     store,

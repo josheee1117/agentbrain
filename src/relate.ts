@@ -88,6 +88,7 @@ export function parseRelate(raw: unknown, items: RelateItem[]): (RelateVerdict |
 /**
  * duplicate 的并法，两种来源各有规则，必须保持原样：
  * - absorb-new（work 自动沉淀）：新条并入已有条，证据挂到已有条；由 corroborate 决定是否印证转正。
+ *   两端任一已确认时不并，只记 relate 事件（疑似重复交给用户）。
  * - user-confirmed-wins（pensieve 导入）：已有条是用户确认的就把导入条并进去、不动它；
  *   否则把已有条并进导入条（已有条的证据挂到导入条上）。
  */
@@ -128,6 +129,9 @@ export function applyVerdict(p: Proposition, target: Proposition | null, verdict
   if (v.outcome !== "duplicate" || !target) return { appends, merge: null, corroborated: false, outcome: v.outcome };
 
   if (policy.mode === "absorb-new") {
+    // 模型的建议不能归档已确认条目：两端任一已确认就只记关系，由用户在收件箱的"疑似重复"里处理（§9.4.5 2026-12-01 修订）。
+    // 只有 absorb-new（work 自动判定）受限；user-confirmed-wins 是用户主动导入，导入条本身就是用户确认的
+    if (p.confirmed || target.confirmed) return { appends, merge: null, corroborated: false, outcome: v.outcome };
     const basis = p.basis ?? "agent_inference";
     const ev: EvidenceBody = { source: p.source, basis, evidence: p.evidence, window_id: `relate:${p.id}`, model, prompt_version: RELATE_PROMPT_VERSION };
     appends.push({ kind: "evidence", project_id: target.project_id, session_id: p.source.session_id, target_id: target.id, body: ev });
