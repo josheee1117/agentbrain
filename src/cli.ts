@@ -748,7 +748,8 @@ async function cmdSearch(argv: string[]): Promise<void> {
     // §8.11.4：只在项目目录里搜、且没指定范围时带跨项目段；pm 目录本来就搜全库，--scene 列举不算搜索
     const crossProject = hereId && !values.project && !values.all ? { excludeProjectId: hereId } : undefined;
     const names = namesOf(store);
-    const props = store.project().props;
+    const projection = store.project();
+    const props = projection.props;
     if (scenes.length) {
       // 场景内条目少，全列即可；不走混合检索（两条通道先截断再融合，事后过滤会漏，§11.10）。
       // 未确认的也列（带 [未确认] 标记）：场景内条目本来就少，用户要看得全。
@@ -758,7 +759,7 @@ async function cmdSearch(argv: string[]): Promise<void> {
         .filter((p) => p.state === "active" && p.kind === "rule" && p.scenes.some((s) => scenes.includes(s)) && inScope(p))
         .sort((a, b) => b.seq - a.seq);
       if (!rows.length) console.log("没有该场景的规则。");
-      const links = linkIndex(props);
+      const links = linkIndex(props, projection.relations);
       for (const p of rows) {
         console.log(`[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${searchDetail(p.text, p)}`);
         const rel = linkSummary(links.get(p.id) ?? [], props, short);
@@ -784,7 +785,7 @@ async function cmdSearch(argv: string[]): Promise<void> {
     if (!hits.length) {
       console.log("没有匹配的记忆。");
     }
-    const links = linkIndex(props);
+    const links = linkIndex(props, projection.relations);
     hits.slice(0, SEARCH_FULL_ROWS).forEach((h) => {
       const p = props.get(h.id);
       const scope = p ? SCOPE_LABEL(p, names) : "未知";
@@ -891,8 +892,9 @@ function cmdGet(argv: string[]): void {
         `  [${short(o.event_id)}] ${labels[o.kind]}: ${o.model ?? "未记录"}，提示词版本 ${o.prompt_version ?? "未记录"}`));
     }
     // 双向关联（§11.6 (ii)）：每个一行，带对方状态和正文第一行；上面已列出的冲突和待确认纠正不重复。
-    const all = store.project().props;
-    const rel = (linkIndex(all).get(p.id) ?? []).filter((l) => !p.pending_corrections.includes(l.id) && !(l.type === "conflicts" && p.conflicts.includes(l.id)));
+    const proj = store.project();
+    const all = proj.props;
+    const rel = (linkIndex(all, proj.relations).get(p.id) ?? []).filter((l) => !p.pending_corrections.includes(l.id) && !(l.type === "conflicts" && p.conflicts.includes(l.id)));
     if (rel.length) {
       linesOut.push("关联:", ...rel.map((l) => {
         const n = all.get(l.id)!;
@@ -1481,7 +1483,8 @@ function cmdAudit(argv: string[]): void {
   const store = open();
   try {
     const saidInMain = mainSessionQuotes(store);
-    const plan = workerQuoteAudit(store.project().props.values(), sessionTranscript(store), isWorkerTranscript, saidInMain);
+    const projection = store.project();
+    const plan = workerQuoteAudit(projection.props.values(), projection.relations, sessionTranscript(store), isWorkerTranscript, saidInMain);
     const names = namesOf(store);
     const line = (p: Proposition) => `  [${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${p.confirmed ? `（已确认:${p.confirmed_by}）` : "（未确认）"}: ${p.text.split("\n")[0]}`;
     console.log(`只靠 worker 派活提示当"用户原话"的条目：撤销 ${plan.demote.length} 条，需用户复核 ${plan.review.length} 条（用户确认过的不自动改）。`);

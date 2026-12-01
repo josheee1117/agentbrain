@@ -4,7 +4,7 @@
  * 这里管 prompt、确定性校验，以及判定落成哪些 L1 追加（applyVerdict）；真正 commit 在调用方。
  */
 import { promptVersion, type ChatMessage } from "./llm.ts";
-import { sameAlternatives, sameBody, type ArchiveBody, type Basis, type ConfirmBody, type EvidenceBody, type Proposition, type RelateBody } from "./l2.ts";
+import { relateInput, sameAlternatives, sameBody, type ArchiveBody, type Basis, type ConfirmBody, type EvidenceBody, type Proposition, type RelateBody } from "./l2.ts";
 import type { PendingAppend } from "./store.ts";
 import { sanitize } from "./sanitize.ts";
 
@@ -121,7 +121,8 @@ export function applyVerdict(p: Proposition, target: Proposition | null, verdict
   const doomed = target && verdict.outcome === "duplicate" ? archivedBy(p, target, policy) : null;
   const lossy = !!doomed && (!!doomed.body || !!doomed.alternatives?.length) && (!sameBody(p.body, target!.body) || !sameAlternatives(p.alternatives, target!.alternatives));
   const v = lossy ? { ...verdict, outcome: "refines" as const } : verdict;
-  const rel: RelateBody = { outcome: v.outcome, target: target?.id ?? null, reason: v.reason, model, prompt_version: RELATE_PROMPT_VERSION };
+  // input 记下判定时主语读到的内容指纹（§5.7）：下一轮据此判断内容变了没有、要不要重判
+  const rel: RelateBody = { outcome: v.outcome, target: target?.id ?? null, reason: v.reason, model, prompt_version: RELATE_PROMPT_VERSION, input: relateInput(p) };
   const appends: PendingAppend[] = [{ kind: "relate", project_id: p.project_id, session_id: null, target_id: p.id, body: rel }];
   // 补充不并：links.ts 从本条这一条 relate 就能算出双向关联（refines / refined_by）
   if (v.outcome !== "duplicate" || !target) return { appends, merge: null, corroborated: false, outcome: v.outcome };
@@ -142,7 +143,7 @@ export function applyVerdict(p: Proposition, target: Proposition | null, verdict
     appends.push({ kind: "archive", project_id: p.project_id, session_id: null, target_id: p.id, body: ar });
     return { appends, merge: "new-into-target", corroborated: false, outcome: v.outcome };
   }
-  const back: RelateBody = { outcome: "duplicate", target: p.id, reason: v.reason, model, prompt_version: RELATE_PROMPT_VERSION };
+  const back: RelateBody = { outcome: "duplicate", target: p.id, reason: v.reason, model, prompt_version: RELATE_PROMPT_VERSION, input: relateInput(target) };
   const ev: EvidenceBody = { source: target.source, basis: target.basis ?? "agent_inference", evidence: target.evidence, window_id: `import:${target.id}`, model, prompt_version: RELATE_PROMPT_VERSION };
   const ar: ArchiveBody = { reason: "duplicate", into: p.id };
   appends.push({ kind: "evidence", project_id: p.project_id, session_id: target.source.session_id, target_id: p.id, body: ev });

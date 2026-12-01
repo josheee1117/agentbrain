@@ -2,7 +2,7 @@
  * 价值审计（§21 2026-10-14）B：找出"用户原话"其实是父 agent 写给 worker 的派活提示的条目。
  * 只读投影，给出计划；写入由调用方决定（ab audit worker-quotes --apply）。
  */
-import type { Host, Proposition } from "./l2.ts";
+import type { Host, Proposition, Relation } from "./l2.ts";
 
 const USER_BASES = new Set(["user_directive", "user_confirmed"]);
 
@@ -19,6 +19,7 @@ export interface WorkerQuotePlan {
  */
 export function workerQuoteAudit(
   props: Iterable<Proposition>,
+  relations: readonly Relation[],
   transcriptOf: (host: Host | null, sessionId: string | null) => string | null,
   isWorker: (file: string | null) => boolean,
   /** 这条的原话在用户主会话里也逐字出现过（父 agent 只是转抄）：不撤销。缺省不查。 */
@@ -33,11 +34,20 @@ export function workerQuoteAudit(
   };
   const all = [...props];
   const byId = new Map(all.map((p) => [p.id, p]));
+  // 关系判定以本条为主语判出的重复 / 细化目标；一条可以有多个（§5.7 多目标关系）
+  const sameRule = new Map<string, string[]>();
+  for (const rel of relations) {
+    if (rel.outcome !== "duplicate" && rel.outcome !== "refines") continue;
+    sameRule.set(rel.from, [...(sameRule.get(rel.from) ?? []), rel.to]);
+  }
   for (const p of all) {
     if (p.state !== "active" || p.origin !== "extract" || p.demoted) continue;
     // 关系判定认定它和一条用户亲自确认的条目是同一条规则（重复或细化）：用户说过这条规则，派活提示只是转述
-    const rel = p.related && (p.related.outcome === "duplicate" || p.related.outcome === "refines") && p.related.target ? byId.get(p.related.target) : undefined;
-    if (rel && rel.state === "active" && rel.confirmed && rel.confirmed_by === "user") continue;
+    const userConfirmedSameRule = (sameRule.get(p.id) ?? []).some((id) => {
+      const t = byId.get(id);
+      return t?.state === "active" && t.confirmed && t.confirmed_by === "user";
+    });
+    if (userConfirmedSameRule) continue;
     const sources: boolean[] = [];
     if (USER_BASES.has(p.basis ?? "") && p.evidence.some((e) => e.role === "user")) sources.push(worker(p.source.host, p.source.session_id, p.source.transcript));
     for (const s of p.extra_sources) if (USER_BASES.has(s.basis) && s.evidence.length) sources.push(worker(s.host, s.session_id, null));

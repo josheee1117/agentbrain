@@ -2,6 +2,8 @@
  * L2 合同（设计 §5.3、§9.1、§19.4）：L1 事件体、投影出的 Proposition，以及投影函数本身。
  * 这里是这些形状的唯一来源；未冻结的 facets、组合视图、projector version 见 §21 2026-10-10 切片 2 条目。
  */
+import { createHash } from "node:crypto";
+
 import { sanitize, secretKinds } from "./sanitize.ts";
 
 export type PropKind = "rule" | "decision" | "pitfall" | "note";
@@ -230,6 +232,8 @@ export interface RelateBody extends ModelProvenance {
   target: string | null;
   reason: string;
   model: string;
+  /** 判定时主语条目的 relateInput 指纹；本单起写入，旧事件没有。 */
+  input?: string;
 }
 
 export interface ExtraSource {
@@ -276,8 +280,11 @@ export interface Proposition {
   /** 预计有效天数；null = 用种类默认值。 */
   valid_days: number | null;
   said_at: string | null;
-  /** 关系判定第 2 层的结论；没判过为 null。 */
-  related: { outcome: RelateBody["outcome"]; target: string | null } | null;
+  /** 条目指纹：当前有效内容、状态和注入资格的规范化哈希（§5.7）。sha256 十六进制前 16 位。 */
+  fp: string;
+  /** 第 2 层关系判定最后一次以本条为主语的记录：input 是该事件记下的 relateInput，旧事件没记时为 null。
+   *  整个字段为 null 表示第 2 层从没以本条为主语判过。 */
+  judged: { input: string | null; seq: number } | null;
   /** 判定为重复、已并入的条目。 */
   merged_into: string | null;
   /** 当前与本条冲突的有效条目；两端都记录，只标记、不替代。 */
@@ -315,8 +322,27 @@ export interface ConflictPair {
   ts: string;
 }
 
+/** 两条条目之间的一次关系判定（§5.7）。同一对只保留 seq 最新的那次。 */
+export interface Relation {
+  /** 字典序小的在前，与 judgePair 的 key 一致。 */
+  ids: [string, string];
+  /** 判定时的主语（方向）。 */
+  from: string;
+  to: string;
+  outcome: RelationType | RelateBody["outcome"];
+  /** 第 1 层（remember 事件带的 relation）还是第 2 层（relate 事件）。 */
+  source: "extract" | "relate";
+  event_id: string;
+  /** 该事件的 session_id（清除反查要用，见 §5.7"清除"）。 */
+  session_id: string | null;
+  seq: number;
+  ts: string;
+}
+
 export interface Projection {
   props: Map<string, Proposition>;
+  /** 全部关系对，每对只留最新一次判定（含 unrelated / unsure，读方自己筛）。按 ids 排序，两端都还在库里。 */
+  relations: Relation[];
   conflict_pairs: ConflictPair[];
   /** 指向不存在/已清除目标的 meta-lifecycle 事件，fail-closed 跳过并计数（§14.2） */
   orphans: number;
@@ -342,15 +368,87 @@ export interface EventRow {
   machine?: string | null;
 }
 
+// ---------- 指纹（§5.7）：条目版本信号 fp 与关系判定输入 relateInput ----------
+
+/**
+ * 指纹用的规范化序列化：对象按键名排序，值为 undefined 的键整个去掉（与缺省同值）。
+ * 不用 JSON.stringify 直接哈希，是因为它保留键的写入顺序，同一份内容在两处拼出来顺序不同就会得到两个指纹。
+ */
+function canonical(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v ?? null);
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  const o = v as Record<string, unknown>;
+  return `{${Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(",")}}`;
+}
+
+const sha16 = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
+
+/**
+ * 关系判定第 2 层实际读到的内容（relate.ts 的 line()）的指纹。relate 事件记下判定时主语的这份值，
+ * 下一轮据此判断"内容变了没有、要不要重判"。
+ * 和 fp 分开是必须的：fp 含 conflicts、pending_corrections、merged_into，而这些正是关系判定自己写出来的结果，
+ * 拿 fp 当重判信号会让每条判完立刻又显示为脏。
+ */
+export function relateInput(p: Pick<Proposition, "kind" | "text" | "why" | "trigger" | "body" | "alternatives">): string {
+  return sha16(canonical({
+    kind: p.kind,
+    text: p.text,
+    why: p.why,
+    trigger: p.trigger,
+    body: p.body ?? undefined,
+    alternatives: p.alternatives?.length ? p.alternatives : undefined,
+  }));
+}
+
+/**
+ * 条目指纹（§5.7）：当前有效内容、状态和注入资格的规范化哈希。知识层拿它判断"依据变了没有"，
+ * 因为 seq 是创建序号，纠正、改标签、确认、归档都不变。
+ * 不进：seq / ts / id、来源与证据（source、evidence、extra_sources、model_outputs、code_evidence）、
+ * 使用统计（prop_usage / inject_log 不在事件流里）、said_at 与 valid_days（到期的结果已由 expired 表示）、
+ * written_by / confirmed_event、anchor_head、import_ref、value、topic_run（都改不了这条说什么、对谁生效），
+ * 以及 unreconciled（它是关系判定自己写的结果，见 relateInput 的说明）。
+ * 字符串数组排序后再进：conflicts、pending_corrections 的顺序取决于事件先后，不是内容差异。
+ */
+function fingerprint(p: Proposition): string {
+  return sha16(canonical({
+    kind: p.kind,
+    project_id: p.project_id,
+    text: p.text,
+    why: p.why,
+    trigger: p.trigger,
+    body: p.body ?? undefined,
+    alternatives: p.alternatives.length ? p.alternatives : undefined,
+    anchors: [...p.anchors].sort(),
+    scenes: [...p.scenes].sort(),
+    for_workers: p.for_workers,
+    on_demand: p.on_demand,
+    redline: p.redline,
+    guidance: p.guidance,
+    state: p.state,
+    expired: p.expired,
+    merged_into: p.merged_into,
+    // 本条纠正了谁、谁纠正了本条、是否被更新的草稿顶掉：visibility.ts 的 recallable 三处都看，都是注入资格
+    supersedes: p.supersedes,
+    superseded_by: p.superseded_by,
+    superseded_draft: p.superseded_draft,
+    confirmed: p.confirmed,
+    confirmed_by: p.confirmed_by,
+    demoted: p.demoted,
+    stale: p.stale !== null,
+    pending_corrections: [...p.pending_corrections].sort(),
+    conflicts: [...p.conflicts].sort(),
+  }));
+}
+
 /** 确定性投影：同一事件序列必然产生同一结果；不调用任何外部状态。 */
 export function fold(rows: EventRow[]): Projection {
   const props = new Map<string, Proposition>();
-  const pairs = new Map<string, ConflictPair & { seq: number; outcome: RelationType | RelateBody["outcome"] }>();
-  const judgePair = (a: string, b: string | null, outcome: RelationType | RelateBody["outcome"], r: EventRow) => {
-    if (!b || a === b) return;
-    const ids: [string, string] = a < b ? [a, b] : [b, a];
+  const pairs = new Map<string, Relation>();
+  const judgePair = (from: string, to: string | null, outcome: RelationType | RelateBody["outcome"], source: Relation["source"], r: EventRow) => {
+    if (!to || from === to) return;
+    const ids: [string, string] = from < to ? [from, to] : [to, from];
     const key = JSON.stringify(ids);
-    if ((pairs.get(key)?.seq ?? -1) < r.seq) pairs.set(key, { ids, seq: r.seq, ts: r.ts, outcome });
+    if ((pairs.get(key)?.seq ?? -1) < r.seq) pairs.set(key, { ids, from, to, outcome, source, event_id: r.id, session_id: r.session_id, seq: r.seq, ts: r.ts });
   };
   let orphans = 0;
   let detail_ignored = 0;
@@ -409,7 +507,8 @@ export function fold(rows: EventRow[]): Projection {
         expired: false,
         valid_days: typeof b.valid_days === "number" ? b.valid_days : null,
         said_at: typeof b.said_at === "string" ? b.said_at : null,
-        related: null,
+        fp: "", // 末尾统一算（替代循环、草稿退场、冲突回填之后）
+        judged: null,
         merged_into: null,
         conflicts: [],
         import_ref: b.import_ref ?? null,
@@ -427,7 +526,7 @@ export function fold(rows: EventRow[]): Projection {
         written_by: who,
         confirmed_event: b.confirmed !== false ? by : null,
       });
-      if (b.relation) judgePair(r.id, b.relation.target, b.relation.type, r);
+      if (b.relation) judgePair(r.id, b.relation.target, b.relation.type, "extract", r);
       continue;
     }
     const target = r.target_id ? props.get(r.target_id) : undefined;
@@ -530,13 +629,13 @@ export function fold(rows: EventRow[]): Projection {
     }
     if (r.kind === "relate") {
       const b = JSON.parse(r.body) as RelateBody;
-      target.related = { outcome: b.outcome, target: b.target };
+      if ((target.judged?.seq ?? -1) < r.seq) target.judged = { input: typeof b.input === "string" ? b.input : null, seq: r.seq };
       // 第 2 层判出了确定关系才解除"关系未判定"；unsure 照旧，之后只有用户能解除
       if (b.outcome !== "unsure") target.unreconciled = false;
       // 时间演进替代：补充第 2 层判出的 supersedes，由后续统一替代循环标记 superseded_draft 或 pending_corrections
       if (b.outcome === "supersedes" && b.target && !target.supersedes) target.supersedes = b.target;
       // 冲突只标记，不写 supersedes；另一端的判定也只更新同一对。
-      judgePair(target.id, b.target, b.outcome, r);
+      judgePair(target.id, b.target, b.outcome, "relate", r);
       continue;
     }
     // 走到这里的只剩 archive 和 reactivate；其他种类上面都已处理或计入 unknown
@@ -569,16 +668,22 @@ export function fold(rows: EventRow[]): Projection {
     const previous = target.superseded_draft ? props.get(target.superseded_draft) : undefined;
     if (!previous || p.seq > previous.seq) target.superseded_draft = p.id;
   }
+  // 两端都还在库里才算一对（清除掉的目标不留残骸）；按 ids 排序，不吃 Map 的遍历顺序。
+  const relations = [...pairs.values()]
+    .filter((rel) => props.has(rel.ids[0]) && props.has(rel.ids[1]))
+    .sort((a, b) => (a.ids[0] === b.ids[0] ? (a.ids[1] < b.ids[1] ? -1 : 1) : a.ids[0] < b.ids[0] ? -1 : 1));
   const conflict_pairs: ConflictPair[] = [];
-  for (const pair of pairs.values()) {
-    if (pair.outcome !== "conflicts") continue;
-    const a = props.get(pair.ids[0]), b = props.get(pair.ids[1]);
-    if (a?.state !== "active" || b?.state !== "active") continue;
+  for (const rel of relations) {
+    if (rel.outcome !== "conflicts") continue;
+    const a = props.get(rel.ids[0])!, b = props.get(rel.ids[1])!;
+    if (a.state !== "active" || b.state !== "active") continue;
     a.conflicts.push(b.id);
     b.conflicts.push(a.id);
-    conflict_pairs.push({ ids: pair.ids, ts: pair.ts });
+    conflict_pairs.push({ ids: rel.ids, ts: rel.ts });
   }
-  return { props, conflict_pairs, orphans, detail_ignored, unknown, ephemeral, purged };
+  // 指纹最后算：pending_corrections、superseded_by、superseded_draft、conflicts 都是上面几轮才定下来的
+  for (const p of props.values()) p.fp = fingerprint(p);
+  return { props, relations, conflict_pairs, orphans, detail_ignored, unknown, ephemeral, purged };
 }
 
 // ---------- 写入 L1 前的统一检查（§8.11.2：种类、长度、密钥只在入口查一次） ----------

@@ -152,6 +152,10 @@ function twoSameTitleDecisions(): object {
 
 // ---------- 条目 1：同标题不同正文不合并 ----------
 
+/** 以本条为主语的最新关系判定结论（多目标投影后 outcome 不再挂在条目上，见 l2.ts 的 Relation）。 */
+const verdictOf = (relations: readonly { from: string; outcome: string }[], id: string): string | null =>
+  relations.find((r) => r.from === id)?.outcome ?? null;
+
 test("review 条目 1：同窗口同标题不同正文的两条决定，最终投影里都留下各自的正文", async () => {
   const e = env();
   e.register("s1", e.transcript("s1", [
@@ -272,7 +276,8 @@ test("review 条目 5：候选归到 beta 时，alpha 的条目不能当 superse
   const beta = [...e.store.project().props.values()].find((p) => p.project_id === e.betaPid)!;
   assert.equal(beta.project_id, e.betaPid);
   assert.equal(beta.supersedes, undefined, "跨项目的关系目标要清掉");
-  assert.equal(beta.related, null, "关系被清掉后按新条目处理，没有写入越界的关系");
+  assert.equal(beta.judged, null, "关系被清掉后按新条目处理，第 2 层还没判过");
+  assert.deepEqual(e.store.project().relations.filter((r) => r.ids.includes(beta.id)), [], "没有写入越界的关系");
   const alpha = e.store.project().props.get(alphaProp)!;
   assert.equal(alpha.state, "active", "alpha 的条目不被 beta 的决定替代");
   assert.equal(alpha.pending_corrections.length, 0);
@@ -562,10 +567,10 @@ test("round4 条目 2：模型说 duplicate 但正文只差缩进 → 不归档�
   assert.equal(r.relate.refines, 1, "改记成补充");
   assert.equal(r.relate.duplicate, 0);
   const fresh = [...e.store.project().props.values()].find((p) => p.id !== old)!;
-  assert.deepEqual([fresh.state, fresh.merged_into, fresh.related?.outcome], ["active", null, "refines"], "本条不归档，关系记成补充");
+  assert.deepEqual([fresh.state, fresh.merged_into, verdictOf(e.store.project().relations, fresh.id)], ["active", null, "refines"], "本条不归档，关系记成补充");
   assert.equal(fresh.unreconciled, false, "第 2 层给出确定结论就解除未判定");
   assert.equal(e.store.project().props.get(old)!.body, "if enabled:\n    write()\n    commit()", "目标的正文没被改");
-  const links = linkIndex(e.store.project().props);
+  const links = linkIndex(e.store.project().props, e.store.project().relations);
   assert.deepEqual(links.get(fresh.id), [{ type: "refines", id: old }], "新条目指出去");
   assert.deepEqual(links.get(old), [{ type: "refined_by", id: fresh.id }], "目标指回来");
 });
@@ -591,7 +596,7 @@ test("round4 条目 2：目标没有正文（empty-target），候选带正文�
   const chat = fakeChat(() => json({ candidates: [detailCand("只在测试环境写入")] }), () => json({ results: [{ id: "q1", relation: "duplicate", target: "m1", reason: "同一件事" }] }));
   await runWork(e.deps(chat), { sweep: false, dryRun: false });
   const fresh = [...e.store.project().props.values()].find((p) => p.id !== old)!;
-  assert.deepEqual([fresh.state, fresh.related?.outcome, e.store.project().props.get(old)!.body], ["active", "refines", null]);
+  assert.deepEqual([fresh.state, verdictOf(e.store.project().relations, fresh.id), e.store.project().props.get(old)!.body], ["active", "refines", null]);
 });
 
 // 详情完全一致的 duplicate 在第 1 层就直接并入（上面 review round3 条目 2 的反例），applyVerdict 层的同款行为在 relate.test.ts 里测。
@@ -641,7 +646,7 @@ test("round4 条目 5：详情不同被判成新条目时首次写入就标 unre
     assert.equal(fresh.unreconciled, expected, `${name}: 未判定状态`);
     assert.equal(recallable(fresh, false), !expected, `${name}: 未判定的条目不进召回`);
     assert.equal(r.relate.errors, name === "invalid" || name === "error" ? 1 : 0, `${name}: 出错计数`);
-    if (name === "refines") assert.equal(fresh.related?.outcome, "refines");
+    if (name === "refines") assert.equal(verdictOf(e.store.project().relations, fresh.id), "refines");
   }
 });
 

@@ -324,9 +324,13 @@ export function buildViewData(store: Store, now: Date = new Date(), env: { home?
     if (!target || !props.has(target)) return;
     reverse.set(target, [...(reverse.get(target) ?? []), link]);
   };
-  for (const p of props.values()) {
-    addRev(p.merged_into, { type: "merged_from", id: p.id });
-    if (p.related?.outcome === "refines") addRev(p.related.target, { type: "refined_by", id: p.id });
+  for (const p of props.values()) addRev(p.merged_into, { type: "merged_from", id: p.id });
+  // 一条可以补充多个目标（§5.7）：正反两个方向都列全
+  const refines = new Map<string, string[]>();
+  for (const rel of projection.relations) {
+    if (rel.outcome !== "refines") continue;
+    refines.set(rel.from, [...(refines.get(rel.from) ?? []), rel.to]);
+    addRev(rel.to, { type: "refined_by", id: rel.from });
   }
   const inj = usageOf(store.workDb, now);
   let entries: ViewEntry[] = [...props.values()].sort((a, b) => b.seq - a.seq).map((p) => {
@@ -335,7 +339,7 @@ export function buildViewData(store: Store, now: Date = new Date(), env: { home?
       if (id && props.has(id) && !links.some((l) => l.type === type && l.id === id)) links.push({ type, id });
     };
     add("merged_into", p.merged_into);
-    if (p.related?.outcome === "refines") add("refines", p.related.target);
+    for (const id of refines.get(p.id) ?? []) add("refines", id);
     for (const id of p.conflicts) add("conflicts", id);
     // 替代只有"有效且用户确认"的纠正才生效（l2.ts 投影）；没生效的另标，免得看起来像已替代
     if (p.supersedes && props.get(p.supersedes)?.superseded_by === p.id) add("supersedes", p.supersedes);

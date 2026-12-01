@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { applyVerdict, buildRelateMessages, parseRelate, RELATE_BODY_MAX_CHARS, type MergePolicy, type RelateItem } from "./relate.ts";
-import type { Proposition } from "./l2.ts";
+import { relateInput, type Proposition } from "./l2.ts";
 
 const prop = (id: string, text: string, confirmed = false) => ({ id, text, kind: "rule", confirmed }) as unknown as Proposition;
 const items: RelateItem[] = [
@@ -167,4 +167,20 @@ test("round4 条目 2：否掉的方案不同也算详情不同", () => {
   const r = applyVerdict(p, t, { outcome: "duplicate", target: t, reason: "同一件事" }, "m", { mode: "absorb-new", corroborate: () => null });
   assert.equal(r.merge, null);
   assert.equal((r.appends[0].body as any).outcome, "refines");
+});
+
+// ---------- 知识层 A1：关系判定事件记下主语当时的内容指纹 ----------
+
+test("A1：每条 relate 追加都带各自主语的 relateInput，user-confirmed-wins 的反向判定用目标自己的", () => {
+  // 两条都不带详情：duplicate 不会因为"并进去会丢正文"被改记成 refines，反向 relate 才会写出来
+  const p = full("new", { why: "新的理由" }), t = full("old");
+  const forward = applyVerdict(p, t, { outcome: "refines", target: t, reason: "更具体" }, "m", { mode: "absorb-new", corroborate: () => null });
+  assert.equal((forward.appends[0].body as any).input, relateInput(p), "正向判定带主语的指纹");
+
+  const both = applyVerdict(p, t, { outcome: "duplicate", target: t, reason: "同一件事" }, "m", { mode: "user-confirmed-wins" });
+  assert.equal((both.appends[0].body as any).outcome, "duplicate", "fixture 要走 duplicate 并入，不是改记 refines");
+  const relates = both.appends.filter((a) => a.kind === "relate");
+  assert.deepEqual(relates.map((a) => a.target_id), ["new", "old"]);
+  assert.deepEqual(relates.map((a) => (a.body as any).input), [relateInput(p), relateInput(t)], "两条 relate 各带自己主语的指纹");
+  assert.notEqual(relateInput(p), relateInput(t), "两条内容不同，指纹不能相同");
 });

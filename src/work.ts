@@ -1303,7 +1303,7 @@ async function onePassWindow(
 export function relateTodo(store: Store): RelateItem[] {
   const props = [...store.project().props.values()]
     // 话题沉淀写的条目不进关系判定：判成重复会给旧条目追加来源并归档本条，这一步整次撤销撤不回（§8.6 第 12 点）；它们和库里高相似时已标"关系未判定"交给用户
-    .filter((p) => p.state === "active" && p.origin === "extract" && !p.confirmed && !p.related && !p.topic_run)
+    .filter((p) => p.state === "active" && p.origin === "extract" && !p.confirmed && !p.judged && !p.topic_run)
     .sort((a, b) => a.seq - b.seq);
   const items: RelateItem[] = [];
   for (const p of props) {
@@ -1356,7 +1356,7 @@ async function relatePass(deps: WorkDeps, report: WorkReport, holder: string): P
       const p = props.get(batch[k].prop.id);
       const target = v.target ? props.get(v.target.id) : null;
       // 同一次运行里前面的并入可能已让本条被印证转正：已确认的条目一律不再自动改
-      if (!p || p.state !== "active" || p.confirmed || p.related || (v.target && target?.state !== "active")) continue;
+      if (!p || p.state !== "active" || p.confirmed || p.judged || (v.target && target?.state !== "active")) continue;
       const { appends, corroborated, outcome } = applyVerdict(p, target ?? null, v, model, {
         mode: "absorb-new",
         corroborate: (np, t, basis) => corroborationConfirm(t, { source: np.source, basis, evidence: np.evidence }),

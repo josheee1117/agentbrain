@@ -297,7 +297,7 @@ test("§8.11 重导：源文件没变、旧条目缺 body 时追加 detail 补�
   assert.equal(p.confirmed, true);
   assert.equal(p.confirmed_by, "user");
   assert.deepEqual(p.scenes, ["code"]);
-  assert.deepEqual(p.related, { outcome: "refines", target: neighbor });
+  assert.deepEqual(store.project().relations.map((r) => [r.from, r.to, r.outcome]), [[old, neighbor, "refines"]]);
   assert.equal(p.import_ref!.sha256, doc.doc.sha256, "import_ref.sha256 的含义不变");
   store.close();
 });

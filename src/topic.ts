@@ -349,7 +349,7 @@ export function undoTopicRun(store: Store, run: string): { archived: string[]; k
       if (p.confirmed) return `已自动转正（${p.confirmed_by}），请手动看`;
       if (p.state !== "active") return `状态已是 ${p.state}`;
       if (store.lastStateEvent(p.id) !== null) return "写入后被改过状态";
-      if (p.extra_sources.length || p.related) return "写入后被关系判定动过（并入了别的来源或已判关系），请手动看";
+      if (p.extra_sources.length || p.judged) return "写入后被关系判定动过（并入了别的来源或已判关系），请手动看";
       return null;
     });
     if ("skipped" in r) kept.push({ id: e.id, why: r.skipped });

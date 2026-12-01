@@ -146,6 +146,10 @@ function props(store: Store): Proposition[] {
   return [...store.project().props.values()];
 }
 
+/** 以本条为主语的最新关系判定结论（多目标投影后 outcome 不再挂在条目上，见 l2.ts 的 Relation）。 */
+const verdictOf = (relations: readonly { from: string; outcome: string }[], id: string): string | null =>
+  relations.find((r) => r.from === id)?.outcome ?? null;
+
 test("会话静置后抽出一条未确认提议；编造引文的候选被丢；checkpoint 推进、窗口完成", async () => {
   const e = env();
   const f = e.transcript("s1", [user("u1", "以后 hook 命令都写 node 绝对路径，别依赖 PATH"), asst("a1", "好的")]);
@@ -746,7 +750,7 @@ test("关系判定：重复 → 来源并入旧条目、本条归档（可撤销
   assert.deepEqual([r.relate.duplicate, r.relate.corroborated], [1, 1]);
   const pa = e.store.project().props.get(a)!;
   const pb = e.store.project().props.get(b)!;
-  assert.deepEqual([pb.state, pb.merged_into, pb.related?.outcome], ["archived", a, "duplicate"]);
+  assert.deepEqual([pb.state, pb.merged_into, verdictOf(e.store.project().relations, b)], ["archived", a, "duplicate"]);
   assert.deepEqual(pa.extra_sources.map((x) => x.session_id), ["s2"]);
   assert.deepEqual([pa.state, pa.confirmed, pa.confirmed_by], ["active", true, "corroboration"]);
   e.store.lifecycle("reactivate", b, null);
@@ -788,8 +792,9 @@ test("关系判定：补充 / 无关解除关系未判定；拿不准照旧；�
   assert.deepEqual([P.get(ok)!.state, P.get(ok)!.confirmed, P.get(ok)!.conflicts, P.get(ok)!.pending_corrections], ["active", true, [c1], []]);
   assert.deepEqual([P.get(c1)!.unreconciled, P.get(c1)!.conflicts, P.get(c1)!.supersedes, P.get(c1)!.confirmed], [false, [ok], undefined, false]);
   assert.equal(P.get(c2)!.unreconciled, false);
-  assert.deepEqual([P.get(c3)!.unreconciled, P.get(c3)!.related?.outcome], [true, "unsure"]);
-  assert.deepEqual([P.get(c4)!.unreconciled, P.get(c4)!.related], [true, null], "校验不过：不写 L1，下次再判");
+  // unsure 没有目标，投影里只留 judged（判过了），不留关系对
+  assert.deepEqual([P.get(c3)!.unreconciled, P.get(c3)!.judged !== null, verdictOf(e.store.project().relations, c3)], [true, true, null]);
+  assert.deepEqual([P.get(c4)!.unreconciled, P.get(c4)!.judged], [true, null], "校验不过：不写 L1，下次再判");
 });
 
 test("关系判定的冲突只标记：本条之后被转正（如被并入后印证）也不替代对方", async () => {

@@ -150,7 +150,7 @@ test("audit worker-quotes：用户原话全部来自 worker 会话的才入选�
   const userOk = s.remember(pid, "w1", false, auto({ text: "用户确认过" }));
   s.lifecycle("confirm", userOk, null);
   const toolOnly = s.remember(pid, "w1", false, auto({ kind: "pitfall", text: "工具证据", basis: "observed_failure", evidence: [{ anchor: "a", role: "tool", quote_sha256: "t" }] }));
-  const plan = workerQuoteAudit(s.project().props.values(), (_h, sid) => (sid === "m1" ? "/m1.jsonl" : null), (f) => f === "/w1.jsonl");
+  const plan = workerQuoteAudit(s.project().props.values(), s.project().relations, (_h, sid) => (sid === "m1" ? "/m1.jsonl" : null), (f) => f === "/w1.jsonl");
   assert.deepEqual(plan.demote.map((p) => p.id), [onlyWorker]);
   assert.deepEqual(plan.review.map((p) => p.id), [userOk]);
   assert.ok(![...plan.demote, ...plan.review].some((p) => p.id === mixed || p.id === toolOnly));
@@ -205,7 +205,7 @@ test("audit worker-quotes：派活提示里转抄的是用户主会话的原话 
   main.add("另外，e2e 测试必须真实跑通，不能 mock，之前被坑过");
   const workerPrompt = ["任务：修 bug。约束：e2e 测试必须真实跑通，不能 mock。改完只汇报 diff 摘要。先跑 ab brief --worker"];
   const saidInMain = (p: any) => main.quotedIn(workerPrompt, userQuoteHashes(p), sha256);
-  const plan = workerQuoteAudit(s.project().props.values(), () => null, () => true, saidInMain);
+  const plan = workerQuoteAudit(s.project().props.values(), s.project().relations, () => null, () => true, saidInMain);
   assert.deepEqual(plan.demote.map((p) => p.id), [workerOnly]);
   assert.ok(!plan.demote.some((p) => p.id === relayed));
   assert.equal(main.quotedIn(workerPrompt, new Set([sha256("改完只汇报 diff 摘要")]), sha256), false, "主会话没说过");
@@ -218,6 +218,6 @@ test("audit worker-quotes：关系判定为重复/细化一条用户亲自确认
   const relayed = s.remember(pid, "w1", false, auto({ text: "review 输出按阻断/重要/次要排列" }));
   s.commit([{ kind: "relate", project_id: pid, session_id: null, target_id: relayed, body: { outcome: "refines", target: userRule, model: "m" } as never }], () => {});
   const lone = s.remember(pid, "w1", false, auto({ text: "只在派活提示里的规则" }));
-  const plan = workerQuoteAudit(s.project().props.values(), () => null, () => true);
+  const plan = workerQuoteAudit(s.project().props.values(), s.project().relations, () => null, () => true);
   assert.deepEqual(plan.demote.map((p) => p.id), [lone]);
 });

@@ -1,9 +1,10 @@
 /**
  * 显式关联（§11.6 (ii)，2026-10-19 用户批准）：从投影里算出一条记忆的双向关联，供 ab search / ab get 显示。
- * 只用已经存在的关系字段（refines、merged_into、supersedes、conflicts），两个方向都算，对方已归档、已替代也算。
+ * 只用已经存在的关系（refines、merged_into、supersedes、conflicts），两个方向都算，对方已归档、已替代也算。
+ * 一条可以补充多个目标（§5.7 多目标关系），全部列出。
  * 只读、不扩展：调用方只列 id 和一句话，不把对方变成结果行，也不沿关联继续走（与评测 08 的决定一致）。
  */
-import type { Proposition } from "./l2.ts";
+import type { Proposition, Relation } from "./l2.ts";
 
 export type LinkType = "refines" | "refined_by" | "merged_into" | "merged_from" | "supersedes" | "corrected_by" | "conflicts";
 
@@ -16,7 +17,7 @@ export interface Link {
 const ORDER: LinkType[] = ["merged_into", "supersedes", "refines", "conflicts", "corrected_by", "refined_by", "merged_from"];
 
 /** 一次算出全库每条记忆的双向关联（按 id 去重，同一对只保留一种关系，优先级见 ORDER）。 */
-export function linkIndex(props: ReadonlyMap<string, Proposition>): Map<string, Link[]> {
+export function linkIndex(props: ReadonlyMap<string, Proposition>, relations: readonly Relation[]): Map<string, Link[]> {
   const out = new Map<string, Link[]>();
   const add = (from: string, type: LinkType, to: string | null | undefined) => {
     if (!to || to === from || !props.has(from) || !props.has(to)) return;
@@ -27,11 +28,12 @@ export function linkIndex(props: ReadonlyMap<string, Proposition>): Map<string, 
     } else list.push({ type, id: to });
     out.set(from, list);
   };
+  for (const rel of relations) {
+    if (rel.outcome !== "refines") continue;
+    add(rel.from, "refines", rel.to);
+    add(rel.to, "refined_by", rel.from);
+  }
   for (const p of props.values()) {
-    if (p.related?.outcome === "refines") {
-      add(p.id, "refines", p.related.target);
-      add(p.related.target ?? "", "refined_by", p.id);
-    }
     if (p.merged_into) {
       add(p.id, "merged_into", p.merged_into);
       add(p.merged_into, "merged_from", p.id);

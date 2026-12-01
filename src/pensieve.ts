@@ -280,7 +280,7 @@ export async function importPensieve(deps: ImportDeps, plan: ReturnType<typeof p
           report.detailSkipped.push({ id: it.doc.id, path: it.doc.path, reason: (e as Error).message });
         }
       }
-      if (!old.related) pending.push(old.id);
+      if (!old.judged) pending.push(old.id);
       continue;
     }
     let bodyText = it.body;
