@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { Store } from "./store.ts";
 import { fold, relateInput, type EventRow, type Relation, type RelateBody, type RememberBody } from "./l2.ts";
 import { linkIndex } from "./links.ts";
+import { recallable } from "./visibility.ts";
 
 const isolated = realpathSync(mkdtempSync(join(tmpdir(), "ab-fp-env-")));
 process.env.HOME = isolated;
@@ -102,6 +103,22 @@ test("fp 会变：标记、确认、状态、纠正、冲突、补正文都换�
   }
   const archived = [...draft, meta("archive", "A", 2, {})];
   assert.equal(fpOf([...archived, meta("reactivate", "A", 3, {})], "A"), base, "归档再恢复回到原指纹");
+});
+
+test("fp 会变：unreconciled 被 relate 清掉（修 A1 向内审查重要 1）——注入资格变了，fp 必须跟着变", () => {
+  const rows = [
+    remember("U", 1, { kind: "pitfall", text: "关系未判定的未确认坑", confirmed: false, unreconciled: true }),
+    remember("B", 2, { text: "另一条" }),
+  ];
+  const before = fold(rows).props.get("U")!;
+  assert.equal(before.unreconciled, true);
+  assert.equal(recallable(before, false), false, "关系未判定的未确认条目本来不进召回");
+
+  const judged = fold([...rows, relate("U", "B", 3, "refines")]).props.get("U")!;
+  assert.equal(judged.unreconciled, false, "第 2 层判出确定关系就解除关系未判定");
+  assert.equal(recallable(judged, false), true, "解除之后可以召回了");
+  assert.notEqual(judged.fp, before.fp, "注入资格变了，知识层要能从 fp 看出来");
+  assert.equal(relateInput(judged), relateInput(before), "unreconciled 是判定结果，不能进 relateInput");
 });
 
 test("fp 会变：detail 补正文", () => {

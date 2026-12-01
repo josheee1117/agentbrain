@@ -405,8 +405,9 @@ export function relateInput(p: Pick<Proposition, "kind" | "text" | "why" | "trig
  * 因为 seq 是创建序号，纠正、改标签、确认、归档都不变。
  * 不进：seq / ts / id、来源与证据（source、evidence、extra_sources、model_outputs、code_evidence）、
  * 使用统计（prop_usage / inject_log 不在事件流里）、said_at 与 valid_days（到期的结果已由 expired 表示）、
- * written_by / confirmed_event、anchor_head、import_ref、value、topic_run（都改不了这条说什么、对谁生效），
- * 以及 unreconciled（它是关系判定自己写的结果，见 relateInput 的说明）。
+ * written_by / confirmed_event、anchor_head、import_ref、value、topic_run（都改不了这条说什么、对谁生效）。
+ * unreconciled 要进：第 2 层判出确定关系就把它清成 false，visibility.ts 的 recallable 和 lifecycle 的自动转正
+ * 前提都跟着放开，是注入资格变化。它只是不能进 relateInput（那会无限重判），和进不进 fp 是两件事。
  * 字符串数组排序后再进：conflicts、pending_corrections 的顺序取决于事件先后，不是内容差异。
  */
 function fingerprint(p: Proposition): string {
@@ -434,6 +435,7 @@ function fingerprint(p: Proposition): string {
     confirmed: p.confirmed,
     confirmed_by: p.confirmed_by,
     demoted: p.demoted,
+    unreconciled: p.unreconciled,
     stale: p.stale !== null,
     pending_corrections: [...p.pending_corrections].sort(),
     conflicts: [...p.conflicts].sort(),
