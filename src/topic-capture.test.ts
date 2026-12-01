@@ -131,8 +131,10 @@ test("开关打开：距上一轮超过 20 分钟的下一轮拉起 ab work，�
   assert.ok(calls[0].args.includes("--model") && calls[0].args.includes("haiku") && calls[0].args.includes("max"));
   const out = (await ab(["search", "dev server e2e"])).out;
   assert.match(out, /alpha 坑\[未确认·自动沉淀\]\[字面\+相似 \d\.\d\d\]: 改了前端 UI 后要先重启 dev server 再跑 e2e，否则测的是旧代码/);
-  assert.match(out, /\n  为什么: 上次 e2e 全绿但页面没变，查了半小时才发现 dev server 没热更新到构建产物/, "搜索结果显示全文");
-  assert.match(out, /\n  场景: 当改完前端代码要跑 e2e 时/);
+  // search 只给一行（§8.11.4），沉淀下来的为什么和场景在 ab get 里
+  const got = (await ab(["get", out.match(/\[([0-9a-f]{8})\]/)![1]])).out;
+  assert.match(got, /上次 e2e 全绿但页面没变，查了半小时才发现 dev server 没热更新到构建产物/, "为什么沉淀进了条目");
+  assert.match(got, /当改完前端代码要跑 e2e 时/, "场景沉淀进了条目");
 });
 
 test("PreCompact：记边界并拉起 ab work，压缩前的话题立刻沉淀；ab work --undo 整次撤销", async () => {

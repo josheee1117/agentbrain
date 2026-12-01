@@ -14,7 +14,7 @@ import { createInterface } from "node:readline/promises";
 import { checkAnchors, parseAnchor, type Alternative, type Host, type PropKind, type Proposition, type Scene, type SourcePointer, type TagBody, SCENES } from "./l2.ts";
 import { embed, loadEmbedConfig, readKey } from "./embed.ts";
 import { expandImport, expandSource, latestAnchor } from "./source.ts";
-import { firstLine, LINK_LABEL, linkIndex, linkSummary, stateMark as linkState } from "./links.ts";
+import { firstLine, type Link, LINK_LABEL, linkIndex, stateMark as linkState } from "./links.ts";
 import { ancestors, detectHost, locateTranscript, pickHost } from "./host.ts";
 import type { Detection } from "./host.ts";
 import { isRegistryHome, loadRegistry, registryDir, resolveProject, type RegistryEntry } from "./registry.ts";
@@ -45,21 +45,19 @@ import { configForHost, loadReviewConfig, QuotaExhausted, type CallStat } from "
 import { runSetup, STEPS, type Step } from "./setup.ts";
 import { reviewList, sourceClock } from "./expiry.ts";
 import { fmtCounts, statusLine, statusReport } from "./status.ts";
-import { confirmedLine, disputed, KIND_LABEL, quoteLines, searchDetail, short, trustMark, writtenLine } from "./present.ts";
+import { confirmedLine, disputed, KIND_LABEL, quoteLines, short, trustMark, writtenLine } from "./present.ts";
 import { execFileSync } from "node:child_process";
 import { displayPath, importPensieve, planImport, type PlanInput } from "./pensieve.ts";
 import { agentbrainHome as home, recordHookError, type HookReason, type HookSite } from "../integrations/agy/hook-errors.ts";
 
 const RECALL_EMBED_TIMEOUT_MS = 3000;
 const GET_MAX_NEIGHBORS = 3;
-/** ab search 前几条显示全文（§11.5 (ii)）。 */
+/** ab search 前几条显示一整行正文（§8.11.4，2026-12-01 起只给一行，背景走 ab get）。 */
 const SEARCH_FULL_ROWS = 8;
 /** ab search 一共取多少条：第 SEARCH_FULL_ROWS+1 名到这里每条一行（§11.6 (i)，代码常量，§2.2）。 */
 const SEARCH_MAX_HITS = 16;
 /** 第 9–16 名那一行正文最多显示的字数。 */
 const SEARCH_BRIEF_CHARS = 60;
-/** 前 8 条全文里带 body 的条目显示正文前多少字（§8.11.4）。 */
-const SEARCH_BODY_CHARS = 300;
 const KINDS: PropKind[] = ["rule", "decision", "pitfall", "note"];
 const SCOPE_LABEL = (p: Proposition, names: Map<string, string>) =>
   p.project_id === null ? "全局" : (names.get(p.project_id) ?? "未知项目");
@@ -706,6 +704,17 @@ async function cmdRemember(argv: string[]): Promise<void> {
   }
 }
 
+/**
+ * 搜索结果逐级展开（§8.11.4，2026-12-01 用户定）：search 每条只给一行，背景走 ab get，原话走 ab get --expand。
+ * 冲突和待确认纠正仍在行内（disputed），不能藏到 ab get 里（§11.3）。
+ */
+const SEARCH_EXPAND_HINT = "背景（为什么、正文、关联）用 ab get <id>；当时的原话加 --expand";
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+const linkCount = (links: Map<string, Link[]>, id: string) => {
+  const n = links.get(id)?.length ?? 0;
+  return n ? `（关联 ${n}，ab get 看）` : "";
+};
+
 async function cmdSearch(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -760,10 +769,9 @@ async function cmdSearch(argv: string[]): Promise<void> {
       if (!rows.length) console.log("没有该场景的规则。");
       const links = linkIndex(props);
       for (const p of rows) {
-        console.log(`[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${searchDetail(p.text, p)}`);
-        const rel = linkSummary(links.get(p.id) ?? [], props, short);
-        if (rel) console.log(`  关联: ${rel}`);
+        console.log(`[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${oneLine(p.text)}${linkCount(links, p.id)}`);
       }
+      if (rows.length) console.log(SEARCH_EXPAND_HINT);
       telemetry(() => {
         const ctx = detectCtx(store, process.cwd());
         const now = new Date();
@@ -789,19 +797,18 @@ async function cmdSearch(argv: string[]): Promise<void> {
       const p = props.get(h.id);
       const scope = p ? SCOPE_LABEL(p, names) : "未知";
       const mark = p ? marks(p) : "";
-      // 正文用投影里的 p.text：命中里的 text 是索引文本（正文 + why），用它会把 why 打两遍
-      console.log(`[${short(h.id)}] ${scope} ${KIND_LABEL[h.kind]}${mark}${hitMark(h)}${p ? linkState(p) : ""}${p ? disputed(p) : ""}: ${searchDetail(p ? p.text : h.text, p)}`);
-      const rel = p ? linkSummary(links.get(p.id) ?? [], props, short) : "";
-      if (rel) console.log(`  关联: ${rel}`);
+      // 正文用投影里的 p.text：命中里的 text 是索引文本（正文 + why + body）
+      console.log(`[${short(h.id)}] ${scope} ${KIND_LABEL[h.kind]}${mark}${hitMark(h)}${p ? linkState(p) : ""}${p ? disputed(p) : ""}: ${oneLine(p ? p.text : h.text)}${p ? linkCount(links, p.id) : ""}`);
     });
     const more = hits.slice(SEARCH_FULL_ROWS);
     if (more.length) {
-      console.log(`更多（第 ${SEARCH_FULL_ROWS + 1}–${SEARCH_FULL_ROWS + more.length} 名，看全文用 ab get）:`);
+      console.log(`更多（第 ${SEARCH_FULL_ROWS + 1}–${SEARCH_FULL_ROWS + more.length} 名）:`);
       for (const h of more) {
         const p = props.get(h.id);
         console.log(`  [${short(h.id)}] ${p ? SCOPE_LABEL(p, names) : "未知"} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}${hitMark(h)}${p ? linkState(p) : ""}: ${firstLine(p ? p.text : h.text, SEARCH_BRIEF_CHARS)}`);
       }
     }
+    if (hits.length) console.log(SEARCH_EXPAND_HINT);
     if (degraded) console.log(`（仅全文检索：${reason ?? degraded}${crossProject && !cross ? "；跨项目段也要算查询向量，这次没查" : ""}）`);
     let crossIds: string[] = [];
     if (cross && (cross.hits.length || cross.pending > 0)) {
@@ -2105,7 +2112,7 @@ const USAGE = `用法:
   ab recall [--hook] [文本…]            按文本检索相关记忆，或用 --hook 在会话首轮注入偏好
                                     --hook 从 stdin 读 JSON；第 2 轮起仅在条件命中时注入记忆线索
   ab search <关键词…> [--kind <种类>] [--project <项目名> | --all] [--archived]
-                                    前 8 条全文并列出关联（带详情正文的显示前 300 字和 ab get 提示），第 9–16 名每条一行
+                                    每条一行：前 8 条完整正文，第 9–16 名截断；背景用 ab get <id>，原话加 --expand
                                     在已登记项目目录里还会多出一段「其他项目里相近的」（相似度 ≥0.65 的前 3 条）
   ab search --scene <design,code,test,review>  只列出该场景的全部规则（含未确认；不和关键词、--archived、--kind 其他种类同用）
   ab get <id 前缀> [--expand]       看一条：为什么、否掉的方案、详情正文、全部原话（带角色和时间），
