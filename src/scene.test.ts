@@ -261,3 +261,25 @@ test("场景段有自己的预算，放不下给 ab search --scene 提示，总�
     s.close();
   }
 });
+
+test("子代理索引只数子代理看得见的（修 S1 复审重要 1）：for_workers 全局坑不计入也不显示，for_workers 全局规则两者都算", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    const ap = s.ensureProject("alpha");
+    s.remember(null, "s", false, { kind: "pitfall", text: "全局 for-workers 测试坑 PTW", confirmed: true, for_workers: true, scenes: ["test"], source: src });
+    s.remember(null, "s", false, { kind: "rule", text: "全局 for-workers 测试规范 RTW", confirmed: true, for_workers: true, scenes: ["test"], source: src });
+    s.remember(ap, "s", false, { kind: "decision", text: "alpha 测试决定 DTW", confirmed: true, scenes: ["test"], source: src });
+
+    // 子代理 brief 只加载 for_workers 的全局规则（§11.10.2），所以索引只能数规则 RTW + 本项目全部种类
+    assert.match(brief(s, alpha, undefined, true), /场景条目：测试 2 条/);
+    // 主会话范围含全局坑，三条都数
+    assert.match(brief(s, alpha, undefined, false), /场景条目：测试 3 条/);
+
+    const workerScene = brief(s, alpha, undefined, true, [], ["test"]);
+    assert.match(workerScene, /全局 for-workers 测试规范 RTW/);
+    assert.doesNotMatch(workerScene, /全局 for-workers 测试坑 PTW/, "全局坑不进子代理 brief，索引也不该算它");
+    assert.match(brief(s, alpha, undefined, false, [], ["test"]), /全局 for-workers 测试坑 PTW/, "主会话照旧显示它");
+  } finally {
+    s.close();
+  }
+});

@@ -199,7 +199,8 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
     const mine = all.filter((p) => p.project_id === pid);
     head = `<agentbrain project="${project.name}" worker>`;
     const rules = global.filter((p) => p.kind === "rule" && p.for_workers);
-    scopeAll = [...global.filter((p) => p.for_workers), ...mine];
+    // 索引只数子代理看得见的：全局那侧只有 for_workers 规则会进子代理 brief（§11.10.2），全局坑不进
+    scopeAll = [...rules, ...mine];
     onDemandInScope = allOnDemand.filter((p) => (p.project_id === null ? p.for_workers && p.kind === "rule" : p.project_id === pid));
     pending.push(...rules.filter((p) => !p.confirmed));
     pending.push(...mine.filter((p) => (p.kind === "pitfall" || p.kind === "rule") && !p.confirmed));

@@ -2124,7 +2124,7 @@ const USAGE = `用法:
   ab archive <id 前缀> [--reactivate]
   ab tag <id 前缀> [--scene <design,code,test,review|none>] [--anchor <路径>… | --anchor none] [--on-demand | --no-on-demand] [--redline | --no-redline]
                                     改元数据标记（至少传一项）：--scene 打场景标签；--anchor 挂/清代码锚点；--on-demand 退出被动 brief；--redline 设为永久安全红线（红线档，上限 15 条）
-  ab lifecycle [--dry-run] [--json]   执行四层生命周期自动流转（印证/采纳自动转正、零引用衰减转按需、14天未使用抽取草稿归档）
+  ab lifecycle [--dry-run] [--json]   执行四档注入档位流转（红线/常驻/按需/草稿：印证/采纳自动转正、零引用衰减转按需、14天未使用抽取草稿归档）
   ab relate <id1> <id2> (--coexist | --refines) [--reason <说明>]
                                     显式解除误报冲突：--coexist 标记互补共存，--refines 标记 id1 补充细化 id2
   ab guidance <id 前缀> [--off]          标成"指导干活方式的偏好"（用户确认的全局偏好在会话首轮注入；带场景标签的不能标）
