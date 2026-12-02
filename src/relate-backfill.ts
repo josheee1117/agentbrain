@@ -9,7 +9,7 @@ import { failureDetail, parseJsonLoose } from "./llm.ts";
 import type { RelateBody } from "./l2.ts";
 import { applyVerdicts, buildRelateMessages, modelRelatedAmong, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
 import { newRunId, runFile, saveRunReport } from "./runs.ts";
-import { RELATE_BATCH, relateTodo, type WorkDeps } from "./work.ts";
+import { LeaseLostError, RELATE_BATCH, emptyRecheckStats, formatRecheck, recheckCostly, relateTodo, type RecheckStats, type WorkDeps } from "./work.ts";
 
 export interface BackfillOptions {
   /** 项目名；不给就是全库。 */
@@ -41,6 +41,8 @@ export interface BackfillReport {
   /** 已写下结论的主语数 */
   judged: number;
   outcomes: Record<RelateOutcome, number>;
+  /** duplicate / supersedes 的单对复核；复核的调用和 token 已计入上面的 calls、tokens。 */
+  recheck: RecheckStats;
   errors: number;
   problems: string[];
   busy?: boolean;
@@ -72,6 +74,22 @@ async function judgeBackfillBatch(deps: WorkDeps, chat: BackfillChat, holder: st
   }
 }
 
+/** 批量结论里的 duplicate / supersedes 逐个单对复核；复核的调用和 token 计入本次报告。回来时租约被接管就停下（返回 null），这一批一条都不写。 */
+async function recheckBackfillBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: RelateItem[], verdicts: BatchVerdicts, report: BackfillReport): Promise<BatchVerdicts | null> {
+  const before = { asked: report.recheck.asked, tokens: report.recheck.tokens };
+  try {
+    return await recheckCostly(deps, chat, holder, batch, verdicts, report.recheck, (text) => report.problems.push(text));
+  } catch (e) {
+    if (!(e instanceof LeaseLostError)) throw e;
+    report.errors++;
+    report.problems.push(`${batch.length} 条这一批没写（${batch.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${e.message}`);
+    return null;
+  } finally {
+    report.calls += report.recheck.asked - before.asked;
+    report.tokens += report.recheck.tokens - before.tokens;
+  }
+}
+
 /** 一条主语的结论落库：只留 relate 追加并带运行 id，改状态的一律丢掉；判的时候主语或目标被归档了就留到下次。 */
 function commitBackfillSubject(store: WorkDeps["store"], item: RelateItem, vs: BatchVerdicts[number], model: string, run: string, report: BackfillReport): void {
   if (!vs) {
@@ -100,7 +118,7 @@ function commitBackfillSubject(store: WorkDeps["store"], item: RelateItem, vs: B
 }
 
 export function emptyBackfillReport(): BackfillReport {
-  return { run: null, pending: 0, selected: 0, batches: 0, calls: 0, tokens: 0, judged: 0, outcomes: emptyOutcomes(), errors: 0, problems: [], file: null, verdicts: [] };
+  return { run: null, pending: 0, selected: 0, batches: 0, calls: 0, tokens: 0, judged: 0, outcomes: emptyOutcomes(), recheck: emptyRecheckStats(), errors: 0, problems: [], file: null, verdicts: [] };
 }
 
 /** 项目名换项目 id；不给就是全库，库里没有这个名字就报错。 */
@@ -133,7 +151,13 @@ async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: strin
       return;
     }
 
-    batch.forEach((item, k) => commitBackfillSubject(deps.store, item, judged.verdicts[k], judged.model, run, report));
+    const rechecked = await recheckBackfillBatch(deps, chat, holder, batch, judged.verdicts, report);
+    if (!rechecked) {
+      if (report.judged) saveRunReport(home, run, report);
+      return;
+    }
+
+    batch.forEach((item, k) => commitBackfillSubject(deps.store, item, rechecked[k], judged.model, run, report));
     saveRunReport(home, run, report);
   }
 }
@@ -171,11 +195,12 @@ export async function runRelateBackfill(deps: WorkDeps, opts: BackfillOptions): 
 
 export function formatBackfill(r: BackfillReport, dryRun: boolean): string {
   if (r.busy) return "后台 ab work 正在跑，等它跑完再回填（ab status 看进度）。";
-  if (dryRun) return `待判 ${r.pending} 条主语，这次处理 ${r.selected} 条，分 ${r.batches} 批，预计模型调用 ${r.calls} 次（dry-run，没调模型、没写库）。`;
+  if (dryRun) return `待判 ${r.pending} 条主语，这次处理 ${r.selected} 条，分 ${r.batches} 批，预计模型调用 ${r.calls} 次，不含 duplicate / supersedes 的单对复核（dry-run，没调模型、没写库）。`;
   if (!r.run) return "没有待判的条目。";
   const dist = Object.entries(r.outcomes).filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n}`).join("，");
   return [
     `运行 ${r.run}：待判 ${r.pending} 条，这次处理 ${r.selected} 条，写下 ${r.judged} 条主语的结论（${dist || "无"}），模型调用 ${r.calls} 次，${r.tokens} token，出错 ${r.errors}`,
+    ...(r.recheck.asked ? [`关系复核（duplicate / supersedes 写前单对再问）: ${formatRecheck(r.recheck)}，其中复核调用失败 ${r.recheck.failed} 次，复核花 ${r.recheck.tokens} token（占总数 ${Math.round((r.recheck.tokens / r.tokens) * 100)}%）`] : []),
     ...(r.judged ? [`逐条结论：${r.file}`, `整次撤销：ab revert ${r.run}`] : ["本次没写任何事件，没有可撤销的运行。"]),
     ...r.problems.map((p) => `问题：${p}`),
   ].join("\n");

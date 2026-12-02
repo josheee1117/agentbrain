@@ -142,7 +142,9 @@ test("回填：两条未确认重复草稿也只写 relate（带 run 和 input�
   assert.equal(typeof body.input, "string");
   assert.deepEqual(P.relations.map((r) => r.outcome), ["duplicate"]);
   const file = JSON.parse(readFileSync(join(e.dir, "runs", `${report.run}.json`), "utf8"));
-  assert.deepEqual([file.calls, file.tokens, file.verdicts], [1, 10, [{ subject: b, target: a, outcome: "duplicate", reason: "假模型" }]]);
+  assert.deepEqual([file.calls, file.tokens, file.verdicts], [2, 20, [{ subject: b, target: a, outcome: "duplicate", reason: "假模型" }]], "一次批量 + duplicate 的一次复核，额度都算");
+  assert.deepEqual([file.recheck.asked, file.recheck.kept, file.recheck.changed], [1, 1, 0]);
+  assert.equal(body.confirmed_by_recheck, true);
   e.store.close();
 });
 

@@ -25,7 +25,7 @@ import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
 import { formatSceneBackfill, runSceneBackfill } from "./scene-backfill.ts";
 import { formatThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
-import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
+import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, formatRecheck, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject } from "./changeverify.ts";
 import { loadSpecs, synthesizeProject } from "./synthesize.ts";
 import * as intake from "./intake.ts";
@@ -2090,6 +2090,7 @@ async function cmdWork(argv: string[]): Promise<void> {
         `产出: 候选 ${x.candidates}，提议 ${x.proposals}，附加来源 ${x.attached}，待确认纠正 ${x.corrections}，关系未判定 ${x.unreconciled}，跨会话印证转正 ${x.corroborated}，同窗口合并 ${x.merged}`,
         `丢弃: 整条候选 ${fmtCounts(x.dropped)}；单条证据 ${fmtCounts(x.evidence_dropped)}`,
         Object.values(r.relate).some(Boolean) ? `关系判定: 重复 ${r.relate.duplicate}（两端有已确认条目的只标疑似重复，不并入），补充 ${r.relate.refines}，替代 ${r.relate.supersedes}，冲突 ${r.relate.conflicts}，无关 ${r.relate.unrelated}，拿不准 ${r.relate.unsure}，并入后跨会话印证转正 ${r.relate.corroborated}，出错 ${r.relate.errors}` : "",
+        r.recheck.asked ? `关系复核（duplicate / supersedes 写前单对再问）: ${formatRecheck(r.recheck)}，其中复核调用失败 ${r.recheck.failed} 次` : "",
         Object.values(r.theme).some(Boolean) ? `主题归属: 判过 ${r.theme.judged} 条，新建主题 ${r.theme.created} 个，加入 ${r.theme.joined} 次，退出 ${r.theme.left} 次，出错 ${r.theme.errors}` : "",
         r.drain ? `排空: ${r.drain.rounds} 轮，${{ empty: "没有待判了", capped: "撞上墙钟上限，标记留着等下次", errors: "判定出错，标记留着等下次" }[r.drain.outcome]}` : "",
         values.sweep ? `代码核验: 转正 ${r.verify.verified}，与代码不符 ${r.verify.contradicted}，代码无法核验 ${r.verify.not_verifiable}，证据不足 ${r.verify.inconclusive}，出错 ${r.verify.errors}` : "",

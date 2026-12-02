@@ -248,6 +248,8 @@ export interface RelateBody extends ModelProvenance, RunTagged {
   model: string;
   /** 判定时主语条目的 relateInput 指纹；本单起写入，旧事件没有。 */
   input?: string;
+  /** 只有批量结论是 duplicate / supersedes、写前单对复核过的才有：true = 复核维持，false = 复核改判（含复核失败降为 unsure）。 */
+  confirmed_by_recheck?: boolean;
 }
 
 /**

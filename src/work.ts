@@ -13,7 +13,7 @@ import { join, resolve, sep } from "node:path";
 import { checkAlternatives, checkBodyField, checkRememberBody, pairKey, parseAnchor, relateInput, sameAlternatives, sameBody } from "./l2.ts";
 import { VEC_MIN_SIM, vectorTextOf, type Store, type Embedder, type PendingAppend } from "./store.ts";
 import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody, SourcePointer, TopicProvenance, VerifyBody } from "./l2.ts";
-import { applyVerdicts, buildRelateMessages, modelRelatedAmong, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
+import { applyVerdicts, buildRelateMessages, confirmCostly, isCostly, modelRelatedAmong, parseRelate, settleQuestion, type RelateItem, type RelateOutcome, type RelateVerdict } from "./relate.ts";
 import { THEME_BATCH, buildThemeItem, buildThemeMessages, parseThemes, planThemeAppends, themeTodo, type ThemeItem } from "./themes.ts";
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
 import { addHits, sanitize, secretKinds } from "./sanitize.ts";
@@ -114,6 +114,8 @@ export interface WorkReport {
   receipt: intake.Receipt;
   verify: { verified: number; contradicted: number; not_verifiable: number; inconclusive: number; errors: number };
   relate: Record<RelateOutcome | "corroborated" | "errors", number>;
+  /** 关系 duplicate / supersedes 的单对复核：复核次数、维持批量结论、改判（含复核失败降为 unsure）。 */
+  recheck: RecheckStats;
   /** 主题归属判定（B1）：判过的条目数、新建的主题数、join / leave 事件数（含邻居顺带 join）、模型或回复出错数。 */
   theme: { judged: number; created: number; joined: number; left: number; errors: number };
   dry: { session: string; windows: number; chars: number }[];
@@ -1049,7 +1051,7 @@ function holdsLease(tx: DatabaseSync, holder: string, now: Date): void {
 }
 
 /** 租约被别的进程接管：调用方据此停手，和库写失败这类别的错误区分开。 */
-class LeaseLostError extends Error {}
+export class LeaseLostError extends Error {}
 
 /** 本次运行里已经撞上额度/限流的宿主：同一次运行不再给它发请求（窗口照常延后，到时再跑）。 */
 const hostCooldown = new WeakMap<TopicDeps, Map<Host, string>>();
@@ -1433,6 +1435,70 @@ async function judgeBatch(deps: WorkDeps, chat: RelateChat, report: WorkReport, 
   return { verdicts: verdicts!, model };
 }
 
+export interface RecheckStats {
+  /** 复核了多少次（每个 duplicate / supersedes 结论一次）。 */
+  asked: number;
+  /** 复核维持了批量结论。 */
+  kept: number;
+  /** 复核改判了批量结论；复核调用失败降为 unsure 也算改判。 */
+  changed: number;
+  /** changed 里有多少是复核调用报错或回复读不出。 */
+  failed: number;
+  /** 复核调用花掉的 token，用来算额外占比。 */
+  tokens: number;
+}
+
+export const emptyRecheckStats = (): RecheckStats => ({ asked: 0, kept: 0, changed: 0, failed: 0, tokens: 0 });
+
+export const formatRecheck = (s: RecheckStats): string => `复核 ${s.asked} 次、维持 ${s.kept} 次、改判 ${s.changed} 次`;
+
+/**
+ * 判一批和提交一批之间：批量结论里的 duplicate / supersedes 各自单对复核，用复核结论替换（设计 §9.4.5 2026-12-02）。
+ * 每次复核同样记额度，回来后验租（被接管抛 LeaseLostError，调用方不写任何结论）；复核失败按 unsure 写，不重试。
+ * ab work 的关系判定和 ab relate --backfill 共用这一步。
+ */
+export async function recheckCostly(
+  deps: Pick<WorkDeps, "store" | "now">,
+  chat: RelateChat,
+  holder: string,
+  batch: RelateItem[],
+  verdicts: RelateVerdicts,
+  stats: RecheckStats,
+  onFailure: (text: string) => void,
+): Promise<RelateVerdicts> {
+  const db = deps.store.workDb;
+  const settled: RelateVerdicts = [];
+  for (let k = 0; k < batch.length; k++) {
+    const vs = verdicts[k];
+    if (!vs || !vs.some((v) => isCostly(v.outcome))) {
+      settled.push(vs);
+      continue;
+    }
+    const replaced: RelateVerdict[] = [];
+    for (const v of vs) {
+      if (!isCostly(v.outcome)) {
+        replaced.push(v);
+        continue;
+      }
+      const checked = await confirmCostly(chat.chat, batch[k].prop, v);
+      if (checked.replied) intake.spend(db, deps.now(), 1, checked.tokens);
+      // 失租优先于复核结论：旧进程的任何结论都不再认
+      if (!intake.renewLease(db, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
+      stats.asked++;
+      stats.tokens += checked.tokens;
+      if (checked.kept) stats.kept++;
+      else stats.changed++;
+      if (checked.failed) {
+        stats.failed++;
+        onFailure(`[${batch[k].prop.id.slice(0, 8)}→${v.target!.id.slice(0, 8)}] ${checked.verdict.reason}`);
+      }
+      replaced.push(checked.verdict);
+    }
+    settled.push(settleQuestion(replaced));
+  }
+  return settled;
+}
+
 /** 一批的结论逐条落库；每条提交时在事务里复核租约，被接管就抛 LeaseLostError，旧进程一条都不再写。返回写下结论的条数，errored 表示有条没拿到结论。 */
 function commitBatch(deps: WorkDeps, report: WorkReport, holder: string, batch: RelateItem[], batchVerdicts: { verdicts: RelateVerdicts; model: string }): { judged: number; errored: boolean } {
   const { verdicts, model } = batchVerdicts;
@@ -1492,7 +1558,8 @@ async function relatePass(deps: WorkDeps, report: WorkReport, holder: string, de
       result.errored = true;
       break;
     }
-    const committed = commitBatch(deps, report, holder, batch, judgedBatch);
+    const rechecked = await recheckCostly(deps, chat, holder, batch, judgedBatch.verdicts, report.recheck, (text) => problem(report, "关系判定", text));
+    const committed = commitBatch(deps, report, holder, batch, { verdicts: rechecked, model: judgedBatch.model });
     result.judged += committed.judged;
     if (committed.errored) result.errored = true;
   }
@@ -1898,6 +1965,7 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
     receipt: intake.emptyReceipt(),
     verify: { verified: 0, contradicted: 0, not_verifiable: 0, inconclusive: 0, errors: 0 },
     relate: { duplicate: 0, refines: 0, supersedes: 0, conflicts: 0, unrelated: 0, unsure: 0, corroborated: 0, errors: 0 },
+    recheck: emptyRecheckStats(),
     theme: { judged: 0, created: 0, joined: 0, left: 0, errors: 0 },
     dry: [],
     split: 0,

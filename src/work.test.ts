@@ -746,9 +746,9 @@ test("关系判定：重复 → 来源并入旧条目、本条归档（可撤销
   const b = auto(e, "s2", "hook 命令写 node 绝对路径，别依赖 PATH", "hook 里一律用 node 的绝对路径");
   const chat = fakeChat(() => json({ candidates: [] }), relateReply([{ id: "q1", relation: "duplicate", target: "m1", reason: "同一件事" }]));
   const r = await runWork(e.deps(chat), { sweep: false, dryRun: false });
-  assert.equal(chat.relateCalls.length, 1);
+  assert.equal(chat.relateCalls.length, 2, "一次批量判定 + duplicate 写前的一次单对复核");
   assert.match(chat.relateCalls[0][1].content!, /N: \[rule，未确认\] hook 命令写 node 绝对路径，别依赖/);
-  assert.deepEqual([r.relate.duplicate, r.relate.corroborated], [1, 1]);
+  assert.deepEqual([r.relate.duplicate, r.relate.corroborated, r.recheck.asked, r.recheck.kept], [1, 1, 1, 1]);
   const pa = e.store.project().props.get(a)!;
   const pb = e.store.project().props.get(b)!;
   assert.deepEqual([pb.state, pb.merged_into, verdictOf(e.store.project().relations, b)], ["archived", a, "duplicate"]);
@@ -757,7 +757,7 @@ test("关系判定：重复 → 来源并入旧条目、本条归档（可撤销
   e.store.lifecycle("reactivate", b, null);
   assert.deepEqual([e.store.project().props.get(b)!.state, e.store.project().props.get(b)!.merged_into], ["active", null], "归档可撤销");
   await runWork(e.deps(chat), { sweep: false, dryRun: false });
-  assert.equal(chat.relateCalls.length, 1, "判过的不再判");
+  assert.equal(chat.relateCalls.length, 2, "判过的不再判（批量和复核都不再发）");
 });
 
 test("关系判定：同一会话里的重复只算一个会话，不转正", async () => {
