@@ -3,13 +3,15 @@
  * 和 ab work 的主题判定共用候选、提示词、批大小和 planThemeAppends；区别：不等后台排空、可按项目和条数限制，
  * 每条 member 事件带运行 id，`ab revert <run>` 整次撤销；写报告 `<AB_HOME>/runs/<run>.json`。
  * 待判要求条目已判过关系：先跑 `ab relate --backfill` 或等后台排空把关系判完。
+ * ab relate --backfill 判出的存量只在这里判，后台排空不碰（backgroundThemeTodo）。
+ * 判之前把向量排空到没有积压，持租约期间模型和向量请求返回后都验租，失租立刻结束。
  */
 import * as intake from "./intake.ts";
 import { failureDetail, parseJsonLoose } from "./llm.ts";
 import { newRunId, runFile, saveRunReport } from "./runs.ts";
-import { THEME_BATCH, buildThemeItem, buildThemeMessages, parseThemes, planThemeAppends, themeTodo, type ThemeItem } from "./themes.ts";
+import { THEME_BATCH, buildThemeItem, buildThemeMessages, parseThemes, planThemeAppends, themeTodo, themeViewChanged, type ThemeItem } from "./themes.ts";
 import { resolveProjectId } from "./relate-backfill.ts";
-import type { WorkDeps } from "./work.ts";
+import { LEASE_LOST_TEXT, LeaseLostError, holdsLease, syncVectorsToEnd, type WorkDeps } from "./work.ts";
 
 export interface ThemeBackfillOptions {
   /** 项目名；不给就是全库。 */
@@ -59,42 +61,54 @@ export interface ThemeBackfillReport {
 type BackfillChat = Extract<WorkDeps["chat"], { chat: unknown }>;
 type BatchVerdicts = ReturnType<typeof parseThemes>;
 
-export function emptyThemeBackfillReport(): ThemeBackfillReport {
+function emptyThemeBackfillReport(): ThemeBackfillReport {
   return {
     run: null, pending: 0, selected: 0, batches: 0, calls: 0, tokens: 0, judged: 0, themesCreated: 0, avgMembers: 0, singleMemberThemes: 0, multiThemeEntries: 0,
     joined: 0, left: 0, errors: 0, problems: [], file: null, verdicts: [],
   };
 }
 
-/** 问模型并校验一批；失败记进报告并返回 null，调用方停下（已写的批保留，下次接着判）。续租放这里，一批一续。 */
+/** 问模型并校验一批；失败记进报告并返回 null，调用方停下（已写的批保留，下次接着判）。一批一验租：被接管抛 LeaseLostError，旧进程什么都不再写。 */
 async function judgeThemeBackfillBatch(deps: WorkDeps, chat: BackfillChat, holder: string, items: ThemeItem[], report: ThemeBackfillReport): Promise<{ verdicts: BatchVerdicts; model: string } | null> {
   let model = chat.model;
+  let verdicts: BatchVerdicts | null = null;
+  let failure: unknown = null;
+  report.calls++;
   try {
     const r = await chat.chat(buildThemeMessages(items), { json: true });
-    report.calls++;
     report.tokens += r.tokens;
     if (r.model) model = r.model;
     intake.spend(deps.store.workDb, deps.now(), 1, r.tokens);
-    return { verdicts: parseThemes(parseJsonLoose(r.message.content), items), model };
+    verdicts = parseThemes(parseJsonLoose(r.message.content), items);
   } catch (e) {
-    report.errors++;
-    report.problems.push(`${items.length} 条这一批没判（${items.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${failureDetail(e)}`);
-    return null;
-  } finally {
-    intake.renewLease(deps.store.workDb, holder, deps.now());
+    failure = e;
   }
+  // 失租优先于模型失败：旧进程的任何结论、任何后续写入都不再认
+  if (!intake.renewLease(deps.store.workDb, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
+  if (!verdicts) {
+    report.errors++;
+    report.problems.push(`${items.length} 条这一批没判（${items.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${failureDetail(failure)}`);
+    return null;
+  }
+  return { verdicts, model };
 }
 
-/** 一条主语的结论落库：member 事件全部带运行 id；判的时候本条被归档了就留到下次。 */
-function commitThemeSubject(store: WorkDeps["store"], item: ThemeItem, verdict: BatchVerdicts[number], model: string, run: string, report: ThemeBackfillReport, created: Set<string>, judged: Set<string>): void {
+/**
+ * 一条主语的结论落库：member 事件全部带运行 id，事务里验租；判的时候本条被归档了就留到下次。
+ * 同一批里更早的提交改了这条主语看得到的主题或归属：旧答案作废，返回 "deferred"，下一批用最新候选重判。
+ */
+function commitThemeSubject(deps: WorkDeps, holder: string, item: ThemeItem, verdict: BatchVerdicts[number], model: string, run: string, report: ThemeBackfillReport, created: Set<string>, judged: Set<string>): "done" | "deferred" {
+  const { store } = deps;
   if (!verdict) {
     report.errors++;
     report.problems.push(`[${item.prop.id.slice(0, 8)}] 模型的回复里没有这一条的合格结论`);
-    return;
+    return "done";
   }
-  const plan = planThemeAppends(store.project(), item, verdict, model, run);
-  if (!plan) return;
-  store.commit(plan.appends, () => {});
+  const proj = store.project();
+  if (themeViewChanged(store, proj, item)) return "deferred";
+  const plan = planThemeAppends(proj, item, verdict, model, run);
+  if (!plan) return "done";
+  store.commit(plan.appends, (tx) => holdsLease(tx, holder, deps.now()));
   report.judged++;
   report.joined += plan.joined;
   report.left += plan.left;
@@ -106,6 +120,7 @@ function commitThemeSubject(store: WorkDeps["store"], item: ThemeItem, verdict: 
     themes: after.props.get(item.prop.id)!.themes,
     created: plan.created.map((id) => ({ id, title: after.themes.get(id)!.title })),
   });
+  return "done";
 }
 
 /** 新建主题的成员数统计，每批写完刷新，中途停下的报告也是对的。 */
@@ -128,7 +143,13 @@ function planThemes(store: WorkDeps["store"], opts: ThemeBackfillOptions, projec
   return report;
 }
 
-/** 一批一批判并落库；每批现读待判和上下文。某批模型失败就停下，已写的批保留，下次接着判。 */
+/** 报告落盘（原子替换）；成功后才给出文件路径，没写过事件的运行没有报告也没有路径。 */
+function persistReport(home: string, run: string, report: ThemeBackfillReport): void {
+  saveRunReport(home, run, report);
+  report.file = runFile(home, run);
+}
+
+/** 一批一批判并落库；每批现读待判和上下文。某批模型失败就停下，已写的批保留，下次接着判；失租抛 LeaseLostError。 */
 async function judgeAllThemeBatches(deps: WorkDeps, chat: BackfillChat, holder: string, opts: ThemeBackfillOptions, projectId: string | undefined, report: ThemeBackfillReport): Promise<void> {
   const { store } = deps;
   const run = report.run!;
@@ -144,39 +165,55 @@ async function judgeAllThemeBatches(deps: WorkDeps, chat: BackfillChat, holder: 
     const items = batch.map((p) => buildThemeItem(store, proj, p));
     const answered = await judgeThemeBackfillBatch(deps, chat, holder, items, report);
     if (!answered) {
-      if (report.judged) saveRunReport(opts.home, run, report); // 停下的那批报错也记进报告；一条都没写就不留空报告
+      if (report.judged) persistReport(opts.home, run, report); // 停下的那批报错也记进报告；一条都没写就不留空报告
       return;
     }
-    items.forEach((item, k) => commitThemeSubject(store, item, answered.verdicts[k], answered.model, run, report, created, judged));
+    items.forEach((item, k) => {
+      if (commitThemeSubject(deps, holder, item, answered.verdicts[k], answered.model, run, report, created, judged) === "deferred") attempted.delete(item.prop.id);
+    });
     summarize(store, report, created, judged);
-    saveRunReport(opts.home, run, report);
+    if (report.judged) persistReport(opts.home, run, report);
   }
+}
+
+/** 预演：算待判和这次要处理的主语数、预计调用次数；只读 store，不调模型、不写库。 */
+export function planThemeBackfill(store: WorkDeps["store"], opts: ThemeBackfillOptions): ThemeBackfillReport {
+  const report = planThemes(store, opts, resolveProjectId(store, opts.project));
+  report.calls = report.batches;
+  return report;
 }
 
 export async function runThemeBackfill(deps: WorkDeps, opts: ThemeBackfillOptions): Promise<ThemeBackfillReport> {
   const { store } = deps;
+  if (opts.dryRun) return planThemeBackfill(store, opts);
   const projectId = resolveProjectId(store, opts.project);
-  if (opts.dryRun) {
-    const report = planThemes(store, opts, projectId);
-    report.calls = report.batches;
-    return report;
-  }
 
   // 先拿租约再算待判：和后台 ab work 互斥，避免同时判同一批
   const holder = intake.acquireLease(store.workDb, deps.now());
   if (!holder) return { ...emptyThemeBackfillReport(), busy: true };
+  const report = emptyThemeBackfillReport();
   try {
     const chat = deps.chat;
     if ("error" in chat) throw new Error(`模型不可用：${chat.message}`);
     if (!deps.embedder) throw new Error("向量服务不可用，没法找近邻");
-    await store.syncVectors(deps.embedder, deps.embedder.model!);
+    // 向量没排空就判，缺向量的条目会被记成"没有近邻"的孤立，之后补齐了也不再待判：排到没有积压再开始
+    const vectors = await syncVectorsToEnd(deps, deps.embedder, holder, (text) => {
+      report.errors++;
+      report.problems.push(text);
+    });
+    if (vectors !== "ready") return report;
 
-    const report = planThemes(store, opts, projectId);
+    const plan = planThemes(store, opts, projectId);
+    Object.assign(report, { pending: plan.pending, selected: plan.selected, batches: plan.batches });
     if (!report.selected) return report;
 
     report.run = newRunId("themes", deps.now());
-    report.file = runFile(opts.home, report.run);
     await judgeAllThemeBatches(deps, chat, holder, opts, projectId, report);
+    return report;
+  } catch (e) {
+    if (!(e instanceof LeaseLostError)) throw e;
+    report.errors++;
+    report.problems.push(e.message);
     return report;
   } finally {
     intake.releaseLease(store.workDb, holder);
@@ -187,10 +224,11 @@ export async function runThemeBackfill(deps: WorkDeps, opts: ThemeBackfillOption
 export function formatThemeBackfill(r: ThemeBackfillReport, dryRun: boolean): string {
   if (r.busy) return "后台 ab work 正在跑，等它跑完再回填（ab status 看进度）。";
   if (dryRun) return `待判 ${r.pending} 条，这次处理 ${r.selected} 条，分 ${r.batches} 批，预计模型调用 ${r.calls} 次（dry-run，没调模型、没写库）。`;
+  if (!r.run && r.errors) return [`没判：出错 ${r.errors}，没写任何事件，没有可撤销的运行。`, ...r.problems.map((p) => `问题：${p}`)].join("\n");
   if (!r.run) return "没有待判的条目（待判要求条目已判过关系：先 ab relate --backfill）。";
   return [
     `运行 ${r.run}：待判 ${r.pending} 条，这次处理 ${r.selected} 条，写下 ${r.judged} 条的归属（新建主题 ${r.themesCreated} 个，平均成员 ${r.avgMembers}，单成员主题 ${r.singleMemberThemes}，进多个主题的 ${r.multiThemeEntries} 条，join ${r.joined}、leave ${r.left}），模型调用 ${r.calls} 次，${r.tokens} token，出错 ${r.errors}`,
-    ...(r.judged ? [`逐条结论：${r.file}`, `整次撤销：ab revert ${r.run}`] : ["本次没写任何事件，没有可撤销的运行。"]),
+    ...(r.judged ? [...(r.file ? [`逐条结论：${r.file}`] : []), `整次撤销：ab revert ${r.run}`] : ["本次没写任何事件，没有可撤销的运行。"]),
     ...r.problems.map((p) => `问题：${p}`),
   ].join("\n");
 }

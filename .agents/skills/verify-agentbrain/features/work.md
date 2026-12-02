@@ -15,7 +15,7 @@
 - `ab work --sweep` 与 `ab lifecycle` 先对账，再应用四层生命周期。实盘采纳需要两个有真实会话坐标的独立会话引用或主动读取。`cite=on` 才允许零采纳降级，用户确认条目豁免。满 14 天、无交付或采纳的抽取草稿可自动归档。
 
 - 后台判定排空（A4，设计 §5.7"依赖实时维护的落地写法"）：手工 `ab remember` / `correct` / `confirm` / `archive` / `tag` 提交后记 `work_meta.work_requested_seq` 并在没有存活持有者时拉起分离的 `ab work --drain`；`--session`、`--sweep` 跑完原有处理后同样排空；持有者释放租约后再读标记；单进程墙钟上限 20 分钟，到上限留标记。`ab relate --backfill`、`ab scenes --backfill` 不触发。由 `verify.sh run` 的 `work-drain` 步骤覆盖
-- 主题与成员（B1，设计 §5.7"主题与成员"）：关系判定判空之后，同一租约里 `themePass` 给"已判过关系、`themed.input` 不等于当前输入"的 active 条目归主题（候选 = 有关系的邻居所在主题 ∪ 向量近邻所在主题），写 `member` 事件（join / leave，带模型、提示词版本、判定时的 `input`）；`ab themes --backfill [--project <名>] [--limit N] [--dry-run] [--json]` 是存量批量版，事件带运行 id，`ab revert <run>` 整次撤销。`ab get <主题 id>` 列标题、范围、成员，`ab get <条目>` 多一行"所属主题"。代码里的"主题"一律叫 theme，和 `topic.ts` 的话题（会话切段）无关。由 `verify.sh run` 的 `themes` 步骤覆盖
+- 主题与成员（B1，设计 §5.7"主题与成员"）：关系判定判空之后，同一租约里 `themePass` 给"已判过关系、`themed.input` 不等于当前输入或判过之后关系变了"的 active 条目归主题（后台只判新增或内容变更，`ab relate --backfill` 判出的存量留给 `ab themes --backfill`）（候选 = 有关系的邻居所在主题 ∪ 向量近邻所在主题），写 `member` 事件（join / leave，带模型、提示词版本、判定时的 `input`）；`ab themes --backfill [--project <名>] [--limit N] [--dry-run] [--json]` 是存量批量版，事件带运行 id，`ab revert <run>` 整次撤销。`ab get <主题 id>` 列标题、范围、成员，`ab get <条目>` 多一行"所属主题"。代码里的"主题"一律叫 theme，和 `topic.ts` 的话题（会话切段）无关。由 `verify.sh run` 的 `themes` 步骤覆盖
 - 失败原因存库（§12.6.6）：`capture_windows.error_detail` 是 HTTP 状态码加脱敏后的上游报错；`ab work` 输出末尾有「出错明细」
 - 钩子拉起的 `ab work --session` 输出追加到 `<AB_HOME>/work.log`（超过 5 MB 轮转一份）
 - 窗口用完重试次数时，多于一轮且超过 8000 字就对半拆开重试（原窗口记 `failed/split`，不算失败）；401/403 和没配密钥一样延后不计次数

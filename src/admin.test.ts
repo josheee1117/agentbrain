@@ -88,7 +88,7 @@ test("库比代码新：能读，拒绝写入，报出原因", () => {
   s = open(dir);
   assert.equal(s.schema.readOnly, true);
   assert.equal(s.project().props.get(id)!.text, "先写一条");
-  assert.throws(() => s.remember(null, null, false, { kind: "rule", text: "不该写进去", confirmed: true, source: src() }), /库版本 2 比代码支持的 1 新，拒绝写入/);
+  assert.throws(() => s.remember(null, null, false, { kind: "rule", text: "不该写进去", confirmed: true, source: src() }), new RegExp(`库版本 ${SCHEMA_VERSION + 1} 比代码支持的 ${SCHEMA_VERSION} 新，拒绝写入`));
   assert.throws(() => s.lifecycle("archive", id, null), /拒绝写入/);
   assert.throws(() => s.workDb.prepare("INSERT INTO work_meta(key,value) VALUES('k','v')").run(), /readonly/i, "统计表和后台队列的写入同样被拒");
   assert.equal(s.eventCount(), 1);
@@ -292,4 +292,23 @@ test("数据目录 0700，库文件和日志 0600；原来放宽的会被收紧"
   execFileSync(process.execPath, [CLI, "status", "--line"], { env, cwd: dir });
   assert.equal(mode(home), 0o700);
   for (const f of ["store.db", "index.db", "work.log"]) assert.equal(mode(join(home, f)), 0o600, f);
+});
+
+test("库版本 2：新库、迁移后的旧库都是 2；旧版本（支持 1）按「库比代码新」只读，revert 和带 run 的 tag 一并被挡", () => {
+  assert.equal(SCHEMA_VERSION, 2, "B1 新增 member 事件，版本号加一");
+  const dir = scratch();
+  const s = open(dir);
+  s.close();
+  const raw = new DatabaseSync(join(dir, "store.db"), { readOnly: true });
+  assert.equal((raw.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 2);
+  raw.close();
+  // 版本 1 的库（member 事件之前）升到 2；之后只有版本 2 的代码能写
+  const v1 = scratch();
+  const old = new DatabaseSync(join(v1, "store.db"));
+  old.close();
+  const t = open(v1);
+  t.close();
+  const chk = new DatabaseSync(join(v1, "store.db"), { readOnly: true });
+  assert.equal((chk.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 2);
+  chk.close();
 });

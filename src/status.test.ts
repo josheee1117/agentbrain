@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Store } from "./store.ts";
+import { Store, SCHEMA_VERSION } from "./store.ts";
 import type { RememberBody } from "./l2.ts";
 import { fmtCounts, statusReport, type StatusContext } from "./status.ts";
 
@@ -98,7 +98,7 @@ test("§12.6.7 T5：开头是要处理清单；代码、库、备份三行；内
     "  4. 向量不可用（未配置 embedding）：搜索只剩全文检索",
   ]);
   assert.match(out, /^代码: abc1234（feature-x），有 2 个文件没提交  \/repo\/ab$/m);
-  assert.match(out, /^库: 版本 1（代码支持 1）；事件 1 条；不认识的事件 0 条$/m);
+  assert.match(out, new RegExp(`^库: 版本 ${SCHEMA_VERSION}（代码支持 ${SCHEMA_VERSION}）；事件 1 条；不认识的事件 0 条$`, "m"));
   assert.match(out, /^备份: 还没有（ab backup 做一份；ab work --sweep 每天自动做一次）$/m);
   assert.match(out, /^失败窗口: 没有$/m);
   assert.match(out, /^后台抽取:$/m);
@@ -152,7 +152,7 @@ test("§12.6.7 T5：失败窗口列出时间、宿主、错误码和原因；孤
   assert.match(out, /库里有 1 条这份代码不认识的事件，它们没有生效：更新 ab 的代码/);
   assert.match(out, /近 7 天有 1 个窗口抽取失败，这些对话没有抽取：原因看下面"失败窗口"/);
   assert.match(out, /冲突 1 对未解决：ab get 看双方，ab archive 错的一条；ab inbox --kind conflict 看清单/);
-  assert.match(out, /^库: 版本 1（代码支持 1）；事件 4 条；不认识的事件 1 条$/m);
+  assert.match(out, new RegExp(`^库: 版本 ${SCHEMA_VERSION}（代码支持 ${SCHEMA_VERSION}）；事件 4 条；不认识的事件 1 条$`, "m"));
   assert.match(out, /^失败窗口: 失败 1，延后 1；最近 2 个:$/m);
   assert.match(out, /^  \d{4}-\d\d-\d\dT\d\d:\d\d claude:abcdef12 失败 http_error 47999 字: 模型接口 HTTP 413: input too long$/m);
   assert.match(out, /^  \d{4}-\d\d-\d\dT\d\d:\d\d codex:99887766 延后（第 1 次） http_429: 原因没有记录（旧版本留下的）$/m);

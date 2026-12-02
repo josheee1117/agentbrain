@@ -17,8 +17,8 @@ import { relateInput, type MemberBody, type PropKind, type RememberBody } from "
 import * as intake from "./intake.ts";
 import { runRelateBackfill } from "./relate-backfill.ts";
 import { revertRun } from "./runs.ts";
-import { themeTodo, THEME_BATCH } from "./themes.ts";
-import { runThemeBackfill } from "./theme-backfill.ts";
+import { buildThemeItem, themeTodo, THEME_BATCH } from "./themes.ts";
+import { formatThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
 import { ENV, FIX, MAIL, modelReply, matterVector, type ThemeQuestion } from "./theme-fixtures.ts";
 import { ensureRelateWatermark, runWork, runWorkDrain, type WorkDeps } from "./work.ts";
 
@@ -81,6 +81,8 @@ function env() {
   };
   const put = (label: string, kind: PropKind = "note"): string =>
     store.remember(pid, null, false, { kind, text: `hook 命令写绝对路径 ${label}`, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
+  const putGlobal = (label: string): string =>
+    store.remember(null, null, false, { kind: "note", text: `hook 命令写绝对路径 ${label}`, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
   ensureRelateWatermark(store);
   const deps = (chat: Chat, extra: Partial<WorkDeps> = {}): WorkDeps => ({
     store, now: () => new Date(clock.t), chat: { chat, model: "fake-llm" }, embedder: matterEmbed,
@@ -102,7 +104,7 @@ function env() {
     .filter((t) => t.members.length)
     .map((t) => [t.title, t.members.map((m) => tags.get(m) ?? m).sort()] as [string, string[]])
     .sort((a, b) => (a[0] < b[0] ? -1 : 1));
-  return { store, dir, pid, clock, tags, putFix, put, deps, count, member, judge, partition };
+  return { store, dir, pid, clock, tags, putFix, put, putGlobal, deps, count, member, judge, partition };
 }
 
 const DRAIN = { sweep: false, dryRun: false, drainOnly: true } as const;
@@ -288,8 +290,8 @@ test("条目退出：重判后不再讲同一件事，member leave 让它从旧�
   // 第一轮：全都说是同一件事，主题 {a,b,c}；第二轮：c 的内容变了，模型回答它不属于
   let same = true;
   const chat = fakeChat(e.clock, {
-    themeReply: ({ candidates, neighbors }) => {
-      if (candidates.length) return { themes: same ? [candidates[0].ref] : [], new_themes: [], reason: "测试" };
+    themeReply: ({ n, candidates, neighbors }) => {
+      if (candidates.length) return { themes: same || !n.includes("丙") ? [candidates[0].ref] : [], new_themes: [], reason: "测试" }; // 只有 c（丙）在第二轮说"不再属于"
       return { themes: [], new_themes: [{ title: "同一件事", with: neighbors.map((x) => x.ref) }], reason: "测试" };
     },
   });
@@ -308,16 +310,18 @@ test("条目退出：重判后不再讲同一件事，member leave 让它从旧�
   e.store.close();
 });
 
-test("相同主题不重复新建：同一批里两条都要求新开同一主题，后一条并进已开的那个", async () => {
+test("相同主题不重复新建：同一批里两条都要求新开同一主题，后一条的答案作废，下一批带着新主题重判后并进去", async () => {
   const e = env();
   const [x, y, z] = [e.put("甲"), e.put("乙"), e.put("丙")];
   e.judge(y, x);
   e.judge(z, x);
   e.judge(z, y);
-  // 假模型不看候选，永远要求新开一个主题、和全部邻居一起（同一批里 z 的提示词里还没有 y 开的主题）
-  const chat = fakeChat(e.clock, { themeReply: ({ neighbors }) => ({ themes: [], new_themes: [{ title: "同一件事", with: neighbors.map((x) => x.ref) }], reason: "测试" }) });
+  // 假模型有候选就归候选，没有就新开一个主题、和全部邻居一起；同一批里 z 的提示词里看不到 y 刚开的主题
+  const chat = fakeChat(e.clock, { themeReply: ({ candidates, neighbors }) => (candidates.length
+    ? { themes: [candidates[0].ref], new_themes: [], reason: "测试" }
+    : { themes: [], new_themes: [{ title: "同一件事", with: neighbors.map((x) => x.ref) }], reason: "测试" }) });
   await runWorkDrain(e.deps(chat), DRAIN);
-  assert.equal(chat.themeCalls, 1, "两条在同一次调用里判");
+  assert.equal(chat.themeCalls, 2, "第二条的旧答案作废，下一批重判");
   const themes = [...e.store.project().themes.values()];
   assert.equal(themes.length, 1, "只有一个主题");
   assert.deepEqual(themes[0].members, [x, y, z].sort());
@@ -333,6 +337,8 @@ test("模型回复不合格：整题按没判处理，不写事件，留到下�
     { themes: [], new_themes: [{ title: "没有邻居", with: ["m9"] }], reason: "邻居越界" },
     { themes: [], new_themes: [{ title: "", with: ["m1"] }], reason: "没有标题" },
     { reason: "格式不对" },
+    { themes: [], reason: "缺 new_themes：不能当成孤立" },
+    { new_themes: [], reason: "缺 themes：不能当成孤立" },
   ]) {
     const chat = fakeChat(e.clock, { themeReply: () => reply });
     const r = await runWorkDrain(e.deps(chat), DRAIN);
@@ -530,7 +536,7 @@ test("提示词：带版本号；候选主题给标题和成员摘要；邻居�
   await runWorkDrain(e.deps(chat), DRAIN);
   e.putFix("27"); // 27 和 8c 有关系，8c 已在"取邮箱字段"主题里：这个主题作为候选出现
   await runWorkDrain(e.deps(chat), DRAIN);
-  const last = chat.themePrompts.at(-1)!;
+  const last = chat.themePrompts.join("\n"); // 8c 因为新关系重判时，它所属的主题作为候选出现
   assert.match(last, /t1 「取用户邮箱要读的字段」/, "候选主题带标题");
   assert.match(last, /\n {2}- \[事实/, "候选主题下列成员摘要");
   assert.match(last, /\nm1: /, "邻居带编号");
@@ -552,5 +558,254 @@ test("提示词：候选主题最多列 5 条成员摘要", async () => {
   const lines = block.split("\n").filter((l) => l.startsWith("  - "));
   assert.equal(lines.length, 5);
   assert.ok(lines.every((l) => /成员\d/.test(l)), "摘要是成员正文，不是 id");
+  e.store.close();
+});
+
+// ---------- B1 审查修复（单 36） ----------
+
+function permutations<T>(xs: readonly T[]): T[][] {
+  if (xs.length <= 1) return [[...xs]];
+  return xs.flatMap((x, i) => permutations([...xs.slice(0, i), ...xs.slice(i + 1)]).map((rest) => [x, ...rest]));
+}
+
+const FIVE = ["e6", "0e", "8c", "27", "12"] as const;
+const idOf = (e: { tags: Map<string, string> }, tag: string) => [...e.tags].find(([, t]) => t === tag)![0];
+
+test("邮箱 5 条每写一条就排空：120 种顺序都得到两个正确主题，8c 同属两个，没有单成员主题", async () => {
+  const bad: string[] = [];
+  for (const order of permutations(FIVE)) {
+    const e = env();
+    const chat = fakeChat(e.clock);
+    for (const tag of order) {
+      e.putFix(tag);
+      await runWorkDrain(e.deps(chat), DRAIN);
+    }
+    const ok = JSON.stringify(e.partition()) === JSON.stringify(EXPECT)
+      && e.store.project().themes.size === 2
+      && themesOf(e.store, idOf(e, "8c")).length === 2;
+    if (!ok) bad.push(`${order.join("→")}: ${JSON.stringify(e.partition())}`);
+    e.store.close();
+  }
+  assert.deepEqual(bad, []);
+});
+
+test("邮箱 5 条：--limit 1 分段回填和一次回填得到同样的两个主题", async () => {
+  const orders = permutations(FIVE).filter((_, i) => i % 4 === 0); // 30 种，确定性抽样
+  const bad: string[] = [];
+  for (const order of orders) {
+    const { e, chat } = await relatedFive([...order]);
+    let guard = 0;
+    for (;;) {
+      const r = await runThemeBackfill(e.deps(chat), { dryRun: false, limit: 1, home: homeOf(e) });
+      if (!r.run || ++guard > 20) break;
+    }
+    if (JSON.stringify(e.partition()) !== JSON.stringify(EXPECT)) bad.push(`${order.join("→")}: ${JSON.stringify(e.partition())}`);
+    e.store.close();
+  }
+  assert.deepEqual(bad, []);
+  const whole = await relatedFive();
+  await runThemeBackfill(whole.e.deps(whole.chat), { dryRun: false, home: homeOf(whole.e) });
+  assert.deepEqual(whole.e.partition(), EXPECT);
+  whole.e.store.close();
+});
+
+test("模型已看过某主题仍要求新开：尊重它，不因邻居是旧主题成员子集就并进去", async () => {
+  const e = env();
+  const [a, b, c] = [e.put("甲"), e.put("乙"), e.put("丙")];
+  e.judge(a, b);
+  e.judge(b, a);
+  e.member(a, "th000001", "join", { title: "旧主题", input: relateInput(e.store.project().props.get(a)!) });
+  e.member(b, "th000001", "join", { input: relateInput(e.store.project().props.get(b)!) });
+  e.judge(c, a);
+  e.judge(c, b);
+  // 丙看过"旧主题"仍要求新开；甲乙因为多了关系被唤醒重判，保持原样
+  const chat = fakeChat(e.clock, { themeReply: ({ n, candidates, neighbors }) => (n.includes("丙")
+    ? { themes: [], new_themes: [{ title: "另一件事", with: neighbors.map((x) => x.ref) }], reason: `看过 ${candidates.length} 个候选` }
+    : { themes: candidates.map((x) => x.ref), new_themes: [], reason: "保持" }) });
+  await runWorkDrain(e.deps(chat), DRAIN);
+  const P = e.store.project();
+  assert.deepEqual([...P.themes.values()].map((t) => t.title).sort(), ["另一件事", "旧主题"]);
+  assert.equal(P.props.get(c)!.themes.length, 1);
+  assert.notEqual(P.props.get(c)!.themes[0], "th000001", "丙进了新开的主题，不是旧主题");
+  e.store.close();
+});
+
+test("存量不被后台抢走：M2 式回填判出的条目，后台排空不写成员；themes --backfill 接着判，可整次撤销", async () => {
+  const { e, chat } = await relatedFive();
+  const themeCalls = chat.themeCalls;
+  const drained = await runWorkDrain(e.deps(chat), DRAIN);
+  assert.equal(drained.drain?.outcome, "empty");
+  assert.deepEqual([e.count("member"), chat.themeCalls], [0, themeCalls], "后台没有碰存量");
+  assert.ok(themeTodo(e.store.project()).length >= 3, "存量仍然待判");
+
+  const r = await runThemeBackfill(e.deps(chat), { dryRun: false, home: homeOf(e) });
+  assert.ok(r.judged > 0 && r.errors === 0);
+  assert.deepEqual(e.partition(), EXPECT);
+  const rows = e.store.workDb.prepare("SELECT body FROM events WHERE kind='member'").all() as { body: string }[];
+  assert.ok(rows.every((x) => JSON.parse(x.body).run === r.run), "存量的成员事件全部带运行 id");
+
+  revertRun(e.store, r.run!, "测试");
+  assert.equal(e.store.project().themes.size, 0);
+  await runWorkDrain(e.deps(chat), DRAIN);
+  assert.equal(e.count("member"), rows.length, "撤销后存量仍归 M3，后台照样不写");
+  e.store.close();
+});
+
+test("存量之外的新条目照常由后台判：存量条目不动，新条目自己的判定不带运行 id", async () => {
+  const { e, chat } = await relatedFive();
+  e.put("无关的甲");
+  const fresh = e.put("无关的乙"); // 两条互为近邻，后到的这条由后台判关系，再判主题
+  await runWorkDrain(e.deps(chat), DRAIN);
+  const rows = e.store.workDb.prepare("SELECT target_id, body FROM events WHERE kind='member'").all() as { target_id: string; body: string }[];
+  assert.deepEqual(rows.map((r) => r.target_id), [fresh], "只有新条目自己写了判定，存量没动");
+  assert.equal(JSON.parse(rows[0].body).run, undefined);
+  e.store.close();
+});
+
+test("撤销建题运行后：没有无标题主题，指向它的后续 join 不再建主题，受影响主语回到待判", async () => {
+  const { e, chat } = await relatedFive();
+  const r = await runThemeBackfill(e.deps(chat), { dryRun: false, home: homeOf(e) });
+  const mail = [...e.store.project().themes.values()].find((t) => t.title === MAIL)!;
+  const x = e.put("后来的条目");
+  const a = e.store.project().props.get(idOf(e, "e6"))!;
+  e.judge(x, a.id);
+  e.member(x, mail.id, "join", { input: relateInput(e.store.project().props.get(x)!) }); // 无运行 id、无标题的普通 join
+  revertRun(e.store, r.run!, "测试");
+  const P = e.store.project();
+  assert.equal(P.themes.size, 0, "建题运行撤销后，没有无标题的残留主题");
+  assert.deepEqual([P.props.get(x)!.themes, P.props.get(x)!.themed], [[], null], "x 没被标成已判");
+  assert.ok(themeTodo(P).some((p) => p.id === x), "x 回到待判");
+  e.store.close();
+});
+
+test("写成员事件的范围取主题对象：全局主题的 join 保留 null，不写成条目的项目", async () => {
+  const e = env();
+  const [g, h] = [e.putGlobal("全局甲"), e.putGlobal("全局乙")];
+  const s = e.put("项目里的条目");
+  e.member(g, "th000001", "join", { title: "全局主题", project_id: null, input: relateInput(e.store.project().props.get(g)!) });
+  e.member(h, "th000001", "join", { project_id: null, input: relateInput(e.store.project().props.get(h)!) });
+  e.judge(s, g);
+  const chat = fakeChat(e.clock, { themeReply: ({ candidates }) => ({ themes: candidates.map((c) => c.ref), new_themes: [], reason: "项目条目归入全局主题" }) });
+  await runWorkDrain(e.deps(chat), DRAIN);
+  const rows = e.store.workDb.prepare("SELECT target_id, body FROM events WHERE kind='member' AND target_id=?").all(s) as { target_id: string; body: string }[];
+  assert.equal(rows.length, 1);
+  assert.equal(JSON.parse(rows[0].body).project_id, null, "全局主题的范围是 null");
+  assert.equal(e.store.project().themes.get("th000001")!.project_id, null);
+  e.store.close();
+});
+
+test("关系邻居不越过项目范围：全局主语看不到项目条目，项目主语仍能引全局；主题样本同样按本题范围过滤", async () => {
+  const e = env();
+  const beta = e.store.ensureProject("beta");
+  const g = e.putGlobal("全局甲");
+  const g2 = e.putGlobal("全局乙");
+  const alphaItem = e.put("alpha 的条目");
+  const betaItem = e.store.remember(beta, null, false, { kind: "note", text: "beta 的条目", confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
+  e.judge(g, alphaItem);
+  e.judge(g, g2);
+  e.judge(alphaItem, g);
+  const P0 = e.store.project();
+  const globalItem = buildThemeItem(e.store, P0, P0.props.get(g)!);
+  assert.deepEqual(globalItem.neighbors.map((n) => n.prop.id), [g2], "全局主语的邻居里没有项目条目");
+  const projItem = buildThemeItem(e.store, P0, P0.props.get(alphaItem)!);
+  assert.deepEqual(projItem.neighbors.map((n) => n.prop.id), [g], "项目主语能引全局条目");
+
+  // 全局主题里混着 beta 的成员：alpha 主语的样本里不能出现 beta 的正文
+  e.member(g, "th000001", "join", { title: "全局主题", project_id: null });
+  e.member(betaItem, "th000001", "join", { project_id: null });
+  const P1 = e.store.project();
+  const seen = buildThemeItem(e.store, P1, P1.props.get(alphaItem)!);
+  assert.deepEqual(seen.samples.get("th000001")!.map((m) => m.id), [g], "样本按主语的范围过滤，beta 条目不可见");
+  e.store.close();
+});
+
+test("关系变了要重判主题：用户 ab relate --coexist、模型把相关改成无关，两端都回到待判", async () => {
+  const e = env();
+  const [a, b, c] = [e.put("甲"), e.put("乙"), e.put("丙")];
+  e.judge(a, b);
+  e.judge(b, a);
+  e.judge(c, a);
+  const mark = (id: string) => e.member(id, "", "leave", { input: relateInput(e.store.project().props.get(id)!) });
+  [a, b, c].forEach(mark);
+  const todo = () => themeTodo(e.store.project()).map((p) => p.id).sort();
+  assert.deepEqual(todo(), []);
+  // 用户裁决：b 与 a 无关
+  e.store.commit([{ kind: "relate", project_id: e.pid, session_id: null, target_id: b, body: { outcome: "unrelated", target: a, reason: "用户改判", model: "user" } }], () => {});
+  assert.deepEqual(todo(), [a, b].sort(), "关系两端都回到待判");
+  [a, b].forEach(mark);
+  assert.deepEqual(todo(), []);
+  // 模型重判把 c 与 a 从相关改成无关
+  e.judge(c, a, "unrelated");
+  assert.deepEqual(todo(), [a, c].sort());
+  [a, c].forEach(mark);
+  assert.deepEqual(todo(), [], "判完后不再反复待判");
+  e.store.close();
+});
+
+test("向量差 2 条：回填不写成员，也不留运行；向量补齐后才判", async () => {
+  const e = env();
+  const fillers = Array.from({ length: 200 }, (_, i) => e.put(`填充 ${i}`));
+  const [m1, m2] = [e.putFix("e6"), e.putFix("0e")];
+  [...fillers, m1, m2].forEach((id, i) => { if (i > 0) e.judge(id, fillers[0]); });
+  e.judge(fillers[0], fillers[1]);
+  let embedCalls = 0;
+  const flaky: Embedder = Object.assign(async (texts: string[]) => {
+    if (++embedCalls > 1) throw new Error("embedding 服务掉线");
+    return texts.map((t) => Float32Array.from(matterVector(t)));
+  }, { model: "fake-embed" });
+  const chat = fakeChat(e.clock);
+  const r = await runThemeBackfill(e.deps(chat, { embedder: flaky }), { dryRun: false, home: homeOf(e) });
+  assert.equal(e.count("member"), 0, "向量没齐就不写成员");
+  assert.ok(r.errors > 0 && r.run === null, JSON.stringify(r.problems));
+  assert.equal(chat.themeCalls, 0);
+
+  const ok = await runThemeBackfill(e.deps(chat), { dryRun: false, home: homeOf(e) });
+  assert.equal(ok.errors, 0);
+  const theme = [...e.store.project().themes.values()].find((t) => t.title === MAIL);
+  assert.deepEqual(theme?.members.sort(), [m1, m2].sort(), "补齐向量后两条互为近邻，进了同一个主题");
+  e.store.close();
+});
+
+test("回填被接管租约：模型返回后旧进程一条 member 都不写，报告记接管", async () => {
+  const { e } = await relatedFive();
+  let other: string | null = null;
+  const chat = fakeChat(e.clock, { themeStepMs: 11 * MIN, onTheme: { 1: () => { other = intake.acquireLease(e.store.workDb, new Date(e.clock.t)); } } });
+  const r = await runThemeBackfill(e.deps(chat), { dryRun: false, home: homeOf(e) });
+  assert.ok(other, "另一持有者接管了租约");
+  assert.equal(chat.themeCalls, 1, "失租后不再发下一批");
+  assert.equal(e.count("member"), 0);
+  assert.ok(r.errors > 0 && r.problems.some((p) => p.includes("接管")), r.problems.join("|"));
+  assert.equal(r.judged, 0);
+  assert.equal(intake.leaseHeld(e.store.workDb, new Date(e.clock.t)), true, "接管者的租约还在，旧进程没有释放它");
+  e.store.close();
+});
+
+test("回复缺字段：回填和后台都整题保留待判，不写孤立记号；新主题数量不设上限", async () => {
+  const { e } = await relatedFive();
+  for (const reply of [{ themes: [], reason: "缺 new_themes" }, { new_themes: [], reason: "缺 themes" }]) {
+    const chat = fakeChat(e.clock, { themeReply: () => reply });
+    const r = await runThemeBackfill(e.deps(chat), { dryRun: false, home: homeOf(e) });
+    assert.equal(e.count("member"), 0, JSON.stringify(reply));
+    assert.ok(r.errors > 0);
+  }
+  e.store.close();
+
+  const many = env();
+  const [a, b] = [many.put("甲"), many.put("乙")];
+  many.judge(b, a);
+  const chat = fakeChat(many.clock, { themeReply: ({ neighbors }) => ({ themes: [], new_themes: ["一", "二", "三", "四"].map((title) => ({ title, with: [neighbors[0].ref] })), reason: "四件事" }) });
+  await runWorkDrain(many.deps(chat), DRAIN);
+  assert.equal(many.store.project().themes.size, 4, "第 4 个新主题不再被整题拒收");
+  many.store.close();
+});
+
+test("回填报告：首批请求就抛错也如实计调用，没写事件就没有文件路径和可撤销运行", async () => {
+  const { e } = await relatedFive();
+  const bad = fakeChat(e.clock, { failTheme: true });
+  const r = await runThemeBackfill(e.deps(bad), { dryRun: false, home: homeOf(e) });
+  assert.deepEqual([r.calls, r.tokens, r.errors, r.file], [1, 0, 1, null]);
+  assert.equal(existsSync(join(homeOf(e), "runs")), false);
+  assert.match(formatThemeBackfill(r, false), /没有可撤销的运行/);
+  assert.doesNotMatch(formatThemeBackfill(r, false), /逐条结论/);
   e.store.close();
 });

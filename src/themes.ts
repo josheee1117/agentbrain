@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 
 import { promptVersion, type ChatMessage } from "./llm.ts";
 import { KIND_LABEL, relateInput, type MemberBody, type Projection, type Proposition, type Theme } from "./l2.ts";
-import type { PendingAppend, Store } from "./store.ts";
+import { inProjectScope, type PendingAppend, type Store } from "./store.ts";
 import { sanitize } from "./sanitize.ts";
 
 /** 一次调用判几条。主题提示词比关系判定长（每题带候选主题和邻居），批比 RELATE_BATCH 小。 */
@@ -21,7 +21,6 @@ export const THEME_MEMBER_SAMPLE = 5;
 const NEAR_SIM = 0.7;
 const MAX_TITLE_CHARS = 40;
 const MAX_REASON_CHARS = 200;
-const MAX_NEW_THEMES = 3;
 const SUBJECT_BODY_CHARS = 800;
 const NEIGHBOR_BODY_CHARS = 300;
 const MEMBER_TEXT_CHARS = 80;
@@ -40,18 +39,36 @@ export const THEME_PROMPT_VERSION = promptVersion(SYSTEM);
 
 /**
  * 待判主题归属的条目：active、非话题沉淀，已经判过关系（judged.input 等于现在的输入），
- * 且从没判过归属或判过的输入和现在不同。关系的输入变了要先等关系重判，主题读的是完整的关系。
+ * 且从没判过归属、判过的输入和现在不同，或判过之后与它有关的有效关系变了（关系两端都算：新判出的关系、
+ * 模型把相关改成无关、用户 ab relate 改判）。关系的输入变了要先等关系重判，主题读的是完整的关系。
  * `projectId` 只限制主语所在的项目。
  */
 export function themeTodo(proj: Projection, projectId?: string): Proposition[] {
+  const relatedAt = latestRelationSeq(proj);
   return [...proj.props.values()]
     .filter((p) => {
       if (p.state !== "active" || p.topic_run) return false;
       if (projectId !== undefined && p.project_id !== projectId) return false;
       const input = relateInput(p);
-      return p.judged?.input === input && p.themed?.input !== input;
+      if (p.judged?.input !== input) return false;
+      return p.themed?.input !== input || p.themed.seq < (relatedAt.get(p.id) ?? -1);
     })
     .sort((a, b) => a.seq - b.seq);
+}
+
+/** 每个条目作为一端的有效关系里最新的事件 seq（pairs 已按"用户裁决优先、取最新"收敛）。 */
+function latestRelationSeq(proj: Projection): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const r of proj.relations) for (const id of r.ids) out.set(id, Math.max(out.get(id) ?? -1, r.seq));
+  return out;
+}
+
+/**
+ * 后台排空要判的主题：新增或内容变更的条目。关系是 ab relate --backfill（M2）判出的、还没有归属判定的存量，
+ * 留给显式的 ab themes --backfill（M3）：它的 member 事件带运行 id，可抽查、可整次撤销。
+ */
+export function backgroundThemeTodo(proj: Projection): Proposition[] {
+  return themeTodo(proj).filter((p) => !(p.themed === null && p.judged?.run !== undefined));
 }
 
 export interface ThemeNeighbor {
@@ -74,14 +91,14 @@ function visibleTo(theme: Theme, p: Proposition): boolean {
   return theme.project_id === null || theme.project_id === p.project_id;
 }
 
-/** 邻居 = 和本条有非 unrelated / unsure 关系的 active 条目（新的在前）∪ 向量近邻，去重取前若干个；候选主题 = 本条已属的 ∪ 邻居所在的主题。 */
+/** 邻居 = 和本条有非 unrelated / unsure 关系的 active 条目（新的在前）∪ 向量近邻，限本项目加全局，去重取前若干个；候选主题 = 本条已属的 ∪ 邻居所在的主题。 */
 export function buildThemeItem(store: Store, proj: Projection, p: Proposition): ThemeItem {
   const related = proj.relations
     .filter((r) => r.ids.includes(p.id) && r.outcome !== "unrelated" && r.outcome !== "unsure")
     .sort((a, b) => b.seq - a.seq)
     .flatMap((r) => {
       const other = proj.props.get(r.ids[0] === p.id ? r.ids[1] : r.ids[0]);
-      return other?.state === "active" ? [{ prop: other, relation: r.outcome as string }] : [];
+      return other?.state === "active" && inProjectScope(p, other) ? [{ prop: other, relation: r.outcome as string }] : [];
     });
   const near = (store.neighbors(p.id) ?? []).filter((n) => n.similarity >= NEAR_SIM).map((n) => ({ prop: n.prop, relation: null as string | null }));
   const seen = new Set<string>();
@@ -96,7 +113,8 @@ export function buildThemeItem(store: Store, proj: Projection, p: Proposition): 
     }
   }
   const themes = [...current, ...others.slice(0, THEME_CANDIDATES)];
-  const samples = new Map(themes.map((t) => [t.id, t.members.filter((id) => id !== p.id).slice(0, THEME_MEMBER_SAMPLE).map((id) => proj.props.get(id)!)]));
+  const sampleOf = (t: Theme) => t.members.filter((id) => id !== p.id).map((id) => proj.props.get(id)!).filter((m) => inProjectScope(p, m)).slice(0, THEME_MEMBER_SAMPLE);
+  const samples = new Map(themes.map((t) => [t.id, sampleOf(t)]));
   return { prop: p, themes, neighbors, samples };
 }
 
@@ -120,25 +138,38 @@ function themeBlock(item: ThemeItem, t: Theme, ref: string): string[] {
   ];
 }
 
+/** 一道题发给模型的全部内容。 */
+function renderQuestion(item: ThemeItem, n: number): string {
+  const refOf = new Map(item.themes.map((t, k) => [t.id, `t${k + 1}`]));
+  return [
+    `## q${n}`,
+    `N: ${brief(item.prop, SUBJECT_BODY_CHARS)}`,
+    ...(item.themes.length ? ["候选主题:", ...item.themes.flatMap((t, k) => themeBlock(item, t, `t${k + 1}`))] : ["候选主题: 无"]),
+    ...(item.neighbors.length
+      ? ["邻居:", ...item.neighbors.map((nb, k) => {
+        const belongs = nb.prop.themes.flatMap((id) => (refOf.has(id) ? [refOf.get(id)!] : []));
+        return `m${k + 1}: ${brief(nb.prop, NEIGHBOR_BODY_CHARS)}（与 N 的关系：${nb.relation ?? "向量相近"}）${belongs.length ? `（已属：${belongs.join("、")}）` : ""}`;
+      })]
+      : ["邻居: 无"]),
+  ].join("\n");
+}
+
 export function buildThemeMessages(items: ThemeItem[]): ChatMessage[] {
-  const qs = items.map((item, i) => {
-    const refOf = new Map(item.themes.map((t, k) => [t.id, `t${k + 1}`]));
-    return [
-      `## q${i + 1}`,
-      `N: ${brief(item.prop, SUBJECT_BODY_CHARS)}`,
-      ...(item.themes.length ? ["候选主题:", ...item.themes.flatMap((t, k) => themeBlock(item, t, `t${k + 1}`))] : ["候选主题: 无"]),
-      ...(item.neighbors.length
-        ? ["邻居:", ...item.neighbors.map((n, k) => {
-          const belongs = n.prop.themes.flatMap((id) => (refOf.has(id) ? [refOf.get(id)!] : []));
-          return `m${k + 1}: ${brief(n.prop, NEIGHBOR_BODY_CHARS)}（与 N 的关系：${n.relation ?? "向量相近"}）${belongs.length ? `（已属：${belongs.join("、")}）` : ""}`;
-        })]
-        : ["邻居: 无"]),
-    ].join("\n");
-  });
   return [
     { role: "system", content: SYSTEM },
-    { role: "user", content: qs.join("\n\n") },
+    { role: "user", content: items.map((item, i) => renderQuestion(item, i + 1)).join("\n\n") },
   ];
+}
+
+/**
+ * 这一题现在的提示词和模型当时看到的不一样吗（同批里更早的提交开了主题、改了成员或归属）：
+ * 不一样就丢掉旧答案，下一批用最新候选重判；旧答案是对着过期的候选主题和归属答的，不能拿去写。
+ */
+export function themeViewChanged(store: Store, proj: Projection, item: ThemeItem): boolean {
+  const latest = proj.props.get(item.prop.id);
+  if (!latest || latest.state !== "active") return false;
+  const key = (it: ThemeItem) => `${it.themes.map((t) => t.id).join(",")}\n${renderQuestion(it, 1)}`;
+  return key(buildThemeItem(store, proj, latest)) !== key(item);
 }
 
 // ---------- 回复校验 ----------
@@ -163,8 +194,7 @@ function pick<T>(ref: unknown, prefix: string, list: readonly T[]): T | undefine
 }
 
 function parseNewThemes(raw: unknown, item: ThemeItem): NewTheme[] | null {
-  if (raw === undefined) return [];
-  if (!Array.isArray(raw) || raw.length > MAX_NEW_THEMES) return null;
+  if (!Array.isArray(raw)) return null;
   const out: NewTheme[] = [];
   for (const r of raw as { title?: unknown; with?: unknown }[]) {
     const title = typeof r?.title === "string" ? clip(r.title, MAX_TITLE_CHARS) : "";
@@ -222,63 +252,66 @@ function newThemeId(seed: string, taken: ReadonlySet<string>): string {
   }
 }
 
-/**
- * 新开主题前先看有没有现成的：已有主题（含这一次刚规划出的）的成员已经包含要一起入主题的全部邻居，就并进它，不重复新建。
- * 同一批里前一条刚开了主题、后一条的提示词里还看不到它时，靠这一步收拢。多个都满足取 id 最小的，保证确定。
- */
-function existingFor(withIds: readonly string[], p: Proposition, themes: readonly Theme[]): Theme | null {
-  const fits = themes
-    .filter((t) => visibleTo(t, p) && withIds.every((id) => t.members.includes(id)))
-    .sort((a, b) => (a.id < b.id ? -1 : 1));
-  return fits[0] ?? null;
+/** 本题采用的主题：已有的（按 id）加新开的（带标题、范围和一起入主题的邻居）。 */
+interface ThemeChoice {
+  existing: Set<string>;
+  created: { theme: Theme; neighbors: Proposition[] }[];
 }
 
 /**
- * 把一条判定变成要写进 L1 的 member 追加（纯函数，不读不写库）：
- * 本条的应属集合 = 选中的已有主题 ∪ 新开或并入的主题，和当前成员集合做差写 join / leave，
- * 新开主题的邻居写 peer join。差为空时也写一条记号（再确认一个已属主题，或空主题的 leave），带上 input，下次才知道判过。
- * 前置条件由调用方检查：proj 是提交时的最新投影。本条已不 active 返回 null。
+ * 定本题采用哪些主题：模型选的已有主题，加它明确要求新开的每一个。
+ * 模型看过候选仍要求新开，就尊重它；不凭"邻居都在某个旧主题里"替它改主意（同一邻居可以讲两件事）。
+ * 新开主题的范围取本条的范围。
  */
-export function planThemeAppends(proj: Projection, item: ThemeItem, verdict: ThemeVerdict, model: string, run?: string): ThemePlan | null {
-  const p = proj.props.get(item.prop.id);
-  if (!p || p.state !== "active") return null;
+function chooseThemes(proj: Projection, p: Proposition, verdict: ThemeVerdict): ThemeChoice {
+  const existing = new Set(verdict.themes.filter((t) => proj.themes.has(t.id)).map((t) => t.id));
+  const created: ThemeChoice["created"] = [];
+  const taken = new Set(proj.themes.keys());
+  for (const c of verdict.created) {
+    const neighbors = c.with.filter((w) => proj.props.get(w.id)?.state === "active");
+    if (!neighbors.length) continue;
+    const id = newThemeId(`${p.id}|${c.title}`, taken);
+    taken.add(id);
+    created.push({ theme: { id, project_id: p.project_id, title: c.title, members: [p.id, ...neighbors.map((w) => w.id)] }, neighbors });
+  }
+  return { existing, created };
+}
+
+/**
+ * 把本条的应属集合和当前成员集合的差转成 member 事件：join / leave 带主题对象的范围（全局主题的 null 原样保留），
+ * 新开主题的那条 join 带标题，邻居写 peer join。差为空时也写一条记号（再确认一个已属主题，或空主题的 leave），带上 input，下次才知道判过。
+ */
+function memberEvents(proj: Projection, item: ThemeItem, p: Proposition, choice: ThemeChoice, verdict: ThemeVerdict, model: string, run?: string): ThemePlan {
   const input = relateInput(item.prop);
   const body = (b: Pick<MemberBody, "theme" | "op" | "project_id"> & Partial<MemberBody>): MemberBody => ({
     reason: verdict.reason, model, prompt_version: THEME_PROMPT_VERSION, input, ...b, ...(run ? { run } : {}),
   });
   const event = (target: Proposition, b: MemberBody): PendingAppend => ({ kind: "member", project_id: target.project_id, session_id: null, target_id: target.id, body: b });
+  const made = new Map(choice.created.map((c) => [c.theme.id, c.theme]));
+  const scopeOf = (id: string): string | null => (proj.themes.get(id) ?? made.get(id)!).project_id;
 
-  const desired = new Set(verdict.themes.filter((t) => proj.themes.has(t.id)).map((t) => t.id));
-  const planned: Theme[] = [];
-  const titled = new Map<string, string>();
-  const peers: PendingAppend[] = [];
-  for (const c of verdict.created) {
-    const withs = c.with.filter((w) => proj.props.get(w.id)?.state === "active");
-    if (!withs.length) continue;
-    const withIds = withs.map((w) => w.id);
-    const same = existingFor(withIds, p, [...proj.themes.values(), ...planned]);
-    if (same) {
-      desired.add(same.id);
-      continue;
-    }
-    const id = newThemeId(`${p.id}|${c.title}`, new Set([...proj.themes.keys(), ...planned.map((t) => t.id)]));
-    planned.push({ id, project_id: p.project_id, title: c.title, members: [p.id, ...withIds] });
-    titled.set(id, c.title);
-    desired.add(id);
-    for (const w of withs) peers.push(event(w, body({ theme: id, op: "join", project_id: p.project_id, input: relateInput(w), peer: true })));
-  }
-
+  const desired = new Set([...choice.existing, ...made.keys()]);
   const current = new Set(p.themes);
   const joins = [...desired].filter((id) => !current.has(id)).sort();
   const leaves = [...current].filter((id) => !desired.has(id)).sort();
-  const scopeOf = (id: string) => proj.themes.get(id)?.project_id ?? planned.find((t) => t.id === id)?.project_id ?? p.project_id;
   const own: PendingAppend[] = [
-    ...joins.map((id) => event(p, body({ theme: id, op: "join", project_id: scopeOf(id), ...(titled.has(id) ? { title: titled.get(id) } : {}) }))),
+    ...joins.map((id) => event(p, body({ theme: id, op: "join", project_id: scopeOf(id), ...(made.has(id) ? { title: made.get(id)!.title } : {}) }))),
     ...leaves.map((id) => event(p, body({ theme: id, op: "leave", project_id: scopeOf(id) }))),
   ];
   if (!own.length) {
     const [first] = [...desired].sort();
     own.push(first ? event(p, body({ theme: first, op: "join", project_id: scopeOf(first) })) : event(p, body({ theme: "", op: "leave", project_id: p.project_id })));
   }
-  return { appends: [...own, ...peers], created: planned.map((t) => t.id), joined: joins.length + peers.length, left: leaves.length };
+  const peers = choice.created.flatMap((c) => c.neighbors.map((w) => event(w, body({ theme: c.theme.id, op: "join", project_id: c.theme.project_id, input: relateInput(w), peer: true }))));
+  return { appends: [...own, ...peers], created: choice.created.map((c) => c.theme.id), joined: joins.length + peers.length, left: leaves.length };
+}
+
+/**
+ * 把一条判定变成要写进 L1 的 member 追加（纯函数，不读不写库）：定本题采用哪些主题，再和当前成员集合做差。
+ * 前置条件由调用方检查：proj 是提交时的最新投影，且模型看到的候选没有过期（themeViewChanged）。本条已不 active 返回 null。
+ */
+export function planThemeAppends(proj: Projection, item: ThemeItem, verdict: ThemeVerdict, model: string, run?: string): ThemePlan | null {
+  const p = proj.props.get(item.prop.id);
+  if (!p || p.state !== "active") return null;
+  return memberEvents(proj, item, p, chooseThemes(proj, p, verdict), verdict, model, run);
 }

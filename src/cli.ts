@@ -23,7 +23,7 @@ import { GitRefRepoTools, RepoTools, verifyProposition, VERIFY_PROMPT_VERSION } 
 import { allowedTranscript } from "./transcript-file.ts";
 import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
 import { formatSceneBackfill, runSceneBackfill } from "./scene-backfill.ts";
-import { formatThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
+import { formatThemeBackfill, planThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
 import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, formatRecheck, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject } from "./changeverify.ts";
@@ -1542,9 +1542,12 @@ async function cmdThemes(argv: string[]): Promise<void> {
   const limit = values.limit === undefined ? undefined : Number(values.limit);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
   const dryRun = values["dry-run"] === true;
-  const store = open();
+  // 预演只算计划：读快照，不创建、不迁移真实库，也不初始化模型和向量依赖
+  const handle = dryRun ? openReadOnlySnapshot(home(), "ab-themes-ro-") : null;
+  const store = handle?.store ?? open();
   try {
-    const report = await runThemeBackfill(workDeps(store, () => kickIfPending(store)), { project: values.project, limit, dryRun, home: home() });
+    const opts = { project: values.project, limit, dryRun, home: home() };
+    const report = handle ? planThemeBackfill(store, opts) : await runThemeBackfill(workDeps(store, () => kickIfPending(store)), opts);
     if (values.json) {
       const { verdicts, ...summary } = report;
       console.log(JSON.stringify(summary));
@@ -1555,7 +1558,8 @@ async function cmdThemes(argv: string[]): Promise<void> {
   } catch (e) {
     die(e instanceof Error ? e.message : String(e));
   } finally {
-    store.close();
+    if (handle) handle.cleanup();
+    else store.close();
   }
 }
 
@@ -1600,7 +1604,7 @@ function cmdRevert(argv: string[]): void {
   }
 }
 
-/** ab relate：显式解除关系判定误报冲突（--coexist 共存无关 / --refines 补充细化），走既有 relate L1 事件，SCHEMA_VERSION 不变。 */
+/** ab relate：显式解除关系判定误报冲突（--coexist 共存无关 / --refines 补充细化），走既有 relate L1 事件；成功后唤醒后台，两端的主题归属按新关系重判。 */
 async function cmdRelate(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -1651,6 +1655,7 @@ async function cmdRelate(argv: string[]): Promise<void> {
         ? `已标记 [${short(a.id)}] 补充了 [${short(b.id)}]（冲突已解除）：${reason}`
         : `已标记 [${short(a.id)}] 与 [${short(b.id)}] 互补共存（冲突已解除）：${reason}`,
     );
+    kickAfterWrite(store); // 关系变了，两端的主题归属要重判
   } finally {
     store.close();
   }

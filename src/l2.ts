@@ -337,8 +337,8 @@ export interface Proposition {
   /** 条目指纹：当前有效内容、状态和注入资格的规范化哈希（§5.7）。sha256 十六进制前 16 位。 */
   fp: string;
   /** 第 2 层关系判定最后一次以本条为主语的记录：input 是该事件记下的 relateInput，旧事件没记时为 null。
-   *  整个字段为 null 表示第 2 层从没以本条为主语判过。 */
-  judged: { input: string | null; seq: number } | null;
+   *  整个字段为 null 表示第 2 层从没以本条为主语判过。run = 那条 relate 事件带的运行 id（ab relate --backfill 判的才有）。 */
+  judged: { input: string | null; seq: number; run?: string } | null;
   /** 本条当前所属的主题 id（只算 active 的本条，按 id 排序）。 */
   themes: string[];
   /** 主题归属最后一次以本条为主语的判定：input 是当时的 relateInput，输入变了才重判（同 judged）。顺带写的 peer 事件不算。null = 没判过。 */
@@ -561,6 +561,44 @@ export function modelDuplicateIds(
   return out;
 }
 
+/** 主题成员关系的原始状态：join 加、leave 删，按 seq；条目是否 active 要等状态定下来再看。 */
+interface MemberState {
+  joined: Map<string, Set<string>>;
+  themeMeta: Map<string, { project_id: string | null; title: string }>;
+}
+
+/**
+ * 应用一条 member 事件（B1）：只有"带标题的创建 join"能建立主题。
+ * 引用不存在主题的事件（它的创建 join 被 ab revert 撤销了）整条不认：不凭空建出无标题主题，也不把本条记成已判，本条回到待判。
+ */
+function applyMemberEvent(state: MemberState, target: Proposition, seq: number, b: MemberBody): void {
+  const known = state.themeMeta.has(b.theme);
+  if (b.theme !== "" && !known && !(b.op === "join" && b.title)) return;
+  // peer（邻居跟着入主题）不代表本条自己判过归属，只有本条作主语的判定才更新 themed
+  if (b.peer !== true && typeof b.input === "string" && (target.themed?.seq ?? -1) < seq) target.themed = { input: b.input, seq };
+  // 空主题 id 只是"判过、不属于任何主题"的记号
+  if (b.theme === "") return;
+  if (!known) state.themeMeta.set(b.theme, { project_id: b.project_id, title: b.title! });
+  const set = state.joined.get(target.id) ?? new Set<string>();
+  if (b.op === "join") set.add(b.theme);
+  else set.delete(b.theme);
+  state.joined.set(target.id, set);
+}
+
+/** 从最终状态生成双向成员列表：只算 active 的条目，归档、替代、合并、过期的自动不在，恢复后自动回来，不靠 leave 事件。 */
+function memberLists(props: Map<string, Proposition>, state: MemberState): Map<string, Theme> {
+  const themes = new Map<string, Theme>();
+  for (const [id, meta] of state.themeMeta) themes.set(id, { id, ...meta, members: [] });
+  for (const [entry, set] of state.joined) {
+    const p = props.get(entry)!;
+    if (p.state !== "active") continue;
+    p.themes = [...set].sort();
+    for (const id of p.themes) themes.get(id)!.members.push(entry);
+  }
+  for (const t of themes.values()) t.members.sort();
+  return themes;
+}
+
 /** 确定性投影：同一事件序列必然产生同一结果；不调用任何外部状态。 */
 export function fold(rows: EventRow[]): Projection {
   const props = new Map<string, Proposition>();
@@ -584,9 +622,7 @@ export function fold(rows: EventRow[]): Projection {
   /** 代码核验自动转正的条目：关系定下来之后再查争议，有争议的撤回转正（核验事实 code_evidence 照常留着）。 */
   const codeConfirmed = new Map<string, true>();
   const revertedRuns = revertedRunsOf(rows);
-  /** 主题成员关系的原始状态：join 加、leave 删，按 seq；条目是否 active 要等状态定下来再看。 */
-  const joined = new Map<string, Set<string>>();
-  const themeMeta = new Map<string, { project_id: string | null; title: string }>();
+  const members: MemberState = { joined: new Map(), themeMeta: new Map() };
   for (const r of rows) {
     if (r.kind === "purge") continue;
     if (!KNOWN_KINDS.has(r.kind)) {
@@ -771,7 +807,7 @@ export function fold(rows: EventRow[]): Projection {
       const b = JSON.parse(r.body) as RelateBody;
       const byUser = b.model === "user";
       // judged 只记模型判过：用户的 ab relate 没有 input，不能让主语被当成"判过且内容变了"
-      if (!byUser && (target.judged?.seq ?? -1) < r.seq) target.judged = { input: typeof b.input === "string" ? b.input : null, seq: r.seq };
+      if (!byUser && (target.judged?.seq ?? -1) < r.seq) target.judged = { input: typeof b.input === "string" ? b.input : null, seq: r.seq, ...(typeof b.run === "string" ? { run: b.run } : {}) };
       // 第 2 层判出了确定关系才解除"关系未判定"；unsure 照旧，之后只有用户能解除
       if (b.outcome !== "unsure") target.unreconciled = false;
       // 时间演进替代：补充第 2 层判出的 supersedes，由后续统一替代循环标记 superseded_draft 或 pending_corrections；
@@ -785,18 +821,7 @@ export function fold(rows: EventRow[]): Projection {
       continue;
     }
     if (r.kind === "member") {
-      const b = JSON.parse(r.body) as MemberBody;
-      // peer（邻居跟着入主题）不代表本条自己判过归属，只有本条作主语的判定才更新 themed
-      if (b.peer !== true && typeof b.input === "string" && (target.themed?.seq ?? -1) < r.seq) target.themed = { input: b.input, seq: r.seq };
-      // 空主题 id 只是"判过、不属于任何主题"的记号
-      if (b.theme === "") continue;
-      const meta = themeMeta.get(b.theme);
-      if (!meta) themeMeta.set(b.theme, { project_id: b.project_id, title: b.title ?? "" });
-      else if (!meta.title && b.title) meta.title = b.title;
-      const set = joined.get(target.id) ?? new Set<string>();
-      if (b.op === "join") set.add(b.theme);
-      else set.delete(b.theme);
-      joined.set(target.id, set);
+      applyMemberEvent(members, target, r.seq, JSON.parse(r.body) as MemberBody);
       continue;
     }
     // 走到这里的只剩 archive 和 reactivate；其他种类上面都已处理或计入 unknown
@@ -879,16 +904,7 @@ export function fold(rows: EventRow[]): Projection {
     b.conflicts.push(a.id);
     conflict_pairs.push({ ids: rel.ids, ts: rel.ts });
   }
-  // 成员只算 active 的条目：归档、替代、合并、过期的自动不在，恢复后自动回来，不靠 leave 事件
-  const themes = new Map<string, Theme>();
-  for (const [id, meta] of themeMeta) themes.set(id, { id, ...meta, members: [] });
-  for (const [entry, set] of joined) {
-    const p = props.get(entry)!;
-    if (p.state !== "active") continue;
-    p.themes = [...set].sort();
-    for (const id of p.themes) themes.get(id)!.members.push(entry);
-  }
-  for (const t of themes.values()) t.members.sort();
+  const themes = memberLists(props, members);
   // 指纹最后算：pending_corrections、superseded_by、superseded_draft、conflicts 都是上面几轮才定下来的
   for (const p of props.values()) p.fp = fingerprint(p);
   return { props, themes, relations, conflict_pairs, orphans, detail_ignored, unknown, reverted, ephemeral, purged };

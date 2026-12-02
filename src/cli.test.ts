@@ -9,6 +9,7 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { SCHEMA_VERSION } from "./store.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-cli-")));
 const home = join(dir, "store");
@@ -1020,7 +1021,7 @@ for (const prompt of ["/plan 做方案", "  /help"]) test(`recall --hook 会话�
   try {
     assert.equal(db.prepare("SELECT count(*) AS n FROM recall_runs").get()?.n, 0, "斜杠命令不记录召回");
     assert.equal(db.prepare("SELECT count(*) AS n FROM inject_log WHERE path='recall'").get()?.n, 0, "斜杠命令不标记偏好已交付");
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 1);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, SCHEMA_VERSION);
   } finally { db.close(); }
 });
 
@@ -1172,7 +1173,7 @@ test("recall --hook 会话状态：三处环境坐标与 brief 日志对齐，st
   const db = new DatabaseSync(join(own, "store.db"));
   try {
     assert.equal(db.prepare("SELECT transcript FROM recall_runs ORDER BY id DESC LIMIT 1").get()?.transcript, realpathSync(join(transcriptDir, `2026-01-01T00-00-00-000Z_${SESSION}.jsonl`)));
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 1);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, SCHEMA_VERSION);
   } finally { db.close(); }
 });
 

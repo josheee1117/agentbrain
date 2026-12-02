@@ -8,7 +8,7 @@ import { spawnSync, execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
-import { Store } from "./store.ts";
+import { Store, SCHEMA_VERSION } from "./store.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-output-")));
 const home = join(dir, "store");
@@ -112,7 +112,7 @@ test("ab status：真实命令打印代码提交号、库版本、备份三行",
   const head = execFileSync("git", ["-C", import.meta.dirname, "rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim();
   assert.match(out.split("\n")[0], /^要处理（\d+ 项）:$/);
   assert.match(out, new RegExp(`^代码: ${head}(（\\S+）)?，(有 \\d+ 个文件没提交|没有未提交改动)  \\S+$`, "m"));
-  assert.match(out, /^库: 版本 1（代码支持 1）；事件 \d+ 条；不认识的事件 0 条$/m);
+  assert.match(out, new RegExp(`^库: 版本 ${SCHEMA_VERSION}（代码支持 ${SCHEMA_VERSION}）；事件 \\d+ 条；不认识的事件 0 条$`, "m"));
   assert.match(out, /^备份: 还没有/m);
   assert.equal(ab(["backup"]).code, 0);
   assert.match(ab(["status"]).out, /^备份: 最近一次 \S+（不到 1 小时前），共 1 份  \S+ab-backup-\S+\.db$/m);

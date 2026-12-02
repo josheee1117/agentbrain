@@ -19,8 +19,15 @@ import { fold, checkDetailBody, checkRememberBody, checkTagBody, type DetailBody
 /**
  * 库版本号（§12.6.1），存在 store.db 的 PRAGMA user_version。新增事件种类、表或列必须加一。
  * 库比代码新时这个连接只读。版本 1：events.actor / events.machine / capture_windows.error_detail。
+ * 版本 2：新增 member 事件（知识层 B1 主题成员）。没有表或列变化，只靠版本号让旧版二进制对这种库只读，
+ * 旧版不认 member，却能 revert、tag 带 run 的事件，会把新库改坏。
  */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
+
+/** 本项目加全局：subject 能看到 other 吗。向量近邻、主题的关系邻居和样本共用这条范围规则。 */
+export function inProjectScope(subject: Pick<Proposition, "project_id">, other: Pick<Proposition, "project_id">): boolean {
+  return other.project_id === null || other.project_id === subject.project_id;
+}
 
 /** 权限不对就改（§12.6.5）；文件不存在或改不动时不报错。 */
 export function tighten(path: string, mode: number): void {
@@ -838,7 +845,7 @@ export class Store {
     return rows.flatMap((r) => {
       const n = props.get(r.id);
       if (!n || n.id === id || !searchable(n)) return [];
-      if (n.project_id !== null && n.project_id !== p.project_id) return [];
+      if (!inProjectScope(p, n)) return [];
       if (r.text_hash !== textHash(vectorText(n))) return [];
       const similarity = cosine(query, fromBlob(r.vec));
       return similarity >= VEC_MIN_SIM ? [{ prop: n, similarity }] : [];

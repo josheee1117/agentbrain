@@ -110,7 +110,7 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     step stale-guard node --test src/stale-guard.test.ts src/codeverify.test.ts
     # A4：后台关系判定排空。单测用假模型与可控时钟；末尾一个用例真跑 ab 子进程（隔离 AB_HOME/HOME，假模型服务）：手工 ab remember 拉起 ab work --drain，批量命令不拉
     step work-drain node --test src/work-drain.test.ts
-    # B1：主题与成员。themes.test.ts 用假模型和可控时钟覆盖投影、排空循环里的位置、批量命令、邮箱 5 条两种写入顺序；
+    # B1：主题与成员。themes.test.ts 用假模型和可控时钟覆盖投影、排空循环里的位置、批量命令、邮箱 5 条写完再排空与每写一条就排空（120 种顺序）；
     # themes-cli.test.ts 真跑 ab 子进程（隔离 AB_HOME/HOME，本机假模型和 embedding 服务）：relate --backfill → themes --backfill → ab get 主题与条目 → ab revert
     step themes node --test src/themes.test.ts src/themes-cli.test.ts
     step change-prescreen node --test src/changeverify.test.ts src/registry.test.ts
@@ -761,7 +761,7 @@ import('$ROOT/src/store.ts').then(({ Store }) => {
 });"
     # 不是终端（脚本、agent）时只打印范围、不执行，内容还在
     step cli-purge-refused bash -c "$A purge --session claude:verify-purge-sess < /dev/null > '$EV/cli-purge-refused.out' 2>&1; [ \$? = 1 ] && grep -qF '没有执行：清除只能由人在终端里发起' '$EV/cli-purge-refused.out' && $A search ADMINPURGE | grep -qF ADMINPURGE"
-    step cli-admin-status bash -c "$A status > '$EV/cli-admin-status.out' 2>&1 && grep -q '^要处理' '$EV/cli-admin-status.out' && grep -q '^代码: ' '$EV/cli-admin-status.out' && grep -q '^库: 版本 1（代码支持 1）；事件 [0-9]* 条；不认识的事件 0 条' '$EV/cli-admin-status.out' && grep -q '^备份: 最近一次 ' '$EV/cli-admin-status.out' && grep -q '^失败窗口: ' '$EV/cli-admin-status.out'"
+    step cli-admin-status bash -c "$A status > '$EV/cli-admin-status.out' 2>&1 && grep -q '^要处理' '$EV/cli-admin-status.out' && grep -q '^代码: ' '$EV/cli-admin-status.out' && grep -q '^库: 版本 2（代码支持 2）；事件 [0-9]* 条；不认识的事件 0 条' '$EV/cli-admin-status.out' && grep -q '^备份: 最近一次 ' '$EV/cli-admin-status.out' && grep -q '^失败窗口: ' '$EV/cli-admin-status.out'"
     step cli-admin-perms bash -c "[ \"\$(stat -f %Lp '$ADM')\" = 700 ] && [ \"\$(stat -f %Lp '$ADM/store.db')\" = 600 ] && [ \"\$(stat -f %Lp '$ADM/index.db')\" = 600 ] && [ \"\$(stat -f %Lp '$ADM/backups')\" = 700 ] && [ \"\$(stat -f %Lp '$BK')\" = 600 ]"
     # 参数写错只给该子命令的用法
     step cli-usage-scoped bash -c "$A remember --confirmed 位置参数 > '$EV/cli-usage.out' 2>&1; grep -q '^  ab remember --kind' '$EV/cli-usage.out' && ! grep -q 'ab curate' '$EV/cli-usage.out'"

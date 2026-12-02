@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Store } from "./store.ts";
+import { Store, SCHEMA_VERSION } from "./store.ts";
 import { statusReport, type StatusContext } from "./status.ts";
 import { resolveProject } from "./registry.ts";
 import * as intake from "./intake.ts";
@@ -237,7 +237,7 @@ test("agy status/doctor 真实 CLI 四根输出相同，实例插件只影响本
   assert.deepEqual(JSON.parse(cli("status", "--line")), { review: 0, work_failed: 0 });
   assert.deepEqual(intake.sessions(f.store.workDb), []);
   assert.equal(f.store.eventCount(), 0);
-  assert.equal(f.store.schema.version, 1);
+  assert.equal(f.store.schema.version, SCHEMA_VERSION);
   assert.deepEqual(paths.map((path) => readFileSync(path)), before);
   console.log(rootLines(status).join("\n"));
 });

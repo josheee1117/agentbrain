@@ -14,7 +14,7 @@ import { checkAlternatives, checkBodyField, checkRememberBody, pairKey, parseAnc
 import { VEC_MIN_SIM, vectorTextOf, type Store, type Embedder, type PendingAppend } from "./store.ts";
 import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody, SourcePointer, TopicProvenance, VerifyBody } from "./l2.ts";
 import { applyVerdicts, buildRelateMessages, confirmCostly, isCostly, modelRelatedAmong, parseRelate, settleQuestion, type RelateItem, type RelateOutcome, type RelateVerdict } from "./relate.ts";
-import { THEME_BATCH, buildThemeItem, buildThemeMessages, parseThemes, planThemeAppends, themeTodo, type ThemeItem } from "./themes.ts";
+import { THEME_BATCH, backgroundThemeTodo, buildThemeItem, buildThemeMessages, parseThemes, planThemeAppends, themeViewChanged, type ThemeItem } from "./themes.ts";
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
 import { addHits, sanitize, secretKinds } from "./sanitize.ts";
 import { lexTokens } from "./lexical.ts";
@@ -1046,7 +1046,7 @@ const emptyAdmission = (): Admission => ({ appends: [], keys: [], legacyKeys: []
  * 写库事务里确认租约还在自己手里（顺便续期）。租约过期被别人接管（如 ab work --undo、另一个 ab work）后，
  * 暂停后恢复的旧进程不能再往库里写：抛错回滚整个窗口的写入。
  */
-function holdsLease(tx: DatabaseSync, holder: string, now: Date): void {
+export function holdsLease(tx: DatabaseSync, holder: string, now: Date): void {
   if (!intake.renewLease(tx, holder, now)) throw new LeaseLostError("工作租约已被接管，本窗口不写库");
 }
 
@@ -1378,13 +1378,14 @@ interface RelatePassResult {
 type RelateChat = { chat: Chat; model: string };
 type RelateVerdicts = ReturnType<typeof parseRelate>;
 
-const LEASE_LOST_TEXT = "工作租约已被别的进程接管，这一轮停止判定，不写库";
+export const LEASE_LOST_TEXT = "工作租约已被别的进程接管，这一轮停止判定，不写库";
 
 /**
  * 向量一批批算到没有积压。syncVectors 单次最多 200 条，没算向量的新条目 relateTodo 会跳过：
  * 只算一批就去判，会把"没轮到"误当成"没有待判"。没排空前返回 capped / errored，调用方不能推进已处理水位。
+ * 出错和没进展的原因交给 onProblem 记；ab themes --backfill 也复用这一步。
  */
-async function syncVectorsToEnd(deps: WorkDeps, embedder: Embedder, report: WorkReport, holder: string, deadline?: Date): Promise<"ready" | "capped" | "errored"> {
+export async function syncVectorsToEnd(deps: Pick<WorkDeps, "store" | "now">, embedder: Embedder, holder: string, onProblem: (text: string) => void, deadline?: Date): Promise<"ready" | "capped" | "errored"> {
   for (;;) {
     let sync;
     let failure: unknown = null;
@@ -1396,14 +1397,12 @@ async function syncVectorsToEnd(deps: WorkDeps, embedder: Embedder, report: Work
     // 失租优先于向量失败：向量请求期间被接管，旧进程不能带着普通错误继续去做巡检维护
     if (!intake.renewLease(deps.store.workDb, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
     if (!sync) {
-      report.relate.errors++;
-      problem(report, "关系判定", `向量没更新，这一轮没判: ${failureDetail(failure)}`);
+      onProblem(`向量没更新，这一轮没判: ${failureDetail(failure)}`);
       return "errored";
     }
     if (sync.pending === 0) return "ready";
     if (sync.embedded === 0) {
-      report.relate.errors++;
-      problem(report, "关系判定", `向量没有进展，还有 ${sync.pending} 条没算，这一轮没判`);
+      onProblem(`向量没有进展，还有 ${sync.pending} 条没算，这一轮没判`);
       return "errored";
     }
     if (deadline && deps.now() >= deadline) return "capped";
@@ -1542,7 +1541,10 @@ async function relatePass(deps: WorkDeps, report: WorkReport, holder: string, de
     problem(report, "关系判定", "error" in chat ? `模型不可用: ${chat.message}` : "向量服务不可用，没法找近邻");
     return { judged: 0, errored: true, capped: false };
   }
-  const vectors = await syncVectorsToEnd(deps, embedder, report, holder, deadline);
+  const vectors = await syncVectorsToEnd(deps, embedder, holder, (text) => {
+    report.relate.errors++;
+    problem(report, "关系判定", text);
+  }, deadline);
   if (vectors !== "ready") return { judged: 0, errored: vectors === "errored", capped: vectors === "capped" };
 
   const todo = relateTodo(deps.store);
@@ -1592,10 +1594,14 @@ async function judgeThemeBatch(deps: WorkDeps, chat: RelateChat, report: WorkRep
   return { verdicts: verdicts!, model };
 }
 
-/** 一批的结论逐条落库；每条提交时在事务里复核租约，被接管就抛 LeaseLostError。errored 表示有条没拿到结论。 */
-function commitThemeBatch(deps: WorkDeps, report: WorkReport, holder: string, items: ThemeItem[], judged: { verdicts: ThemeVerdicts; model: string }): { judged: number; errored: boolean } {
+/**
+ * 一批的结论逐条落库；每条提交时在事务里复核租约，被接管就抛 LeaseLostError。errored 表示有条没拿到结论。
+ * 同一批里更早的提交改了这条主语看得到的主题或归属（提示词里没有刚开的主题）：旧答案作废，条目放进 deferred，下一批用最新候选重判。
+ */
+function commitThemeBatch(deps: WorkDeps, report: WorkReport, holder: string, items: ThemeItem[], judged: { verdicts: ThemeVerdicts; model: string }): { judged: number; errored: boolean; deferred: string[] } {
   let count = 0;
   let errored = false;
+  const deferred: string[] = [];
   items.forEach((item, k) => {
     const verdict = judged.verdicts[k];
     if (!verdict) {
@@ -1604,8 +1610,12 @@ function commitThemeBatch(deps: WorkDeps, report: WorkReport, holder: string, it
       problem(report, "主题归属", `[${item.prop.id.slice(0, 8)}] 模型的回复里没有这一条的合格结论`);
       return;
     }
-    // 同一批里前面的结论可能已经开了主题、改了成员：以提交时的投影为准
-    const plan = planThemeAppends(deps.store.project(), item, verdict, judged.model);
+    const proj = deps.store.project();
+    if (themeViewChanged(deps.store, proj, item)) {
+      deferred.push(item.prop.id);
+      return;
+    }
+    const plan = planThemeAppends(proj, item, verdict, judged.model);
     if (!plan) return;
     deps.store.commit(plan.appends, (tx) => holdsLease(tx, holder, deps.now()));
     count++;
@@ -1614,12 +1624,13 @@ function commitThemeBatch(deps: WorkDeps, report: WorkReport, holder: string, it
     report.theme.joined += plan.joined;
     report.theme.left += plan.left;
   });
-  return { judged: count, errored };
+  return { judged: count, errored, deferred };
 }
 
 /**
- * 主题归属判定（B1，设计 §5.7"主题与成员"）：关系判定之后，同一租约里给已判过关系的条目归主题。
- * 每批现读待判和上下文，前一批开的主题后一批看得到；同一批里看不到的靠 planThemeAppends 并进已开的主题。
+ * 主题归属判定（B1，设计 §5.7"主题与成员"）：关系判定之后，同一租约里给新增或内容变更、已判过关系的条目归主题。
+ * 每批现读待判和上下文，前一批开的主题后一批看得到；同一批里看不到的靠 commitThemeBatch 作废旧答案、下一批重判。
+ * ab relate --backfill 判出的存量不在这里判（backgroundThemeTodo），留给 ab themes --backfill。
  */
 async function themePass(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): Promise<RelatePassResult> {
   const { chat } = deps;
@@ -1636,7 +1647,7 @@ async function themePass(deps: WorkDeps, report: WorkReport, holder: string, dea
       break;
     }
     const proj = deps.store.project();
-    const batch = themeTodo(proj).filter((p) => !attempted.has(p.id)).slice(0, THEME_BATCH);
+    const batch = backgroundThemeTodo(proj).filter((p) => !attempted.has(p.id)).slice(0, THEME_BATCH);
     if (!batch.length) break;
     batch.forEach((p) => attempted.add(p.id));
     const items = batch.map((p) => buildThemeItem(deps.store, proj, p));
@@ -1646,6 +1657,7 @@ async function themePass(deps: WorkDeps, report: WorkReport, holder: string, dea
       break;
     }
     const committed = commitThemeBatch(deps, report, holder, items, judged);
+    committed.deferred.forEach((id) => attempted.delete(id));
     result.judged += committed.judged;
     if (committed.errored) result.errored = true;
   }

@@ -5,7 +5,7 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { Store } from "./store.ts";
 import type { RememberBody } from "./l2.ts";
 import { ENV, FIX, MAIL, matterVector, modelReply } from "./theme-fixtures.ts";
+import { themeTodo } from "./themes.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-themes-e2e-")));
 const abHome = join(dir, "store");
@@ -48,9 +49,9 @@ after(() => server.close());
 
 const CLI = join(import.meta.dirname, "cli.ts");
 const ENVIRON = { ...process.env, AB_HOME: abHome, AB_REGISTRY: repos, HOME: fakeHome, PATH: `${bin}:${process.env.PATH}` };
-function ab(args: string[]): Promise<{ out: string; err: string; code: number }> {
+function ab(args: string[], env: NodeJS.ProcessEnv = ENVIRON): Promise<{ out: string; err: string; code: number }> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [CLI, ...args], { cwd: repo, env: ENVIRON });
+    const child = spawn(process.execPath, [CLI, ...args], { cwd: repo, env });
     let out = "";
     let err = "";
     child.stdout.on("data", (d) => (out += d));
@@ -130,4 +131,25 @@ test("端到端：ab themes 的参数校验", async () => {
   const noProject = await ab(["themes", "--backfill", "--project", "nope", "--dry-run"]);
   assert.notEqual(noProject.code, 0);
   assert.match(noProject.err, /库里没有项目 nope/);
+});
+
+test("端到端：空目录 ab themes --backfill --dry-run 不建任何文件", async () => {
+  const empty = join(dir, "empty-store");
+  mkdirSync(empty);
+  const r = await ab(["themes", "--backfill", "--dry-run", "--json"], { ...ENVIRON, AB_HOME: empty });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual([JSON.parse(r.out).pending, JSON.parse(r.out).calls], [0, 0]);
+  assert.deepEqual(readdirSync(empty), [], "预演没有创建库文件");
+});
+
+test("端到端：用户 ab relate 改判后，两端回到主题待判，并走已有唤醒入口记下请求", async () => {
+  const run = await ab(["themes", "--backfill", "--json"]); // 上一条已撤销，存量重新判
+  assert.equal(run.code, 0, run.err);
+  assert.equal(peek((s) => themeTodo(s.project()).length), 0);
+  const [a, b] = peek((s) => [...s.project().props.values()].filter((p) => p.text.includes("biz_mail")).slice(0, 2).map((p) => p.id.slice(0, 8)));
+  const before = peek((s) => Number(s.workDb.prepare("SELECT COALESCE(MAX(seq),0) AS n FROM events").get()!.n));
+  const rel = await ab(["relate", a, b, "--coexist"]);
+  assert.equal(rel.code, 0, rel.err);
+  const requested = peek((s) => Number(s.workDb.prepare("SELECT value FROM work_meta WHERE key='work_requested_seq'").get()?.value ?? 0));
+  assert.ok(requested > before, "ab relate 记了后台请求标记");
 });

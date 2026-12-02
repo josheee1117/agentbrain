@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Store, type Embedder } from "./store.ts";
+import { Store, type Embedder, SCHEMA_VERSION } from "./store.ts";
 import type { RememberBody } from "./l2.ts";
 import { buildViewData, graphLayout, pca2, renderHtml } from "./view.ts";
 import { logInjections } from "./telemetry.ts";
@@ -125,7 +125,7 @@ test("§12.6.8：看板数据带操作者、确认与写入两行、运行状况
   assert.match(get(c).written, /^alice@mac-a · 后台抽取，来自 claude 会话 s2 · /);
 
   assert.deepEqual(v.ops.code, { commit: "abc1234", branch: "feature-x", dirty: 1 });
-  assert.deepEqual(v.ops.schema, { version: 1, supported: 1, readOnly: false });
+  assert.deepEqual(v.ops.schema, { version: SCHEMA_VERSION, supported: SCHEMA_VERSION, readOnly: false });
   assert.equal(v.ops.events, 4);
   assert.equal(v.ops.unknown, 1);
   assert.equal(v.ops.backup!.count, 1);

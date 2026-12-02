@@ -33,8 +33,8 @@ function runCli(abHome: string, ...args: string[]) {
   });
 }
 
-test("SCENES 扩展支持 test 阶段，且 SCHEMA_VERSION 保持 1 不变", () => {
-  assert.equal(SCHEMA_VERSION, 1);
+test("SCENES 扩展支持 test 阶段；这一单没有新增事件种类，SCHEMA_VERSION 不由它改动", () => {
+  assert.equal(SCHEMA_VERSION, 2);
   assert.ok(SCENES.includes("test"));
   const s = new Store(":memory:", ":memory:");
   try {
@@ -56,7 +56,7 @@ test("SCENES 扩展支持 test 阶段，且 SCHEMA_VERSION 保持 1 不变", () 
   }
 });
 
-test("Truth Maintenance：ab relate --coexist / --refines 解除误报冲突且保留关联，不升库版本", () => {
+test("Truth Maintenance：ab relate --coexist / --refines 解除误报冲突且保留关联，不再升库版本", () => {
   const abHome = join(dir, "relate-home");
   mkdirSync(abHome, { recursive: true });
   const s = new Store(join(abHome, "store.db"), join(abHome, "index.db"));
@@ -90,7 +90,7 @@ test("Truth Maintenance：ab relate --coexist / --refines 解除误报冲突且�
 
   const check = new Store(join(abHome, "store.db"), join(abHome, "index.db"));
   try {
-    assert.equal(check.schema.version, 1);
+    assert.equal(check.schema.version, SCHEMA_VERSION, "ab relate 不新增事件种类，库版本就是当前版本");
     assert.equal(check.project().conflict_pairs.length, 0);
   } finally {
     check.close();
