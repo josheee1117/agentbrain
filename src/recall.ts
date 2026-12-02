@@ -2,7 +2,7 @@
 import type { Embedder, Store } from "./store.ts";
 import type { Proposition } from "./l2.ts";
 import { indexText } from "./store.ts";
-import { isConfirmedCorrection, RECALL_KINDS, recallable } from "./visibility.ts";
+import { isConfirmedCorrection, modelDuplicatesOfConfirmed, RECALL_KINDS, recallable } from "./visibility.ts";
 import { resolveProject } from "./registry.ts";
 import { CITE_CHECK_BUDGET_MS, citationsStale } from "./citecheck.ts";
 import { disputed, KIND_LABEL, short, stalePrefix } from "./present.ts";
@@ -69,7 +69,8 @@ export async function recall(
   const inScope = (p: Proposition) => (p.project_id === null ? (worker ? p.for_workers : true) : !!here && p.project_id === projectId);
   // 资格过滤在打分、截取之前做完（坑 43150a18）：不合格的条目不能占候选位
   const active = [...props.values()].filter((p) => p.state === "active");
-  const eligible = active.filter((p) => inScope(p) && recallable(p, worker));
+  const modelDuplicates = modelDuplicatesOfConfirmed(store.project());
+  const eligible = active.filter((p) => inScope(p) && recallable(p, worker, modelDuplicates));
   if (!eligible.length) return "";
   const lex = new LexIndex(active.map((p) => ({ id: p.id, text: indexText(p) })));
   const qTokens = lexTokens(text);
@@ -221,8 +222,10 @@ export function conditionalTriggerHint(
   const inScope = (p: Proposition) =>
     p.project_id === null ? (worker ? p.for_workers : true) : !!here && projectId !== null && p.project_id === projectId;
 
-  const candidates = [...store.project().props.values()].filter(
-    (p) => p.state === "active" && !exclude.has(p.id) && inScope(p) && (p.confirmed || recallable(p, worker)),
+  const proj = store.project();
+  const modelDuplicates = modelDuplicatesOfConfirmed(proj);
+  const candidates = [...proj.props.values()].filter(
+    (p) => p.state === "active" && !exclude.has(p.id) && inScope(p) && (p.confirmed || recallable(p, worker, modelDuplicates)),
   );
   if (!candidates.length) return { block: "", ids: [] };
 

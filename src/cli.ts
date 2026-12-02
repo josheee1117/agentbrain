@@ -888,7 +888,7 @@ function cmdGet(argv: string[]): void {
         if (r.outcome !== "duplicate" || !r.ids.includes(p.id)) return [];
         const other = store.project().props.get(r.ids[0] === p.id ? r.ids[1] : r.ids[0])!;
         if (other.state !== "active" || p.state !== "active" || !(p.confirmed || other.confirmed)) return [];
-        return [`疑似重复 [${short(other.id)}]（关系判定）: ${other.text}（确属重复就 ab archive 多余的那条；不是重复用 ab relate ${short(p.id)} ${short(other.id)} --coexist）`];
+        return [`疑似重复 [${short(other.id)}]（关系判定）: ${other.text}（确属重复就 ab archive ${short(p.id)} 或 ab archive ${short(other.id)}（归档多余的那条）；不是重复用 ab relate ${short(p.id)} ${short(other.id)} --coexist）`];
       }),
       `来源: ${p.source.summary}（${p.source.host ?? "命令行"}）${p.source.transcript ? "" : "（没有可展开的对话记录）"}${p.source.relayed_by ? `（经 ${p.source.relayed_by.host} 主会话转记）` : ""}  记录于 ${p.ts.slice(0, 10)}`,
     ].filter(Boolean);

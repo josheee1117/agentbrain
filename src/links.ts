@@ -6,7 +6,7 @@
  */
 import type { Proposition, Relation } from "./l2.ts";
 
-export type LinkType = "refines" | "refined_by" | "merged_into" | "merged_from" | "supersedes" | "corrected_by" | "conflicts";
+export type LinkType = "refines" | "refined_by" | "merged_into" | "merged_from" | "supersedes" | "supersedes_pending" | "corrected_by" | "conflicts";
 
 export interface Link {
   type: LinkType;
@@ -14,7 +14,7 @@ export interface Link {
 }
 
 /** 关联的显示顺序：先本条指出去的，再别人指向本条的。 */
-const ORDER: LinkType[] = ["merged_into", "supersedes", "refines", "conflicts", "corrected_by", "refined_by", "merged_from"];
+const ORDER: LinkType[] = ["merged_into", "supersedes", "supersedes_pending", "refines", "conflicts", "corrected_by", "refined_by", "merged_from"];
 
 /** 一次算出全库每条记忆的双向关联（按 id 去重，同一对只保留一种关系，优先级见 ORDER）。 */
 export function linkIndex(props: ReadonlyMap<string, Proposition>, relations: readonly Relation[]): Map<string, Link[]> {
@@ -39,8 +39,11 @@ export function linkIndex(props: ReadonlyMap<string, Proposition>, relations: re
       add(p.merged_into, "merged_from", p.id);
     }
     if (p.supersedes) {
-      add(p.id, "supersedes", p.supersedes);
-      add(p.supersedes, "corrected_by", p.id);
+      // 替代只有真正生效（目标被本条替代）才算纠正；待确认纠正、模型建议的替代都还没生效
+      if (props.get(p.supersedes)?.superseded_by === p.id) {
+        add(p.id, "supersedes", p.supersedes);
+        add(p.supersedes, "corrected_by", p.id);
+      } else add(p.id, "supersedes_pending", p.supersedes);
     }
     for (const id of p.conflicts) add(p.id, "conflicts", id);
   }
@@ -65,6 +68,7 @@ export function linkSummary(links: Link[], props: ReadonlyMap<string, Propositio
       case "merged_into": return `已并入 ${ref}`;
       case "merged_from": return `合并自 ${ref}`;
       case "supersedes": return `纠正了 ${ref}`;
+      case "supersedes_pending": return `提议替代 ${ref}（未生效）`;
       case "corrected_by": return `被 ${ref} 纠正`;
       case "conflicts": return `与 ${ref} 冲突`;
     }
@@ -80,6 +84,7 @@ export const LINK_LABEL: Record<LinkType, string> = {
   merged_into: "已并入",
   merged_from: "合并自",
   supersedes: "纠正了",
+  supersedes_pending: "提议替代（未生效）",
   corrected_by: "被它纠正",
   conflicts: "与之冲突",
 };

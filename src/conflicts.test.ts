@@ -77,7 +77,7 @@ test("冲突不改变常驻偏好和纠正保底资格，双方未确认的条�
   for (const [from, to] of [["B", "A"], ["A", "B"]]) {
     const props = fold([...rows, relate(from, to, 4)]).props;
     assert.equal(guidanceBlock(props.values(), false), "");
-    assert.equal(recallable(props.get("B")!, false), false);
+    assert.equal(recallable(props.get("B")!, false, new Set()), false);
     assert.equal(isConfirmedCorrection(props.get("A")!), false);
     for (const [id, p] of props) {
       const pending = id === to ? [from] : p.pending_corrections;

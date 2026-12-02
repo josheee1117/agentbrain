@@ -187,7 +187,7 @@ test("过时纠正不占保底位", () => {
     const id = s.remember(null, null, false, { kind: "pitfall", text: "新", confirmed: true, supersedes: old, source });
     verify(s, id, "contradicted");
     assert.equal(isConfirmedCorrection(s.project().props.get(id)!), false);
-    assert.ok(recallable(s.project().props.get(id)!, false));
+    assert.ok(recallable(s.project().props.get(id)!, false, new Set()));
   } finally { s.close(); }
 });
 
@@ -201,7 +201,7 @@ test("extract 草稿退场、最新竞争者、归档恢复及确认恢复", asy
     const p = s.project().props.get(old)!;
     assert.equal(p.superseded_draft, latest);
     assert.deepEqual(p.pending_corrections, [next, latest]);
-    assert.equal(recallable(p, false), false);
+    assert.equal(recallable(p, false, new Set()), false);
     assert.ok(searchable(p));
     assert.ok(s.search("旧草稿", { projects: "all", includeGlobal: true, limit: 8 }).some(h => h.id === old));
     assert.doesNotMatch(await recall(s, "缓存守卫旧草稿", alpha, () => null), /缓存守卫旧草稿/);

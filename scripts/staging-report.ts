@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { fold, type EventRow } from "../src/l2.ts";
-import { recallable, trustOf } from "../src/visibility.ts";
+import { modelDuplicatesOfConfirmed, recallable, trustOf } from "../src/visibility.ts";
 
 const home = process.env.AB_HOME || join(homedir(), ".agentbrain");
 const db = new DatabaseSync(join(home, "store.db"), { readOnly: true });
@@ -18,7 +18,9 @@ for (const r of rows) {
   if (r.kind === "remember" && r.body && JSON.parse(r.body).candidate === true) staged.add(r.id);
   if (r.kind === "stage" && r.target_id && r.body && JSON.parse(r.body).action === "stage") staged.add(r.target_id);
 }
-const { props } = fold(rows);
+const projection = fold(rows);
+const { props } = projection;
+const modelDuplicates = modelDuplicatesOfConfirmed(projection);
 const items = [...staged].map((id) => props.get(id)).filter((p) => !!p).map((p) => ({
   id: p.id.slice(0, 8),
   ts: p.ts,
@@ -27,7 +29,7 @@ const items = [...staged].map((id) => props.get(id)).filter((p) => !!p).map((p) 
   scope: p.project_id === null ? "global" : "project",
   state: p.state,
   trust: trustOf(p),
-  recall: recallable(p, false),
+  recall: recallable(p, false, modelDuplicates),
   text: p.text.split("\n")[0].slice(0, 80),
 }));
 if (process.argv.includes("--json")) {

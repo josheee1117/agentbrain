@@ -45,7 +45,7 @@ test("旧版本写的候选：相关提问时被每轮召回，标（未确认�
   const s = new Store(":memory:", ":memory:");
   s.ensureProject("alpha");
   const id = s.remember(null, "s", false, SLS);
-  assert.ok(recallable(s.project().props.get(id)!, false));
+  assert.ok(recallable(s.project().props.get(id)!, false, new Set()));
   const out = await recall(s, "SLS MCP 凭证过期 aliyun 自动刷新 region_id 怎么修", alpha, () => null);
   assert.match(out, new RegExp(`\\[${id.slice(0, 8)}\\]`));
   assert.match(out, /未确认/);
@@ -76,7 +76,7 @@ test("可信程度：用户确认 / 代码核验 / 跨会话印证 / 未确认 �
   assert.equal(trustOf(props.get(n)!), "corroboration");
   assert.equal(trustOf(props.get(k)!), "unconfirmed");
   assert.ok(searchable(props.get(k)!));
-  assert.equal(recallable(props.get(k)!, false), false);
+  assert.equal(recallable(props.get(k)!, false, new Set()), false);
 });
 
 test("升级时旧版本留下的全文索引（候选标成 candidate）作废重建：不用等下一次写库就能搜到", () => {

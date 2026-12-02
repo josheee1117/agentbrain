@@ -12,6 +12,7 @@ import type { ArchiveBody, ConfirmBody, Proposition, TagBody } from "./l2.ts";
 import { KIND_LABEL, short } from "./present.ts";
 import type { PendingAppend, Store } from "./store.ts";
 import { citeEnabled } from "./telemetry.ts";
+import { modelDuplicatesOfConfirmed } from "./visibility.ts";
 
 export const REDLINE_MAX = 15;
 export const PROMOTE_MIN_SESSIONS = 2;
@@ -139,6 +140,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
   const dryRun = opts.dryRun === true;
   const proj = store.project();
   const props = proj.props;
+  const modelDuplicates = modelDuplicatesOfConfirmed(proj);
   const names = new Map(store.listProjects().map((p) => [p.id, p.name]));
   const scopeOf = (p: Proposition) => (p.project_id === null ? "全局" : (names.get(p.project_id) ?? "未知项目"));
   const telemetry = loadPropTelemetry(store, now);
@@ -175,6 +177,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
         p.conflicts.length === 0 &&
         !p.supersedes &&
         !p.superseded_draft &&
+        !modelDuplicates.has(p.id) &&
         p.pending_corrections.length === 0;
 
       // 1. 草稿 -> 常驻/按需 隐式自动转正（跨会话印证优先，其次多会话实盘采纳）

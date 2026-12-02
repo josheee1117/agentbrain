@@ -707,7 +707,7 @@ test("§8.11.4 跨项目段：查询向量算不出时不出候选；其他项�
 
 test("子代理召回的未确认门槛：只放有用户原话的未确认规则/决定，冲突、纠正、关系未判定、与代码不符、推断的坑都不放", async () => {
   const { recallable } = await import("./visibility.ts");
-  const recallableUnconfirmed = (p: any) => !p.confirmed && recallable(p, true);
+  const recallableUnconfirmed = (p: any) => !p.confirmed && recallable(p, true, new Set());
   const ok = { state: "active", confirmed: false, kind: "rule", basis: "user_directive", evidence: [{ role: "user" }], unreconciled: false, stale: null, conflicts: [], supersedes: undefined, pending_corrections: [] } as any;
   assert.equal(recallableUnconfirmed(ok), true);
   assert.equal(recallableUnconfirmed({ ...ok, kind: "decision", basis: "user_confirmed" }), true);

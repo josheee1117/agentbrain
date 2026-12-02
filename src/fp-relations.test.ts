@@ -112,11 +112,11 @@ test("fp 会变：unreconciled 被 relate 清掉（修 A1 向内审查重要 1�
   ];
   const before = fold(rows).props.get("U")!;
   assert.equal(before.unreconciled, true);
-  assert.equal(recallable(before, false), false, "关系未判定的未确认条目本来不进召回");
+  assert.equal(recallable(before, false, new Set()), false, "关系未判定的未确认条目本来不进召回");
 
   const judged = fold([...rows, relate("U", "B", 3, "refines")]).props.get("U")!;
   assert.equal(judged.unreconciled, false, "第 2 层判出确定关系就解除关系未判定");
-  assert.equal(recallable(judged, false), true, "解除之后可以召回了");
+  assert.equal(recallable(judged, false, new Set()), true, "解除之后可以召回了");
   assert.notEqual(judged.fp, before.fp, "注入资格变了，知识层要能从 fp 看出来");
   assert.equal(relateInput(judged), relateInput(before), "unreconciled 是判定结果，不能进 relateInput");
 });

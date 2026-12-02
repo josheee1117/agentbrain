@@ -35,9 +35,11 @@ export function workerQuoteAudit(
   const all = [...props];
   const byId = new Map(all.map((p) => [p.id, p]));
   // 关系判定以本条为主语判出的重复 / 细化目标；一条可以有多个（§5.7 多目标关系）
+  // 模型判的重复没并入（本条还 active）就只是疑似，不算"同一条规则"；只认用户自己裁决的重复
   const sameRule = new Map<string, string[]>();
   for (const rel of relations) {
     if (rel.outcome !== "duplicate" && rel.outcome !== "refines") continue;
+    if (rel.outcome === "duplicate" && rel.source !== "user") continue;
     sameRule.set(rel.from, [...(sameRule.get(rel.from) ?? []), rel.to]);
   }
   for (const p of all) {

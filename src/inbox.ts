@@ -248,7 +248,7 @@ function gatherInboxItems(
       scope: scopeName(a.project_id, names),
       propKind: a.kind,
       text: oneLine(a.text),
-      action: `ab get ${short(a.id)} ${short(b.id)} | ab archive <id> | ab relate ${short(a.id)} ${short(b.id)} --coexist`,
+      action: `ab get ${short(a.id)} ${short(b.id)} | ab archive ${short(a.id)} 或 ab archive ${short(b.id)}（归档多余的那条） | ab relate ${short(a.id)} ${short(b.id)} --coexist`,
       pairIds: [a.id, b.id],
       pairShortIds: [short(a.id), short(b.id)],
       otherScope: scopeName(b.project_id, names),
@@ -379,7 +379,7 @@ export function formatInboxText(data: InboxResult, opts: { kind?: InboxKind } = 
 
 function formatBriefLine(it: InboxItem, textCap: number): string {
   if (it.kind === "stale") return `  [${it.shortId}] 不符·${it.scope}: ${oneLine(it.text, textCap)} → ab verify ${it.shortId} / ab confirm ${it.shortId}`;
-  if (it.kind === "correction") return `  [${it.shortId}] 纠正→${it.targetShortId}·${it.scope}: ${oneLine(it.text, textCap)} → ab confirm ${it.shortId}`;
+  if (it.kind === "correction") return `  [${it.shortId}] 纠正→${it.targetShortId}·${it.scope}: ${oneLine(it.text, textCap)} → ${it.action}`;
   if (it.kind === "synth") return `  [${it.shortId}] 收口·${it.scope}: ${oneLine(it.text, textCap)} → ab confirm ${it.shortId}`;
   if (it.kind === "review") return `  [${it.shortId}] 复审${it.overdueDays}天·${it.scope}: ${oneLine(it.text, textCap)} → ab confirm ${it.shortId}`;
   const [id1, id2] = it.pairShortIds!;

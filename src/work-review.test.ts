@@ -561,7 +561,7 @@ test("round4 条目 2：判定输入保留正文的换行和缩进，只按 2000
 
 test("round4 条目 2：模型说 duplicate 但正文只差缩进 → 不归档，改记 refines，两条都留着并互相关联", async () => {
   const e = env();
-  const old = e.store.remember(e.pid, null, false, { kind: "decision", text: "hook 执行方式", why: "宿主 hook 子进程的 PATH 很少", body: "if enabled:\n    write()\n    commit()", confirmed: true, source: src0(null) });
+  const old = e.store.remember(e.pid, null, false, { kind: "decision", text: "hook 执行方式", why: "宿主 hook 子进程的 PATH 很少", body: "if enabled:\n    write()\n    commit()", confirmed: false, source: src0(null) });
   e.register("s1", e.transcript("s1", [user("u1", "以后 hook 命令都写 node 绝对路径")]));
   const chat = fakeChat(() => json({ candidates: [detailCand("if enabled:\n    write()\ncommit()")] }), () => json({ results: [{ id: "q1", relation: "duplicate", target: "m1", reason: "同一件事" }] }));
   const r = await runWork(e.deps(chat), { sweep: false, dryRun: false });
@@ -579,7 +579,7 @@ test("round4 条目 2：模型说 duplicate 但正文只差缩进 → 不归档�
 test("round4 条目 2：差异在被 2000 字截断挡住的正文尾部时，同样不归档（tail）", async () => {
   const e = env();
   const head = "甲".repeat(2100);
-  const old = e.store.remember(e.pid, null, false, { kind: "decision", text: "hook 执行方式", why: "宿主 hook 子进程的 PATH 很少", body: `${head}生产环境禁止写入`, confirmed: true, source: src0(null) });
+  const old = e.store.remember(e.pid, null, false, { kind: "decision", text: "hook 执行方式", why: "宿主 hook 子进程的 PATH 很少", body: `${head}生产环境禁止写入`, confirmed: false, source: src0(null) });
   e.register("s1", e.transcript("s1", [user("u1", "以后 hook 命令都写 node 绝对路径")]));
   const chat = fakeChat(() => json({ candidates: [detailCand(`${head}生产环境允许写入`)] }), () => json({ results: [{ id: "q1", relation: "duplicate", target: "m1", reason: "同一件事" }] }));
   const r = await runWork(e.deps(chat), { sweep: false, dryRun: false });
@@ -592,7 +592,7 @@ test("round4 条目 2：差异在被 2000 字截断挡住的正文尾部时，�
 
 test("round4 条目 2：目标没有正文（empty-target），候选带正文判 duplicate 也改记 refines", async () => {
   const e = env();
-  const old = e.store.remember(e.pid, null, false, { kind: "decision", text: "hook 执行方式", why: "宿主 hook 子进程的 PATH 很少", confirmed: true, source: src0(null) });
+  const old = e.store.remember(e.pid, null, false, { kind: "decision", text: "hook 执行方式", why: "宿主 hook 子进程的 PATH 很少", confirmed: false, source: src0(null) });
   e.register("s1", e.transcript("s1", [user("u1", "以后 hook 命令都写 node 绝对路径")]));
   const chat = fakeChat(() => json({ candidates: [detailCand("只在测试环境写入")] }), () => json({ results: [{ id: "q1", relation: "duplicate", target: "m1", reason: "同一件事" }] }));
   await runWork(e.deps(chat), { sweep: false, dryRun: false });
@@ -645,7 +645,7 @@ test("round4 条目 5：详情不同被判成新条目时首次写入就标 unre
     const fresh = [...e.store.project().props.values()].find((p) => p.id !== old)!;
     assert.equal(fresh.state, "active", name);
     assert.equal(fresh.unreconciled, expected, `${name}: 未判定状态`);
-    assert.equal(recallable(fresh, false), !expected, `${name}: 未判定的条目不进召回`);
+    assert.equal(recallable(fresh, false, new Set()), !expected, `${name}: 未判定的条目不进召回`);
     assert.equal(r.relate.errors, name === "invalid" || name === "error" ? 1 : 0, `${name}: 出错计数`);
     if (name === "refines") assert.equal(verdictOf(e.store.project().relations, fresh.id), "refines");
   }

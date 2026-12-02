@@ -136,6 +136,13 @@ function archivedBy(p: Proposition, target: Proposition, policy: MergePolicy): P
  * 前置条件由调用方检查：p 和 target 都还在、都 active，以及各自的跳过规则。
  */
 export function applyVerdict(p: Proposition, target: Proposition | null, verdict: RelateVerdict, model: string, policy: MergePolicy): AppliedVerdict {
+  // 模型的建议不能归档已确认条目：absorb-new 下两端任一已确认就只记 duplicate 关系，由用户在收件箱的"疑似重复"里处理（§9.4.5 2026-12-01 修订）。
+  // 必须排在下面"改记成补充"之前：详情不同也要保持 duplicate，否则收件箱和 ab get 看不到疑似重复。
+  // 只有 absorb-new（work 自动判定）受限；user-confirmed-wins 是用户主动导入，导入条本身就是用户确认的
+  if (policy.mode === "absorb-new" && target && verdict.outcome === "duplicate" && (p.confirmed || target.confirmed)) {
+    const rel: RelateBody = { outcome: "duplicate", target: target.id, reason: verdict.reason, model, prompt_version: RELATE_PROMPT_VERSION, input: relateInput(p) };
+    return { appends: [{ kind: "relate", project_id: p.project_id, session_id: null, target_id: p.id, body: rel }], merge: null, corroborated: false, outcome: "duplicate" };
+  }
   // duplicate 但会被归档的那条带详情、且两边详情不一样：并进去会丢掉一份正文或否掉的方案（§8.11.3），
   // 改记成补充，两条都留。被归档那条没详情时不会丢东西，照旧按 duplicate 并。
   const doomed = target && verdict.outcome === "duplicate" ? archivedBy(p, target, policy) : null;
@@ -148,9 +155,6 @@ export function applyVerdict(p: Proposition, target: Proposition | null, verdict
   if (v.outcome !== "duplicate" || !target) return { appends, merge: null, corroborated: false, outcome: v.outcome };
 
   if (policy.mode === "absorb-new") {
-    // 模型的建议不能归档已确认条目：两端任一已确认就只记关系，由用户在收件箱的"疑似重复"里处理（§9.4.5 2026-12-01 修订）。
-    // 只有 absorb-new（work 自动判定）受限；user-confirmed-wins 是用户主动导入，导入条本身就是用户确认的
-    if (p.confirmed || target.confirmed) return { appends, merge: null, corroborated: false, outcome: v.outcome };
     const basis = p.basis ?? "agent_inference";
     const ev: EvidenceBody = { source: p.source, basis, evidence: p.evidence, window_id: `relate:${p.id}`, model, prompt_version: RELATE_PROMPT_VERSION };
     appends.push({ kind: "evidence", project_id: target.project_id, session_id: p.source.session_id, target_id: target.id, body: ev });

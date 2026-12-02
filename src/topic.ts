@@ -350,6 +350,8 @@ export function undoTopicRun(store: Store, run: string): { archived: string[]; k
       if (p.state !== "active") return `状态已是 ${p.state}`;
       if (store.lastStateEvent(p.id) !== null) return "写入后被改过状态";
       if (p.extra_sources.length || p.judged) return "写入后被关系判定动过（并入了别的来源或已判关系），请手动看";
+      // 用户的 ab relate 不写 judged（见 fold），要单独看有没有用户裁决过的关系对
+      if (store.project().relations.some((r) => r.source === "user" && r.ids.includes(p.id))) return "写入后用户用 ab relate 关联过，请手动看";
       return null;
     });
     if ("skipped" in r) kept.push({ id: e.id, why: r.skipped });
