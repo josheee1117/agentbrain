@@ -15,7 +15,7 @@ export interface RunSummary {
   /** 这次运行写的事件按种类计数（不含 revert 事件自己）。 */
   kinds: Record<string, number>;
   events: number;
-  /** 涉及多少条目：remember 算它自己，其余种类算 target_id。 */
+  /** 涉及多少条目：remember 算它自己，derive 算主题，其余种类算 target_id。 */
   entries: number;
   first: string;
   last: string;
@@ -53,9 +53,10 @@ interface RunRow {
 
 /** 库里出现过的运行，按首条事件时间排序；已清除（body 为 null）的事件不算。 */
 export function listRuns(store: Store): RunSummary[] {
+  // derive 事件不指向条目（target_id 为 null）：它改的是主题，所以按主题计"涉及多少"
   const rows = store.workDb
     .prepare(
-      `SELECT json_extract(body,'$.run') AS run, kind, CASE WHEN kind='remember' THEN id ELSE target_id END AS entry, ts
+      `SELECT json_extract(body,'$.run') AS run, kind, CASE WHEN kind='remember' THEN id WHEN kind='derive' THEN json_extract(body,'$.theme') ELSE target_id END AS entry, ts
        FROM events WHERE body IS NOT NULL AND kind!='revert' AND json_type(body,'$.run')='text' ORDER BY seq`,
     )
     .all() as unknown as RunRow[];
@@ -98,5 +99,6 @@ export function revertRun(store: Store, run: string, reason: string): string {
 /** 一行文字：写了多少条、按种类计数、涉及多少条目。 */
 export function describeRun(r: RunSummary): string {
   const kinds = Object.entries(r.kinds).map(([k, n]) => `${k} ${n}`).join("，");
-  return `${r.run}：${r.events} 条事件（${kinds}），涉及 ${r.entries} 条目，${r.first} ~ ${r.last}${r.reverted ? "，已撤销" : ""}`;
+  const unit = Object.keys(r.kinds).every((k) => k === "derive") ? "主题" : "条目"; // 知识版本改的是主题，不指向条目
+  return `${r.run}：${r.events} 条事件（${kinds}），涉及 ${r.entries} ${unit}，${r.first} ~ ${r.last}${r.reverted ? "，已撤销" : ""}`;
 }

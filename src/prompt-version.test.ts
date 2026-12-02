@@ -139,8 +139,9 @@ test("§8.10 work 关系判定记录 relate 和派生 evidence，不给 archive 
     const report = await runWork(f.deps(() => ({ results: [{ id: "q1", relation: "duplicate", target: "m1", reason: "同一规则" }] })), { sweep: false, dryRun: false });
     assert.equal(report.relate.duplicate, 1);
     assert.equal(report.relate.corroborated, 1);
-    checkOutput(f, "relate", sys(f.calls, "记忆关系判定器"));
-    checkOutput(f, "evidence", sys(f.calls, "记忆关系判定器"));
+    // duplicate 写库前单对复核过（假模型同样答 duplicate，维持）：结论和派生 evidence 记复核实发的系统版本，不是批量的
+    checkOutput(f, "relate", sys(f.calls, "这次做单对复核"));
+    checkOutput(f, "evidence", sys(f.calls, "这次做单对复核"));
   } finally { f.close(); }
 });
 

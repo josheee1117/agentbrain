@@ -1482,18 +1482,18 @@ export async function recheckCostly(
         replaced.push(v);
         continue;
       }
-      const checked = await confirmCostly(chat.chat, batch[k].prop, v);
-      if (checked.replied) intake.spend(db, deps.now(), 1, checked.tokens);
-      // 失租优先于复核结论：旧进程的任何结论都不再认
-      if (!intake.renewLease(db, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
+      // 发出一次记一次调用（额度和报告计数同一时刻），收到用量后累计 token，再验租：失租抛错时报告也不漏这一次
+      intake.spend(db, deps.now(), 1, 0);
       stats.asked++;
+      const checked = await confirmCostly(chat.chat, batch[k].prop, v);
+      if (checked.replied) intake.spend(db, deps.now(), 0, checked.tokens);
       stats.tokens += checked.tokens;
       if (checked.kept) stats.kept++;
       else stats.changed++;
-      if (checked.failed) {
-        stats.failed++;
-        onFailure(`[${batch[k].prop.id.slice(0, 8)}→${v.target!.id.slice(0, 8)}] ${checked.verdict.reason}`);
-      }
+      if (checked.failed) stats.failed++;
+      // 失租优先于复核结论：旧进程的任何结论都不再认
+      if (!intake.renewLease(db, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
+      if (checked.failed) onFailure(`[${batch[k].prop.id.slice(0, 8)}→${v.target!.id.slice(0, 8)}] ${checked.verdict.reason}`);
       replaced.push(checked.verdict);
     }
     settled.push(settleQuestion(replaced));
@@ -1669,7 +1669,7 @@ async function themePass(deps: WorkDeps, report: WorkReport, holder: string, dea
 
 /**
  * 知识版本（B2，设计 §5.7"知识版本（原句）"）：主题归属判完之后，给每个脏主题重算原句知识。零模型，按主题逐个短事务，
- * 每个事务里验租（失租抛 LeaseLostError，旧进程什么都不再写），主题之间查墙钟上限。
+ * 每个事务里验租、事务前后各续一次租（失租抛 LeaseLostError，旧进程什么都不再写），主题之间查墙钟上限。
  * 批量运行建立、从没有过知识的存量主题不在这里做（backgroundKnowledgeTodo），留给 ab knowledge --build。
  * 返回的 judged 恒为 0：知识版本不产生新的关系或归属待判，不触发下一轮。校验不过的主题算 errored（原句方式下是 bug，留标记不空转）。
  */
@@ -1680,6 +1680,8 @@ function knowledgePass(deps: WorkDeps, report: WorkReport, holder: string, deadl
       result.capped = true;
       break;
     }
+    // 每次提交前后各续一次租：提交前被接管就不写；提交（和计数）之后被接管，下一个主题不再写，旧进程停手
+    holdsLease(deps.store.workDb, holder, deps.now());
     const published = publishKnowledge(deps.store, theme.id, { fence: (tx) => holdsLease(tx, holder, deps.now()) });
     if (published.outcome === "version") report.knowledge.derived++;
     if (published.outcome === "check") report.knowledge.checked++;
@@ -1688,6 +1690,7 @@ function knowledgePass(deps: WorkDeps, report: WorkReport, holder: string, deadl
       result.errored = true;
       problem(report, "知识版本", `[${theme.id}] 校验没过，没写新版: ${published.missing.slice(0, 3).join("；")}`);
     }
+    holdsLease(deps.store.workDb, holder, deps.now());
   }
   return result;
 }

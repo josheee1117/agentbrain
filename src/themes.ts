@@ -268,7 +268,8 @@ function chooseThemes(proj: Projection, p: Proposition, verdict: ThemeVerdict): 
   const created: ThemeChoice["created"] = [];
   const taken = new Set(proj.themes.keys());
   for (const c of verdict.created) {
-    const neighbors = c.with.filter((w) => proj.props.get(w.id)?.state === "active");
+    // 项目条目开的项目主题不拉全局邻居 peer join：全局条目自己判归属时按项目范围过滤，只看得到项目主题里的全局成员（0 条样本），判不了
+    const neighbors = c.with.filter((w) => proj.props.get(w.id)?.state === "active" && !(p.project_id !== null && w.project_id === null));
     if (!neighbors.length) continue;
     const id = newThemeId(`${p.id}|${c.title}`, taken);
     taken.add(id);

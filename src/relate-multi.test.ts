@@ -55,12 +55,12 @@ test("解析：同一 target 重复只留第一条", () => {
   assert.deepEqual(shape(v)[0], [["refines", "o1"], ["duplicate", "o2"]]);
 });
 
-test("解析：unrelated / unsure 和带 target 的结论同时出现时丢掉 unrelated / unsure；越界和缺 target 的丢掉", () => {
+test("解析：unrelated / unsure 和带 target 的结论同时出现时丢掉 unrelated / unsure；越界和缺 target 的丢掉；全都没有 target 时留 unsure（拿不准不被排在前面的 unrelated 盖掉）", () => {
   const v = parseRelate({ results: [
     { id: "q1", relations: [{ relation: "unrelated", target: null }, { relation: "refines", target: "m3" }, { relation: "unsure", target: null }, { relation: "duplicate", target: "m9" }, { relation: "conflicts", target: null }] },
     { id: "q2", relations: [{ relation: "unrelated", target: null }, { relation: "unsure", target: null }] },
   ] }, items);
-  assert.deepEqual(shape(v), [[["refines", "o3"]], [["unrelated", null]]]);
+  assert.deepEqual(shape(v), [[["refines", "o3"]], [["unsure", null]]]);
 });
 
 test("解析：整题没有任何合法结论按没判；空数组也是", () => {

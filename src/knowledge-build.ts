@@ -5,7 +5,7 @@
  * 零模型、零向量：只持 work 租约（和后台排空互斥），每个主题一个短事务，事务里验租。
  */
 import * as intake from "./intake.ts";
-import { knowledgeTodo, publishKnowledge, type KnowledgeOutcome } from "./knowledge.ts";
+import { knowledgeTodo, publishKnowledge, type KnowledgeOutcome, type KnowledgeResult } from "./knowledge.ts";
 import { newRunId, runFile, saveRunReport } from "./runs.ts";
 import { resolveProjectId } from "./relate-backfill.ts";
 import { LEASE_LOST_TEXT, LeaseLostError, holdsLease, type WorkDeps } from "./work.ts";
@@ -62,41 +62,55 @@ function plan(store: WorkDeps["store"], opts: KnowledgeBuildOptions, projectId: 
   return { report, chosen: chosen.map((t) => ({ id: t.id, title: t.title })) };
 }
 
-/** 报告落盘（原子替换）；成功后才给出文件路径，没写过事件的运行没有报告也没有路径。 */
-function persist(home: string, report: KnowledgeBuildReport): void {
-  saveRunReport(home, report.run!, report);
-  report.file = runFile(home, report.run!);
-}
-
 /** 预演：只读 store，不写库。 */
 export function planKnowledgeBuild(store: WorkDeps["store"], opts: KnowledgeBuildOptions): KnowledgeBuildReport {
   return plan(store, opts, resolveProjectId(store, opts.project)).report;
 }
 
-/** 一个主题一个事务；某个主题没过校验记进报告并继续下一个；失租抛 LeaseLostError。 */
-function buildThemes(deps: WorkDeps, holder: string, opts: KnowledgeBuildOptions, chosen: { id: string; title: string }[], report: KnowledgeBuildReport): void {
-  const run = report.run!;
-  const { store } = deps;
-  for (const { id: themeId, title } of chosen) {
-    const result = publishKnowledge(store, themeId, { fence: (tx) => holdsLease(tx, holder, deps.now()), run });
-    if (result.outcome === "clean") continue;
-    if (result.outcome === "rejected") {
-      report.rejected++;
-      report.errors++;
-      report.problems.push(`[${themeId}] 校验没过，没写新版: ${result.missing.slice(0, 3).join("；")}`);
-    } else {
-      if (result.outcome === "version") report.versions++;
-      else report.checks++;
-      report.points += result.points;
-    }
-    report.themes.push({ theme: themeId, title, outcome: result.outcome, points: result.points });
+/** 一个主题的结果记进报告：没过校验记问题，写了的累计要点数。 */
+function recordResult(report: KnowledgeBuildReport, themeId: string, title: string, result: KnowledgeResult): void {
+  if (result.outcome === "rejected") {
+    report.rejected++;
+    report.errors++;
+    report.problems.push(`[${themeId}] 校验没过，没写新版: ${result.missing.slice(0, 3).join("；")}`);
+  } else {
+    if (result.outcome === "version") report.versions++;
+    else report.checks++;
+    report.points += result.points;
   }
-  const written = report.versions + report.checks;
-  report.avgPoints = written ? Math.round((report.points / written) * 10) / 10 : 0;
-  if (written) persist(opts.home, report);
+  report.themes.push({ theme: themeId, title, outcome: result.outcome, points: result.points });
 }
 
-export async function runKnowledgeBuild(deps: WorkDeps, opts: KnowledgeBuildOptions): Promise<KnowledgeBuildReport> {
+/**
+ * 一个主题一个事务，每次提交前后各续一次租（失租抛 LeaseLostError，记进报告）；某个主题没过校验记进报告并继续下一个。
+ * 提交之后先记结果再续租：失租停下时刚提交的那个主题也在报告里。
+ * 不管正常结束还是失租停下，已提交的主题都汇总平均要点数并落报告，用户拿得到清单和撤销命令。
+ */
+function buildThemes(deps: Pick<WorkDeps, "store" | "now">, holder: string, opts: KnowledgeBuildOptions, chosen: { id: string; title: string }[], report: KnowledgeBuildReport): void {
+  const run = report.run!;
+  const { store } = deps;
+  try {
+    for (const { id: themeId, title } of chosen) {
+      holdsLease(store.workDb, holder, deps.now());
+      const result = publishKnowledge(store, themeId, { fence: (tx) => holdsLease(tx, holder, deps.now()), run });
+      if (result.outcome !== "clean") recordResult(report, themeId, title, result);
+      holdsLease(store.workDb, holder, deps.now());
+    }
+  } catch (e) {
+    if (!(e instanceof LeaseLostError)) throw e;
+    report.errors++;
+    report.problems.push(e.message || LEASE_LOST_TEXT);
+  } finally {
+    const written = report.versions + report.checks;
+    report.avgPoints = written ? Math.round((report.points / written) * 10) / 10 : 0;
+    if (written) {
+      saveRunReport(opts.home, run, report);
+      report.file = runFile(opts.home, run); // 落盘成功后才给路径；没写过事件的运行没有报告也没有路径
+    }
+  }
+}
+
+export function runKnowledgeBuild(deps: Pick<WorkDeps, "store" | "now" | "afterRelease">, opts: KnowledgeBuildOptions): KnowledgeBuildReport {
   const { store } = deps;
   if (opts.dryRun) return planKnowledgeBuild(store, opts);
   const projectId = resolveProjectId(store, opts.project);
@@ -109,11 +123,6 @@ export async function runKnowledgeBuild(deps: WorkDeps, opts: KnowledgeBuildOpti
     if (!chosen.length) return report;
     report.run = newRunId("knowledge", deps.now());
     buildThemes(deps, holder, opts, chosen, report);
-    return report;
-  } catch (e) {
-    if (!(e instanceof LeaseLostError)) throw e;
-    report.errors++;
-    report.problems.push(e.message || LEASE_LOST_TEXT);
     return report;
   } finally {
     intake.releaseLease(store.workDb, holder);

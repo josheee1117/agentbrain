@@ -304,6 +304,8 @@ export interface DeriveBody extends RunTagged {
   mode: "verbatim";
   /** null = 已核对、内容没变（早停）：只把 basis 更新到当前 fp，不出新版。 */
   points: KnowledgePoint[] | null;
+  /** 只有 points 为 null 的核对事件带：它核对的那一版 derive 事件的 id。版本被撤销后，指向它的核对事件不能和更早的版本拼起来（knowledgeOf）。 */
+  of?: string;
   /** 生成时全部有效成员的 { L2 id → fp }。 */
   basis: Record<string, string>;
   /**
@@ -575,22 +577,22 @@ export const pairKey = (a: string, b: string): string => JSON.stringify(a < b ? 
 const BATCH_RUN_ID = /^[a-z]+-\d{14}-[0-9a-f]{4}$/;
 export const isBatchRunId = (run: string): boolean => BATCH_RUN_ID.test(run);
 
-/** 未清除的 revert 事件撤销的运行 id 集合；不是批量运行格式的 id 不收。不支持"撤销的撤销"：revert 事件自己带的 run 不会让别的 revert 失效。 */
-function revertedRunsOf(rows: EventRow[]): Set<string> {
-  const runs = new Set<string>();
+/** 未清除的 revert 事件撤销的运行 id → 那条 revert 事件的 seq；不是批量运行格式的 id 不收。不支持"撤销的撤销"：revert 事件自己带的 run 不会让别的 revert 失效。 */
+function revertedRunsOf(rows: EventRow[]): Map<string, number> {
+  const runs = new Map<string, number>();
   for (const r of rows) {
     if (r.kind !== "revert" || r.body === null || r.ephemeral) continue;
     const run = (JSON.parse(r.body) as Partial<RevertBody>).run;
-    if (typeof run === "string" && isBatchRunId(run)) runs.add(run);
+    if (typeof run === "string" && isBatchRunId(run) && !runs.has(run)) runs.set(run, r.seq);
   }
   return runs;
 }
 
-/** 事件 body 顶层的 run 在撤销集合里就整条跳过；先用子串粗筛，免得为每条事件都解析一遍 JSON。 */
-function isRevertedRun(body: string | null, runs: ReadonlySet<string>): boolean {
-  if (runs.size === 0 || body === null || !body.includes('"run"')) return false;
+/** 事件 body 顶层的 run 在撤销集合里就整条跳过，返回撤销它的 revert 事件的 seq；先用子串粗筛，免得为每条事件都解析一遍 JSON。 */
+function revertSeqOf(body: string | null, runs: ReadonlyMap<string, number>): number | undefined {
+  if (runs.size === 0 || body === null || !body.includes('"run"')) return undefined;
   const run = (JSON.parse(body) as RunTagged).run;
-  return typeof run === "string" && runs.has(run);
+  return typeof run === "string" ? runs.get(run) : undefined;
 }
 
 /**
@@ -624,6 +626,10 @@ interface MemberState {
   joined: Map<string, Set<string>>;
   themeMeta: Map<string, { project_id: string | null; title: string; run?: string }>;
   sessions: Map<string, Set<string>>;
+  /** 创建（或任何一条 member 事件）被 ab revert 跳过的主题 → 撤销它的 revert 事件的 seq。 */
+  revertedThemes: Map<string, number>;
+  /** 条目 → 它在这个 seq 之前的"判过归属"作废：本条的判定引用了已撤销的主题，那次判定对着的主题不在了。 */
+  staleBefore: Map<string, number>;
 }
 
 /**
@@ -632,7 +638,13 @@ interface MemberState {
  */
 function applyMemberEvent(state: MemberState, target: Proposition, seq: number, sessionId: string | null, b: MemberBody): void {
   const known = state.themeMeta.has(b.theme);
-  if (b.theme !== "" && !known && !(b.op === "join" && b.title)) return;
+  if (b.theme !== "" && !known && !(b.op === "join" && b.title)) {
+    // 本条自己的判定引用了已被撤销的主题：同一次判定里指向别的主题的 join / leave 仍会生效，
+    // 但整次判定是对着被撤主题答的，撤销之前的"判过归属"一律作废，条目回到待判（撤销之后的新判定 seq 更大，不受影响）
+    const revertedAt = state.revertedThemes.get(b.theme);
+    if (revertedAt !== undefined && b.peer !== true) state.staleBefore.set(target.id, Math.max(state.staleBefore.get(target.id) ?? -1, revertedAt));
+    return;
+  }
   // peer（邻居跟着入主题）不代表本条自己判过归属，只有本条作主语的判定才更新 themed
   if (b.peer !== true && typeof b.input === "string" && (target.themed?.seq ?? -1) < seq) target.themed = { input: b.input, seq };
   // 空主题 id 只是"判过、不属于任何主题"的记号
@@ -647,6 +659,10 @@ function applyMemberEvent(state: MemberState, target: Proposition, seq: number, 
 
 /** 从最终状态生成双向成员列表：只算 active 的条目，归档、替代、合并、过期的自动不在，恢复后自动回来，不靠 leave 事件。 */
 function memberLists(props: Map<string, Proposition>, state: MemberState): Map<string, Theme> {
+  for (const [entry, before] of state.staleBefore) {
+    const p = props.get(entry)!;
+    if (p.themed && p.themed.seq < before) p.themed = null;
+  }
   const themes = new Map<string, Theme>();
   for (const [id, meta] of state.themeMeta) {
     themes.set(id, { id, ...meta, members: [], member_sessions: [...(state.sessions.get(id) ?? [])].sort(), knowledge: null, dirty: false });
@@ -661,31 +677,56 @@ function memberLists(props: Map<string, Proposition>, state: MemberState): Map<s
   return themes;
 }
 
-/** 主题成员之间已判 duplicate 的对（"小id|大id"，排序）：原句知识的去重分组依据。 */
-export function duplicatePairs(memberIds: readonly string[], relations: readonly Relation[]): string[] {
-  const inside = new Set(memberIds);
-  return relations
-    .filter((r) => r.outcome === "duplicate" && inside.has(r.ids[0]) && inside.has(r.ids[1]))
-    .map((r) => `${r.ids[0]}|${r.ids[1]}`)
-    .sort();
+/** 每个条目作为一端的 duplicate 关系：fold 末尾建一次，标脏时按成员查，不用对每个主题扫全部关系。 */
+type DuplicateIndex = ReadonlyMap<string, Relation[]>;
+
+function duplicateIndex(relations: readonly Relation[]): DuplicateIndex {
+  const index = new Map<string, Relation[]>();
+  for (const r of relations) {
+    if (r.outcome !== "duplicate") continue;
+    for (const id of r.ids) {
+      let list = index.get(id);
+      if (!list) index.set(id, (list = []));
+      list.push(r);
+    }
+  }
+  return index;
 }
 
-/** 一个主题的知识：最近一次 points 非空的版本，basis 和 groups 取最近一次生成或核对（核对事件把它们更新到当时的现状）。 */
+function duplicatePairsIn(memberIds: readonly string[], index: DuplicateIndex): string[] {
+  const inside = new Set(memberIds);
+  const pairs: string[] = [];
+  for (const id of memberIds) {
+    for (const r of index.get(id) ?? []) if (r.ids[0] === id && inside.has(r.ids[1])) pairs.push(`${r.ids[0]}|${r.ids[1]}`);
+  }
+  return pairs.sort();
+}
+
+/** 主题成员之间已判 duplicate 的对（"小id|大id"，排序）：原句知识的去重分组依据。 */
+export function duplicatePairs(memberIds: readonly string[], relations: readonly Relation[]): string[] {
+  return duplicatePairsIn(memberIds, duplicateIndex(relations));
+}
+
+/**
+ * 一个主题的知识：最近一次 points 非空的版本；basis 和 groups 取"指向这一版的"最近一次核对（核对事件把它们更新到当时的现状），没有就用版本自己的。
+ * 核对事件只认 of 指向本版本的：新版被 ab revert 跳过后，指向被撤版本的核对事件说的是别的成员集合，拼到旧版上会把新成员静默丢掉还不标脏。
+ */
 function knowledgeOf(events: { id: string; seq: number; body: DeriveBody }[]): ThemeKnowledge | null {
-  const latest = events[events.length - 1];
   const version = [...events].reverse().find((e) => e.body.points !== null);
-  if (!latest || !version) return null;
-  return { event_id: version.id, seq: version.seq, points: version.body.points!, basis: latest.body.basis, groups: latest.body.groups };
+  if (!version) return null;
+  const check = [...events].reverse().find((e) => e.seq > version.seq && e.body.points === null && e.body.of === version.id);
+  const current = check ?? version;
+  return { event_id: version.id, seq: version.seq, points: version.body.points!, basis: current.body.basis, groups: current.body.groups };
 }
 
 /** 标脏（§5.7"标脏"）：确定性，零模型。成员全空的主题只在还留着非空知识时才算脏（要写一版空知识清掉）。 */
-function isDirty(t: Theme, props: ReadonlyMap<string, Proposition>, relations: readonly Relation[]): boolean {
+function isDirty(t: Theme, props: ReadonlyMap<string, Proposition>, duplicates: DuplicateIndex): boolean {
   const k = t.knowledge;
   if (!t.members.length) return k !== null && k.points.length > 0;
   if (!k) return true;
   const sameMembers = Object.keys(k.basis).length === t.members.length && t.members.every((id) => k.basis[id] === props.get(id)!.fp);
   if (!sameMembers) return true;
-  const groups = duplicatePairs(t.members, relations);
+  const groups = duplicatePairsIn(t.members, duplicates);
   return groups.length !== k.groups.length || groups.some((g, i) => g !== k.groups[i]);
 }
 
@@ -712,7 +753,9 @@ export function fold(rows: EventRow[]): Projection {
   /** 代码核验自动转正的条目：关系定下来之后再查争议，有争议的撤回转正（核验事实 code_evidence 照常留着）。 */
   const codeConfirmed = new Map<string, true>();
   const revertedRuns = revertedRunsOf(rows);
-  const members: MemberState = { joined: new Map(), themeMeta: new Map(), sessions: new Map() };
+  const members: MemberState = { joined: new Map(), themeMeta: new Map(), sessions: new Map(), revertedThemes: new Map(), staleBefore: new Map() };
+  /** 本条模型判过、还没定下来的 unsure 对：只要还有，同题的确定关系就不能解除"关系未判定"。 */
+  const openUnsure = new Map<string, Set<string>>();
   const derives = new Map<string, { id: string; seq: number; body: DeriveBody }[]>();
   for (const r of rows) {
     if (r.kind === "purge") continue;
@@ -732,14 +775,21 @@ export function fold(rows: EventRow[]): Projection {
       continue; // §9.5：记录但默认不投影
     }
     if (r.kind === "revert") continue; // 已汇总成撤销集合，本身不改任何条目
-    if (isRevertedRun(r.body, revertedRuns)) {
+    const revertedAt = revertSeqOf(r.body, revertedRuns);
+    if (revertedAt !== undefined) {
       reverted++;
+      if (r.kind === "member") {
+        const theme = (JSON.parse(r.body) as MemberBody).theme;
+        members.revertedThemes.set(theme, Math.max(members.revertedThemes.get(theme) ?? -1, revertedAt));
+      }
       continue;
     }
     if (r.kind === "derive") {
       // 知识版本挂在主题上，不指向条目：先收下，主题和成员都定下来之后再算 knowledge 与 dirty
       const b = JSON.parse(r.body) as DeriveBody;
-      derives.set(b.theme, [...(derives.get(b.theme) ?? []), { id: r.id, seq: r.seq, body: b }]);
+      let list = derives.get(b.theme);
+      if (!list) derives.set(b.theme, (list = []));
+      list.push({ id: r.id, seq: r.seq, body: b });
       continue;
     }
     if (r.kind === "remember") {
@@ -905,8 +955,15 @@ export function fold(rows: EventRow[]): Projection {
       const byUser = b.model === "user";
       // judged 只记模型判过：用户的 ab relate 没有 input，不能让主语被当成"判过且内容变了"
       if (!byUser && (target.judged?.seq ?? -1) < r.seq) target.judged = { input: typeof b.input === "string" ? b.input : null, seq: r.seq, ...(typeof b.run === "string" ? { run: b.run } : {}) };
-      // 第 2 层判出了确定关系才解除"关系未判定"；unsure 照旧，之后只有用户能解除
-      if (b.outcome !== "unsure") target.unreconciled = false;
+      // 第 2 层判出了确定关系才解除"关系未判定"；unsure 照旧，之后只有用户能解除。
+      // 同一题里另有一对没定下来（复核失败降的 unsure 带着目标写下）时，这一题的确定关系不算把它判完
+      if (b.target) {
+        const open = openUnsure.get(target.id) ?? new Set<string>();
+        if (!byUser && b.outcome === "unsure") open.add(b.target);
+        else open.delete(b.target);
+        openUnsure.set(target.id, open);
+      }
+      if (b.outcome !== "unsure" && !openUnsure.get(target.id)?.size) target.unreconciled = false;
       // 时间演进替代：补充第 2 层判出的 supersedes，由后续统一替代循环标记 superseded_draft 或 pending_corrections；
       // 用户已裁决过的一对不收模型的建议
       if (b.outcome === "supersedes" && b.target && !target.supersedes && !byUser && pairs.get(pairKey(target.id, b.target))?.source !== "user") {
@@ -1002,11 +1059,12 @@ export function fold(rows: EventRow[]): Projection {
     conflict_pairs.push({ ids: rel.ids, ts: rel.ts });
   }
   const themes = memberLists(props, members);
+  const duplicates = duplicateIndex(relations);
   // 指纹最后算：pending_corrections、superseded_by、superseded_draft、conflicts 都是上面几轮才定下来的
   for (const p of props.values()) p.fp = fingerprint(p);
   for (const t of themes.values()) {
     t.knowledge = knowledgeOf(derives.get(t.id) ?? []);
-    t.dirty = isDirty(t, props, relations);
+    t.dirty = isDirty(t, props, duplicates);
   }
   return { props, themes, relations, conflict_pairs, orphans, detail_ignored, unknown, reverted, ephemeral, purged };
 }

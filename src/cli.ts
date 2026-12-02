@@ -581,8 +581,11 @@ function cmdInbox(argv: string[]): void {
         clock: sourceClock(),
       });
     } catch (e) {
-      if (e instanceof BriefError) die(e.message);
-      throw e;
+      if (!(e instanceof BriefError)) throw e;
+      // 不能 die()：process.exit 会跳过外层 finally，只读快照（整库副本）就留在系统临时目录里
+      console.error(e.message);
+      process.exitCode = 1;
+      return;
     }
     if (values.json) process.stdout.write(JSON.stringify(res) + "\n");
     else console.log(formatInboxText(res, { kind }));
@@ -1558,8 +1561,8 @@ async function cmdScenes(argv: string[]): Promise<void> {
 
 const THEMES_USAGE = "用法: ab themes --backfill [--project <名>] [--limit N] [--concurrency 1-8] [--dry-run] [--json]";
 
-/** ab themes --backfill：存量主题归属回填（B1）。给已判过关系的 active 条目判主题，member 事件带运行 id，ab revert 整次撤销。 */
-async function cmdThemes(argv: string[]): Promise<void> {
+/** ab themes 的参数校验：非法输入在这里一次拒掉，之后相信合同。 */
+function parseThemesArgs(argv: string[]): { project?: string; limit?: number; concurrency?: number; dryRun: boolean; json: boolean } {
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
@@ -1576,23 +1579,29 @@ async function cmdThemes(argv: string[]): Promise<void> {
   if (!values.backfill || positionals.length) die(THEMES_USAGE);
   const limit = values.limit === undefined ? undefined : Number(values.limit);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
-  const concurrency = concurrencyFlag(values.concurrency);
-  const dryRun = values["dry-run"] === true;
+  return { project: values.project, limit, concurrency: concurrencyFlag(values.concurrency), dryRun: values["dry-run"] === true, json: values.json === true };
+}
+
+/** ab themes --backfill：存量主题归属回填（B1）。给已判过关系的 active 条目判主题，member 事件带运行 id，ab revert 整次撤销。 */
+async function cmdThemes(argv: string[]): Promise<void> {
+  const { json, ...parsed } = parseThemesArgs(argv);
+  const opts = { ...parsed, home: home() };
   // 预演只算计划：读快照，不创建、不迁移真实库，也不初始化模型和向量依赖
-  const handle = dryRun ? openReadOnlySnapshot(home(), "ab-themes-ro-") : null;
+  const handle = opts.dryRun ? openReadOnlySnapshot(home(), "ab-themes-ro-") : null;
   const store = handle?.store ?? open();
   try {
-    const opts = { project: values.project, limit, concurrency, dryRun, home: home() };
     const report = handle ? planThemeBackfill(store, opts) : await runThemeBackfill(workDeps(store, () => kickIfPending(store)), opts);
-    if (values.json) {
+    if (json) {
       const { verdicts, ...summary } = report;
       console.log(JSON.stringify(summary));
     } else {
-      console.log(formatThemeBackfill(report, dryRun));
+      console.log(formatThemeBackfill(report, opts.dryRun));
     }
     if (report.busy || report.errors > 0) process.exitCode = 1; // 驱动脚本靠退出码判断有没有批没判成
   } catch (e) {
-    die(e instanceof Error ? e.message : String(e));
+    // 不能在这里 die()：process.exit 会跳过 finally，预演的只读快照（整库副本）就留在系统临时目录里
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exitCode = 1;
   } finally {
     if (handle) handle.cleanup();
     else store.close();
@@ -1601,8 +1610,8 @@ async function cmdThemes(argv: string[]): Promise<void> {
 
 const KNOWLEDGE_USAGE = "用法: ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json]";
 
-/** ab knowledge --build：存量主题的原句知识批量生成（B2）。零模型，derive 事件带运行 id，ab revert 整次撤销。 */
-async function cmdKnowledge(argv: string[]): Promise<void> {
+/** ab knowledge 的参数校验：非法输入在这里一次拒掉，之后相信合同。 */
+function parseKnowledgeArgs(argv: string[]): { project?: string; limit?: number; dryRun: boolean; json: boolean } {
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
@@ -1618,22 +1627,30 @@ async function cmdKnowledge(argv: string[]): Promise<void> {
   if (!values.build || positionals.length) die(KNOWLEDGE_USAGE);
   const limit = values.limit === undefined ? undefined : Number(values.limit);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
-  const dryRun = values["dry-run"] === true;
+  return { project: values.project, limit, dryRun: values["dry-run"] === true, json: values.json === true };
+}
+
+/** ab knowledge --build：存量主题的原句知识批量生成（B2）。零模型，derive 事件带运行 id，ab revert 整次撤销。 */
+function cmdKnowledge(argv: string[]): void {
+  const { json, ...parsed } = parseKnowledgeArgs(argv);
+  const opts = { ...parsed, home: home() };
   // 预演只算计划：读快照，不创建、不迁移真实库
-  const handle = dryRun ? openReadOnlySnapshot(home(), "ab-knowledge-ro-") : null;
+  const handle = opts.dryRun ? openReadOnlySnapshot(home(), "ab-knowledge-ro-") : null;
   const store = handle?.store ?? open();
   try {
-    const opts = { project: values.project, limit, dryRun, home: home() };
-    const report = handle ? planKnowledgeBuild(store, opts) : await runKnowledgeBuild(workDeps(store, () => kickIfPending(store)), opts);
-    if (values.json) {
+    // 零模型零向量：不走 workDeps（它会读模型配置、查钥匙串），只给租约和收尾唤醒要用的三样
+    const report = handle ? planKnowledgeBuild(store, opts) : runKnowledgeBuild({ store, now: () => new Date(), afterRelease: () => kickIfPending(store) }, opts);
+    if (json) {
       const { themes, ...summary } = report;
       console.log(JSON.stringify(summary));
     } else {
-      console.log(formatKnowledgeBuild(report, dryRun));
+      console.log(formatKnowledgeBuild(report, opts.dryRun));
     }
     if (report.busy || report.errors > 0) process.exitCode = 1; // 驱动脚本靠退出码判断有没有主题没处理成
   } catch (e) {
-    die(e instanceof Error ? e.message : String(e));
+    // 不能在这里 die()：process.exit 会跳过 finally，预演的只读快照就留在系统临时目录里
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exitCode = 1;
   } finally {
     if (handle) handle.cleanup();
     else store.close();
@@ -1706,6 +1723,7 @@ async function cmdRelate(argv: string[]): Promise<void> {
   if (positionals.length !== 2 || (values.coexist === values.refines)) {
     die("用法: ab relate <id1> <id2> (--coexist | --refines) [--reason <说明>]");
   }
+  if (values.concurrency !== undefined) die("--concurrency 只用于 ab relate --backfill，手工关系裁决不接受");
   const store = open();
   try {
     const a = findByPrefix(store, positionals[0]);
@@ -2467,7 +2485,7 @@ const USAGE = `用法:
                                     显式解除误报冲突：--coexist 标记互补共存，--refines 标记 id1 补充细化 id2
   ab relate --backfill [--project <名>] [--limit N] [--concurrency 1-8] [--dry-run] [--json]
                                     存量关系回填：不看覆盖水位，只记关系、不改状态（duplicate 也不并入）；事件带运行 id，逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待判数与预计调用次数，不调模型
-                                    --concurrency N：最多 N 批模型请求同时在途（默认 4，主题回填默认 2，上限 8），提交仍按批次顺序在租约内逐批写，结果和串行一致；runs/<run>.json 记并发数和耗时（scenes、themes 同）
+                                    --concurrency N：最多 N 批模型请求同时在途（默认 4，关系回填和主题回填默认 2，上限 8），提交仍按批次顺序在租约内逐批写，结果和串行一致；runs/<run>.json 记并发数和耗时（scenes、themes 同）
   ab scenes --backfill [--project <名>] [--kind rule|pitfall|note|decision] [--limit N] [--concurrency 1-8] [--dry-run] [--json]
                                     存量场景回填：抽取模型给 active、场景为空、非偏好的条目判场景，非空才写 tag 事件（带运行 id）；用户确认过的条目也加，报告单独计数；空场景也算判过，撤销前不重判；逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 不调模型
   ab themes --backfill [--project <名>] [--limit N] [--concurrency 1-8] [--dry-run] [--json]
@@ -2527,6 +2545,7 @@ async function cmdCurate(argv: string[]): Promise<void> {
   });
   const root = home();
   if (values.undo) {
+    if (values.concurrency !== undefined) die("--concurrency 只用于审稿，--undo 不接受");
     const report = loadReport(root, values.undo);
     const store = open();
     try {
@@ -2688,7 +2707,7 @@ async function main(): Promise<void> {
     if (cmd === "revert") return cmdRevert(rest);
     if (cmd === "scenes") return await cmdScenes(rest);
     if (cmd === "themes") return await cmdThemes(rest);
-    if (cmd === "knowledge") return await cmdKnowledge(rest);
+    if (cmd === "knowledge") return cmdKnowledge(rest);
     if (cmd === "guidance") return cmdGuidance(rest);
     if (cmd === "audit") return cmdAudit(rest);
     if (cmd === "status" || cmd === "doctor") return cmdStatus(rest);

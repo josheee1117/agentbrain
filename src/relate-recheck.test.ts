@@ -143,9 +143,9 @@ test("批量给 duplicate、复核仍 duplicate：照旧并入", async () => {
   assert.equal(r.recheck.kept, 1);
 });
 
-test("复核调用报错：写 unsure（不并入、不归档），不重试", async () => {
+test("复核调用报错：写 unsure（不并入、不归档），带着被复核的目标，不重试", async () => {
   const e = env();
-  e.put("甲");
+  const target = e.put("甲");
   const subject = e.put("乙");
   const chat = fakeChat(DUP, "throw");
   const r = await e.run(chat);
@@ -154,7 +154,7 @@ test("复核调用报错：写 unsure（不并入、不归档），不重试", a
   assert.equal(e.count("archive"), 0);
   const rel = e.relates().at(-1);
   assert.equal(rel.outcome, "unsure");
-  assert.equal(rel.target, null);
+  assert.equal(rel.target, target, "多目标题里它要和同题别的结论一起写下，所以带着被复核的目标");
   assert.equal(rel.confirmed_by_recheck, false);
   assert.equal(chat.recheckCalls.length, 1, "失败不重试");
   assert.deepEqual({ asked: r.recheck.asked, kept: r.recheck.kept, changed: r.recheck.changed, failed: r.recheck.failed }, { asked: 1, kept: 0, changed: 1, failed: 1 });

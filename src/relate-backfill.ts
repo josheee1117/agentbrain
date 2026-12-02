@@ -10,9 +10,13 @@ import * as intake from "./intake.ts";
 import { failureDetail, parseJsonLoose } from "./llm.ts";
 import type { RelateBody } from "./l2.ts";
 import { applyVerdicts, buildRelateMessages, modelRelatedAmong, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
+import { FailureGate } from "./backfill-guard.ts";
 import { resolveConcurrency, runOrdered } from "./ordered-pool.ts";
 import { newRunId, runFile, saveRunReport } from "./runs.ts";
 import { LEASE_LOST_TEXT, LeaseLostError, RELATE_BATCH, emptyRecheckStats, formatRecheck, holdsLease, recheckCostly, relateTodo, type RecheckStats, type WorkDeps } from "./work.ts";
+
+/** 默认并发 2：真实模型对照（pm 单 39）并发 1/2/4/4 漏答（"回复里没有这一条的结论"）1/0/7/12 条，并发 4 漏答太多，默认降到 2。 */
+export const RELATE_DEFAULT_CONCURRENCY = 2;
 
 export interface BackfillOptions {
   /** 项目名；不给就是全库。 */
@@ -20,7 +24,7 @@ export interface BackfillOptions {
   /** 一次最多处理多少条主语；不给就处理完。 */
   limit?: number;
   dryRun: boolean;
-  /** 同时在途的模型请求数（1 到 8，默认 4）；提交仍按批次顺序。 */
+  /** 同时在途的模型请求数（1 到 8，默认 2）；提交仍按批次顺序。 */
   concurrency?: number;
   /** 逐条结论文件写到 `<home>/runs/<run>.json`。 */
   home: string;
@@ -64,22 +68,34 @@ type BackfillChat = Extract<WorkDeps["chat"], { chat: unknown }>;
 type BatchVerdicts = ReturnType<typeof parseRelate>;
 
 /** 问模型并校验一批；模型出错记进报告并返回 null，别的批照常。回来后验租：被接管抛 LeaseLostError，旧进程什么都不再写。 */
-async function judgeBackfillBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: RelateItem[], report: BackfillReport): Promise<{ verdicts: BatchVerdicts; model: string } | null> {
+async function judgeBackfillBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: RelateItem[], report: BackfillReport, gate: FailureGate): Promise<{ verdicts: BatchVerdicts; model: string } | null> {
+  const db = deps.store.workDb;
   let model = chat.model;
   let verdicts: BatchVerdicts | null = null;
   let failure: unknown = null;
+  // 调用数和 token 一个口径：发出一次记一次调用，收到用量后累计 token，再验租；只有模型请求和解析在 try 里，本地写库错误直接抛出
+  report.calls++;
+  intake.spend(db, deps.now(), 1, 0);
+  let reply: Awaited<ReturnType<BackfillChat["chat"]>> | null = null;
   try {
-    const r = await chat.chat(buildRelateMessages(batch), { json: true });
-    report.calls++;
-    report.tokens += r.tokens;
-    if (r.model) model = r.model;
-    intake.spend(deps.store.workDb, deps.now(), 1, r.tokens);
-    verdicts = parseRelate(parseJsonLoose(r.message.content), batch);
+    reply = await chat.chat(buildRelateMessages(batch), { json: true });
   } catch (e) {
     failure = e;
   }
+  if (reply) {
+    report.tokens += reply.tokens;
+    if (reply.model) model = reply.model;
+    intake.spend(db, deps.now(), 0, reply.tokens);
+    try {
+      verdicts = parseRelate(parseJsonLoose(reply.message.content), batch);
+    } catch (e) {
+      failure = e;
+    }
+  }
   // 失租优先于模型失败：旧进程的任何结论、任何后续写入都不再认
   if (!intake.renewLease(deps.store.workDb, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
+  if (verdicts) gate.succeeded();
+  else gate.failed(failure);
   if (!verdicts) {
     report.errors++;
     report.problems.push(`${batch.length} 条这一批没判（${batch.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${failureDetail(failure)}`);
@@ -93,8 +109,8 @@ async function judgeBackfillBatch(deps: WorkDeps, chat: BackfillChat, holder: st
  * 复核的计数先记在本批自己的 stats 里再并入报告：并发时共用一份会让"前后差值"混进别的批。
  * 复核期间被接管抛 LeaseLostError，这一批一条都不写。
  */
-async function askRelateBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: RelateItem[], report: BackfillReport): Promise<{ verdicts: BatchVerdicts; model: string } | null> {
-  const judged = await judgeBackfillBatch(deps, chat, holder, batch, report);
+async function askRelateBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: RelateItem[], report: BackfillReport, gate: FailureGate): Promise<{ verdicts: BatchVerdicts; model: string } | null> {
+  const judged = await judgeBackfillBatch(deps, chat, holder, batch, report, gate);
   if (!judged) return null;
 
   const mine = emptyRecheckStats();
@@ -164,11 +180,13 @@ async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: strin
   const batches: RelateItem[][] = [];
   for (let i = 0; i < items.length; i += RELATE_BATCH) batches.push(items.slice(i, i + RELATE_BATCH));
   const fence = (tx: DatabaseSync) => holdsLease(tx, holder, deps.now());
+  const gate = new FailureGate(report.concurrency);
   let sent = 0;
   const next = () => {
+    if (gate.stopped) return null; // 整体故障：不再发新批，没发的留在待判
     const batch = batches[sent++];
     if (!batch) return null;
-    return async () => ({ batch, answer: await askRelateBatch(deps, chat, holder, batch, report) });
+    return async () => ({ batch, answer: await askRelateBatch(deps, chat, holder, batch, report, gate) });
   };
   await runOrdered(report.concurrency, next, ({ batch, answer }) => {
     if (!answer) return;
@@ -176,11 +194,16 @@ async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: strin
     report.wallMs = deps.now().getTime() - startedAt;
     saveRunReport(opts.home, run, report);
   });
+  if (gate.stopped) {
+    report.errors++;
+    report.problems.push(`${gate.stopped}，停发新批，没发的 ${batches.length - sent} 批留在待判`);
+  }
 }
 
 export async function runRelateBackfill(deps: WorkDeps, opts: BackfillOptions): Promise<BackfillReport> {
+  const startedAt = deps.now().getTime(); // 耗时从入口算起，含取租约、向量同步和规划
   const { store } = deps;
-  const concurrency = resolveConcurrency(opts.concurrency);
+  const concurrency = resolveConcurrency(opts.concurrency, RELATE_DEFAULT_CONCURRENCY);
   const projectId = resolveProjectId(store, opts.project);
   if (opts.dryRun) {
     const { report } = planRelate(store, opts, projectId);
@@ -203,7 +226,6 @@ export async function runRelateBackfill(deps: WorkDeps, opts: BackfillOptions): 
     report.run = newRunId("relate", deps.now());
     report.file = runFile(opts.home, report.run);
     report.concurrency = concurrency;
-    const startedAt = deps.now().getTime();
     try {
       await judgeAllBatches(deps, chat, holder, items, opts, report, startedAt);
     } catch (e) {
@@ -227,7 +249,7 @@ export function formatBackfill(r: BackfillReport, dryRun: boolean): string {
   const dist = Object.entries(r.outcomes).filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n}`).join("，");
   return [
     `运行 ${r.run}：待判 ${r.pending} 条，这次处理 ${r.selected} 条，写下 ${r.judged} 条主语的结论（${dist || "无"}），模型调用 ${r.calls} 次，${r.tokens} token，出错 ${r.errors}，并发 ${r.concurrency}，耗时 ${Math.round(r.wallMs / 1000)} 秒`,
-    ...(r.recheck.asked ? [`关系复核（duplicate / supersedes 写前单对再问）: ${formatRecheck(r.recheck)}，其中复核调用失败 ${r.recheck.failed} 次，复核花 ${r.recheck.tokens} token（占总数 ${Math.round((r.recheck.tokens / r.tokens) * 100)}%）`] : []),
+    ...(r.recheck.asked ? [`关系复核（duplicate / supersedes 写前单对再问）: ${formatRecheck(r.recheck)}，其中复核调用失败 ${r.recheck.failed} 次，复核花 ${r.recheck.tokens} token（占总数 ${r.tokens > 0 ? Math.round((r.recheck.tokens / r.tokens) * 100) : 0}%）`] : []),
     ...(r.judged ? [`逐条结论：${r.file}`, `整次撤销：ab revert ${r.run}`] : ["本次没写任何事件，没有可撤销的运行。"]),
     ...r.problems.map((p) => `问题：${p}`),
   ].join("\n");

@@ -116,6 +116,9 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     # B2：标脏与原句知识。knowledge.test.ts 覆盖生成、条件覆盖校验拒收坏输出、早停与新版、六类变化追踪、排空循环里的位置、批量命令与撤销（假模型、零模型调用）；
     # knowledge-cli.test.ts 真跑 ab 子进程：relate --backfill → themes --backfill → knowledge --build → ab get 主题 → 改标签后 ab work --drain 只写核对事件 → ab revert
     step knowledge node --test src/knowledge.test.ts src/knowledge-cli.test.ts
+    # 单 44（修单 35/36 复审与 B2 向内审查）：多目标题复核结论保留目标、交叉改判降 unsure、备用渠道溯源、回填失租记账、撤销建题运行回到待判、主题回填与知识构建失租仍写报告、
+    # 核对事件绑定被核对版本（revert 后不嫁接旧版）、覆盖校验、预演报错不留临时快照（真实 CLI 看 TMPDIR）、knowledge --build 不查钥匙串（真实 CLI + 记录用的 security 桩）
+    step review37-fixes node --test src/fix-review37.test.ts src/fix-review37-knowledge.test.ts
     step change-prescreen node --test src/changeverify.test.ts src/registry.test.ts
     step cli-stale-guard env AB1_EVIDENCE="$EV/stale-guard" node --test --test-name-pattern="^ab-1" src/stale-cli.test.ts
     step cli-change-verify env AB1_EVIDENCE="$EV/change-verify" node --test --test-name-pattern="^ab-2" src/stale-cli.test.ts

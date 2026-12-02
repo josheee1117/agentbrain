@@ -106,8 +106,10 @@ export function deriveVerbatim(theme: Theme, proj: Projection): VerbatimDraft {
 // ---------- 校验 ----------
 
 /**
- * 机械校验加条件覆盖：每个要点有引用、引用都是当前有效成员；每个成员的每条条件都出现在引用它的某个要点的 conditions 里
- * （去重不能吞掉独有条件，条件挪到引用别的条目的要点上也不算）。原句方式下不会不过，C 单的归纳输出复用它拒收坏输出。
+ * 机械校验：每个要点有引用、引用都是当前有效成员；每个有效成员至少被一个要点引用（条目不能整条丢掉，无条件的红线规则也一样）；
+ * 每个成员的每条条件都出现在引用它的某个要点的 conditions 里（去重不能吞掉独有条件，条件挪到引用别的条目的要点上也不算）；
+ * 成员之间的冲突要么同在一个要点的引用里，要么有引用该成员、conflict 里写着对方的要点（冲突双方都得留下）。
+ * 原句方式下不会不过，C 单的归纳输出复用它拒收坏输出。
  */
 export function checkCoverage(points: KnowledgePoint[], members: Proposition[]): CoverageCheck {
   const ids = new Set(members.map((m) => m.id));
@@ -117,8 +119,12 @@ export function checkCoverage(points: KnowledgePoint[], members: Proposition[]):
     for (const id of pt.cites) if (!ids.has(id)) missing.push(`要点 ${i + 1} 引用了不是当前成员的条目 ${short(id)}`);
   });
   for (const m of members) {
+    if (!points.some((pt) => pt.cites.includes(m.id))) missing.push(`[${short(m.id)}] 没被任何要点引用`);
     for (const condition of conditionsOf(m)) {
       if (!points.some((pt) => pt.cites.includes(m.id) && pt.conditions.includes(condition))) missing.push(`[${short(m.id)}] 的条件没进引用它的要点: ${condition}`);
+    }
+    for (const other of m.conflicts.filter((id) => ids.has(id))) {
+      if (!points.some((pt) => pt.cites.includes(m.id) && (pt.cites.includes(other) || pt.conflict?.includes(other)))) missing.push(`[${short(m.id)}] 和 [${short(other)}] 的冲突没留在引用它的要点里`);
     }
   }
   return { ok: missing.length === 0, missing };
@@ -157,6 +163,8 @@ function planOne(proj: Projection, themeId: string, run: string | undefined): { 
   const unchanged = theme.knowledge !== null && samePoints(theme.knowledge.points, draft.points);
   const body: DeriveBody = {
     theme: themeId, mode: "verbatim", points: unchanged ? null : draft.points, basis: draft.basis, groups: draft.groups, sessions: draft.sessions, check,
+    // 核对事件记下它核对的是哪一版：那一版之后被 ab revert 撤销时，这条核对不能挂到更早的版本上
+    ...(unchanged ? { of: theme.knowledge!.event_id } : {}),
     ...(run ? { run } : {}),
   };
   return {

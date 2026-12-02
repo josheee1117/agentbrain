@@ -12,6 +12,7 @@ import { isBatchRunId, SCENES, type PropKind, type Proposition, type Scene } fro
 import { failureDetail, parseJsonLoose, promptVersion, type ChatMessage } from "./llm.ts";
 import { resolveProjectId } from "./relate-backfill.ts";
 import { sanitize } from "./sanitize.ts";
+import { FailureGate } from "./backfill-guard.ts";
 import { resolveConcurrency, runOrdered } from "./ordered-pool.ts";
 import { newRunId, runFile, saveRunReport } from "./runs.ts";
 import { LEASE_LOST_TEXT, LeaseLostError, holdsLease, type WorkDeps } from "./work.ts";
@@ -150,21 +151,33 @@ function parseScenes(raw: unknown, count: number): (Scene[] | null)[] {
 type BackfillChat = Extract<WorkDeps["chat"], { chat: unknown }>;
 
 /** 问模型并校验一批；模型出错记进报告并返回 null，别的批照常。回来后验租：被接管抛 LeaseLostError，旧进程什么都不再写。 */
-async function judgeSceneBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: Proposition[], report: SceneBackfillReport): Promise<(Scene[] | null)[] | null> {
+async function judgeSceneBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: Proposition[], report: SceneBackfillReport, gate: FailureGate): Promise<(Scene[] | null)[] | null> {
+  const db = deps.store.workDb;
   let scenes: (Scene[] | null)[] | null = null;
   let failure: unknown = null;
+  // 调用数和 token 一个口径：发出一次记一次调用，收到用量后累计 token，再验租；只有模型请求和解析在 try 里，本地写库错误直接抛出
+  report.calls++;
+  intake.spend(db, deps.now(), 1, 0);
+  let reply: Awaited<ReturnType<BackfillChat["chat"]>> | null = null;
   try {
-    const r = await chat.chat(buildMessages(batch), { json: true });
-    report.calls++;
-    report.tokens += r.tokens;
-    if (r.model) report.model = r.model;
-    intake.spend(deps.store.workDb, deps.now(), 1, r.tokens);
-    scenes = parseScenes(parseJsonLoose(r.message.content), batch.length);
+    reply = await chat.chat(buildMessages(batch), { json: true });
   } catch (e) {
     failure = e;
   }
+  if (reply) {
+    report.tokens += reply.tokens;
+    if (reply.model) report.model = reply.model;
+    intake.spend(db, deps.now(), 0, reply.tokens);
+    try {
+      scenes = parseScenes(parseJsonLoose(reply.message.content), batch.length);
+    } catch (e) {
+      failure = e;
+    }
+  }
   // 失租优先于模型失败：旧进程的任何结论、任何后续写入都不再认
   if (!intake.renewLease(deps.store.workDb, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
+  if (scenes) gate.succeeded();
+  else gate.failed(failure);
   if (!scenes) {
     report.errors++;
     report.problems.push(`${batch.length} 条这一批没判（${batch.map((b) => b.id.slice(0, 8)).join("、")}）: ${failureDetail(failure)}`);
@@ -228,11 +241,13 @@ async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: strin
   const batches: Proposition[][] = [];
   for (let i = 0; i < items.length; i += SCENE_BATCH) batches.push(items.slice(i, i + SCENE_BATCH));
   const fence = () => holdsLease(deps.store.workDb, holder, deps.now());
+  const gate = new FailureGate(report.concurrency);
   let sent = 0;
   const next = () => {
+    if (gate.stopped) return null; // 整体故障：不再发新批，没发的留在待判
     const batch = batches[sent++];
     if (!batch) return null;
-    return async () => ({ batch, scenes: await judgeSceneBatch(deps, chat, holder, batch, report) });
+    return async () => ({ batch, scenes: await judgeSceneBatch(deps, chat, holder, batch, report, gate) });
   };
   await runOrdered(report.concurrency, next, ({ batch, scenes }) => {
     if (!scenes) return;
@@ -241,9 +256,14 @@ async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: strin
     report.wallMs = deps.now().getTime() - startedAt;
     saveRunReport(opts.home, run, report);
   });
+  if (gate.stopped) {
+    report.errors++;
+    report.problems.push(`${gate.stopped}，停发新批，没发的 ${batches.length - sent} 批留在待判`);
+  }
 }
 
 export async function runSceneBackfill(deps: WorkDeps, opts: SceneBackfillOptions): Promise<SceneBackfillReport> {
+  const startedAt = deps.now().getTime(); // 耗时从入口算起，含取租约和规划
   const { store } = deps;
   const concurrency = resolveConcurrency(opts.concurrency);
   const projectId = resolveProjectId(store, opts.project);
@@ -267,7 +287,6 @@ export async function runSceneBackfill(deps: WorkDeps, opts: SceneBackfillOption
     report.file = runFile(opts.home, report.run);
     report.model = chat.model;
     report.concurrency = concurrency;
-    const startedAt = deps.now().getTime();
     try {
       await judgeAllBatches(deps, chat, holder, items, opts, report, startedAt);
     } catch (e) {

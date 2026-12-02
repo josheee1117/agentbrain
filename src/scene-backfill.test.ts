@@ -202,7 +202,7 @@ test("模型调用失败：这一批不写、记问题、已判的批保留；�
     return fakeChat(Object.fromEntries(labels.map((l) => [l, ["code"]])))(msgs);
   }) as Chat;
   const r = await run(e, flaky);
-  assert.deepEqual([r.judged, r.errors, r.calls], [SCENE_BATCH, 1, 1]);
+  assert.deepEqual([r.judged, r.errors, r.calls], [SCENE_BATCH, 1, 2], "失败的请求也算发出过一次调用");
   assert.match(r.problems[0], /网络断了/);
   assert.equal(e.tagEvents().length, SCENE_BATCH);
   assert.ok(intake.acquireLease(e.store.workDb, new Date()), "租约已释放");
