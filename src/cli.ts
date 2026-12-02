@@ -24,7 +24,7 @@ import { allowedTranscript } from "./transcript-file.ts";
 import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
 import { formatSceneBackfill, runSceneBackfill } from "./scene-backfill.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
-import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, type WorkDeps } from "./work.ts";
+import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject } from "./changeverify.ts";
 import { loadSpecs, synthesizeProject } from "./synthesize.ts";
 import * as intake from "./intake.ts";
@@ -702,8 +702,8 @@ async function cmdRemember(argv: string[]): Promise<void> {
     if (!confirmed) out += `\n未确认：不进 brief，用户认可后 ab confirm ${short(id)}`;
     const reason = await updateVectors(store);
     if (reason) out += `\n向量未更新：${reason}`;
-    kickAfterWrite(store);
     console.log(out);
+    kickAfterWrite(store);
   } finally {
     store.close();
   }
@@ -1019,8 +1019,8 @@ async function cmdCorrect(argv: string[]): Promise<void> {
     if (!values.confirmed) out += `\n未确认：不进 brief，也不替代旧条目，用户认可后 ab confirm ${short(id)}`;
     const reason = await updateVectors(store);
     if (reason) out += `\n向量未更新：${reason}`;
-    kickAfterWrite(store);
     console.log(out);
+    kickAfterWrite(store);
   } finally {
     store.close();
   }
@@ -1051,10 +1051,10 @@ function cmdConfirm(argv: string[]): void {
         intake.dequeueReverify(tx, p.id);
       });
     } else store.lifecycle("confirm", p.id, det?.session_id ?? null);
-    kickAfterWrite(store);
     console.log(`已确认${p.stale ? "并清除与代码不符标记" : ""} [${short(p.id)}] ${p.text}`);
     // §12.6.7 T7：在 agent 会话里执行也记成用户确认，所以把这件事说出来，并记下是哪个会话执行的
     if (det) console.log(`这次记为用户确认，由 ${det.host} 会话 ${(det.session_id ?? "未知").slice(0, 8)} 执行。只有用户明确说认可时才该执行这条命令；如果不是，请如实告诉用户。`);
+    kickAfterWrite(store);
   } finally {
     store.close();
   }
@@ -1084,7 +1084,12 @@ async function cmdVerify(argv: string[]): Promise<void> {
             if (!result.head) throw new Error("项目主干提交不可用");
             result.run = await verifyQueuedForProject(deps, entry, result.head, holder);
           }
-        } finally { if (holder) intake.releaseLease(store.workDb, holder); }
+        } finally {
+          if (holder) {
+            intake.releaseLease(store.workDb, holder);
+            kickIfPending(store);
+          }
+        }
       } catch (e) { die((e instanceof Error ? e.message : String(e)).split("\n")[0]); }
       if (values.json) console.log(JSON.stringify(result));
       else {
@@ -1289,6 +1294,7 @@ async function cmdSynthesize(argv: string[]): Promise<void> {
         if (result.vectorWarning) lines.push(`向量未更新：${result.vectorWarning}`);
         console.log(lines.join("\n"));
       }
+      if (!result.dryRun && result.created.length > 0) kickAfterWrite(handle.store);
     }
   } finally {
     handle.cleanup();
@@ -1309,8 +1315,8 @@ function cmdArchive(argv: string[]): void {
     const p = findByPrefix(store, positionals[0]);
     const found = detectHost();
     store.lifecycle(values.reactivate ? "reactivate" : "archive", p.id, found.ok ? (found.detection?.session_id ?? null) : null);
-    kickAfterWrite(store);
     console.log(`${values.reactivate ? "已恢复" : "已归档"} [${short(p.id)}] ${p.text}`);
+    kickAfterWrite(store);
   } finally {
     store.close();
   }
@@ -1380,13 +1386,13 @@ function cmdTag(argv: string[]): void {
       if (!anchorInfo.isNone && anchorInfo.anchorHead) body.anchor_head = anchorInfo.anchorHead;
     }
     store.lifecycle("tag", p.id, null, body);
-    kickAfterWrite(store);
     const out: string[] = [];
     if (hasScene) out.push(scenes!.length ? `已设场景 [${short(p.id)}] ${scenes!.join(",")}: ${p.text}` : `已清空场景 [${short(p.id)}]: ${p.text}`);
     if (anchorInfo) out.push(anchorInfo.isNone ? `已清空锚点 [${short(p.id)}]: ${p.text}` : `已设锚点 [${short(p.id)}] ${anchorInfo.anchors!.join("，")}: ${p.text}`);
     if (hasRedline) out.push(body.redline ? `已设为安全红线（豁免衰减） [${short(p.id)}]: ${p.text}` : `已取消安全红线 [${short(p.id)}]: ${p.text}`);
     if (hasOnDemand) out.push(body.on_demand ? `已设为按需检索（不进被动 brief） [${short(p.id)}]: ${p.text}` : `已恢复进被动 brief [${short(p.id)}]: ${p.text}`);
     console.log(out.join("\n"));
+    kickAfterWrite(store);
   } finally {
     store.close();
   }
@@ -1429,6 +1435,7 @@ async function cmdRelateBackfill(values: { project?: string; limit?: string; "dr
   const store = open();
   try {
     const report = await runRelateBackfill(workDeps(store), { project: values.project, limit, dryRun, home: home() });
+    if (!dryRun && !report.busy) kickIfPending(store);
     if (values.json) {
       const { verdicts, ...summary } = report;
       console.log(JSON.stringify(summary));
@@ -1473,6 +1480,7 @@ async function cmdScenes(argv: string[]): Promise<void> {
   const store = open();
   try {
     const report = await runSceneBackfill(workDeps(store), { ...opts, home: home() });
+    if (!opts.dryRun && !report.busy) kickIfPending(store);
     if (json) {
       const { verdicts, ...summary } = report;
       console.log(JSON.stringify(summary));
@@ -1776,17 +1784,41 @@ function spawnWork(args: string[]): void {
     stdio: ["ignore", out, out],
     env: process.env,
   });
+  // 拉不起来（找不到可执行文件、fork 失败）不能让写命令崩：标记已在库里，巡检会接着做
+  child.on("error", () => {});
   child.unref();
   if (typeof out === "number") closeSync(out);
 }
 
+/** 唤醒后台判定失败不能推翻已经成功的写命令：标记在库里，巡检接着做；只在 stderr 说一声。 */
+function tryWake(wake: () => void): void {
+  try {
+    wake();
+  } catch (e) {
+    console.error(`唤醒后台判定失败（写入已成功，标记留在库里，巡检会接着做）：${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
 /**
- * 手工写命令（remember / correct / confirm / archive / tag）提交成功后调：记"有活"标记，没有存活的持有者就拉一个 ab work --drain。
- * 批量命令（ab relate --backfill、ab scenes --backfill）和 ab work 自己不调它（A4）。
+ * 手工写命令（remember / correct / confirm / archive / tag / synthesize）提交并打印成功之后调：记"有活"标记，没有存活的持有者就拉一个 ab work --drain。
+ * 批量命令（ab relate --backfill、ab scenes --backfill）和 ab work 自己不调它，它们用 kickIfPending（A4）。
  */
 function kickAfterWrite(store: Store): void {
-  requestWork(store);
-  kickWork(store.workDb, new Date(), () => spawnWork(["--drain"]));
+  tryWake(() => {
+    requestWork(store);
+    kickWork(store.workDb, new Date(), () => spawnWork(["--drain"]));
+  });
+}
+
+/**
+ * 持过工作租约的命令（回填、核验、ab work、purge、restore……）释放租约后调：
+ * 它们持租约期间手工写入的唤醒被 kickWork 当成"持有者会再查"而放过，这里补查一次。
+ * 自己不写标记：没有人请求过时 workPending 为假，什么都不拉。
+ */
+function kickIfPending(store: Store): void {
+  tryWake(() => {
+    if (workPending(store.workDb)) kickWork(store.workDb, new Date(), () => spawnWork(["--drain"]));
+  });
 }
 
 /**
@@ -1927,6 +1959,7 @@ async function cmdWork(argv: string[]): Promise<void> {
     strict: true,
   });
   if (values.redo && !values.session) die("--redo 必须和 --session 一起用");
+  if (values.drain && values["dry-run"]) die("--drain 不支持 --dry-run");
   if (values.runs) {
     const runs = listTopicRuns(home());
     console.log(runs.length ? runs.join("\n") : `没有话题沉淀运行记录（${topicReportDir(home())}）。`);
@@ -1947,6 +1980,7 @@ async function cmdWork(argv: string[]): Promise<void> {
       if (!r.archived.length && !r.kept.length) console.log(`L1 里没有 ${values.undo} 写的条目。`);
     } finally {
       intake.releaseLease(store.workDb, holder!);
+      kickIfPending(store);
       store.close();
     }
     return;
@@ -1958,15 +1992,18 @@ async function cmdWork(argv: string[]): Promise<void> {
       sweep: values.sweep === true,
       dryRun: values["dry-run"] === true,
       redo: values.redo === true,
+      drainOnly: values.drain === true && !values.session && !values.sweep,
     };
     // --session（钩子）和 --sweep（巡检）跑完原有处理后都进排空循环；--drain 只排空，不处理会话（A4）
-    const drain = (values.drain || values.session || values.sweep) && !workOpts.dryRun;
+    const drain = values.drain || values.session || values.sweep;
     const label = `ab work${values.sweep ? " --sweep" : values.session ? ` --session ${values.session}` : ""}${values.drain ? " --drain" : ""}`;
     const r = await (drain ? runWorkDrain : runWork)(workDeps(store), workOpts);
     if (r.busy) {
       console.log(`${new Date().toISOString()} ${label}：另一个 ab work 正在运行，本次跳过。`);
       return;
     }
+    // 无参 ab work 一轮判不完也不排空：释放租约后补查期间手工写入的标记（排空模式自己会再查，出错时不能再拉，免得空转）
+    if (!drain && !workOpts.dryRun) kickIfPending(store);
     if (values["dry-run"]) {
       console.log(r.dry.length ? r.dry.map((d) => `${d.session}: 待处理窗口 ${d.windows}，${d.chars} 字`).join("\n") : "没有待处理的会话。");
       return;
@@ -2057,6 +2094,7 @@ async function cmdPurge(argv: string[]): Promise<void> {
       if (!report.complete) process.exitCode = 2;
     } finally {
       intake.releaseLease(store.workDb, holder!);
+      kickIfPending(store);
     }
   } finally {
     store.close();
@@ -2115,6 +2153,7 @@ function cmdRestore(argv: string[]): void {
       );
     } finally {
       intake.releaseLease(store.workDb, holder!);
+      kickIfPending(store);
     }
   } finally {
     store.close();

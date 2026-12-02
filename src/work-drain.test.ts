@@ -10,6 +10,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 
 import { Store, type Embedder } from "./store.ts";
@@ -68,6 +69,7 @@ function env() {
 }
 
 const DRAIN = { sweep: false, dryRun: false } as const;
+const DRAIN_ONLY = { ...DRAIN, drainOnly: true } as const;
 
 test("待判 25 批：ab work --drain 一个进程判完；不带 drain 一轮最多 10 次调用", async () => {
   const legacy = env();
@@ -80,7 +82,7 @@ test("待判 25 批：ab work --drain 一个进程判完；不带 drain 一轮�
   const e = env();
   for (let i = 0; i < 25 * RELATE_BATCH; i++) e.put(`n${i}`);
   const chat = fakeChat(e.clock);
-  const r = await runWorkDrain(e.deps(chat), { ...DRAIN, drain: { deadline: new Date(e.clock.t + DRAIN_MAX_MS) } });
+  const r = await runWorkDrain(e.deps(chat), DRAIN_ONLY);
   assert.equal(chat.calls.length, 25);
   assert.equal(r.relate.unrelated, 25 * RELATE_BATCH);
   assert.equal(e.todo(), 0);
@@ -93,7 +95,7 @@ test("持有者处理中途有新写入：退出前会再判新条目，标记�
   for (let i = 0; i < 2 * RELATE_BATCH; i++) e.put(`n${i}`);
   let late = "";
   const chat = fakeChat(e.clock, { side: { 1: () => { late = e.write("late"); } } });
-  await runWorkDrain(e.deps(chat), { ...DRAIN, drain: { deadline: new Date(e.clock.t + DRAIN_MAX_MS) } });
+  await runWorkDrain(e.deps(chat), DRAIN_ONLY);
   assert.equal(chat.calls.length, 3, "两批存量 + 一批中途写入的");
   assert.ok(chat.calls.some((c) => c[1].content!.includes("late")), "中途写入的条目被判了");
   assert.equal(e.store.project().props.get(late)!.judged !== null, true);
@@ -117,7 +119,7 @@ test("释放后再查：写入方在持有者最后一次检查之后、释放�
       verdict = kickWork(e.store.workDb, new Date(e.clock.t), () => { spawns++; });
     },
   });
-  await runWorkDrain(deps, { ...DRAIN, drain: { deadline: new Date(e.clock.t + DRAIN_MAX_MS) } });
+  await runWorkDrain(deps, DRAIN_ONLY);
   assert.equal(verdict, "held", "写入方看到忙，不拉新进程");
   assert.equal(spawns, 0);
   assert.equal(e.store.project().props.get(late)!.judged !== null, true, "释放后再查把它判了");
@@ -130,14 +132,14 @@ test("撞上硬上限：退出并保留标记，下一次接着做完", async ()
   for (let i = 0; i < 25 * RELATE_BATCH; i++) e.put(`n${i}`);
   requestWork(e.store);
   const chat = fakeChat(e.clock, { stepMs: MIN });
-  const r1 = await runWorkDrain(e.deps(chat), { ...DRAIN, drain: { deadline: new Date(e.clock.t + DRAIN_MAX_MS) } });
+  const r1 = await runWorkDrain(e.deps(chat), DRAIN_ONLY);
   assert.equal(chat.calls.length, DRAIN_MAX_MS / MIN, "每次调用 1 分钟，20 分钟上限内只做 20 次");
   assert.equal(r1.drain?.outcome, "capped");
   assert.equal(e.todo(), 5 * RELATE_BATCH);
   assert.equal(workPending(e.store.workDb), true, "标记还在，等巡检或下次触发");
   assert.equal(intake.leaseHeld(e.store.workDb, new Date(e.clock.t)), false);
 
-  const r2 = await runWorkDrain(e.deps(chat), { ...DRAIN, drain: { deadline: new Date(e.clock.t + DRAIN_MAX_MS) } });
+  const r2 = await runWorkDrain(e.deps(chat), DRAIN_ONLY);
   assert.equal(r2.drain?.outcome, "empty");
   assert.equal(e.todo(), 0);
   assert.equal(workPending(e.store.workDb), false);
@@ -148,7 +150,7 @@ test("模型出错：不空转，留着标记退出", async () => {
   for (let i = 0; i < 2 * RELATE_BATCH; i++) e.put(`n${i}`);
   requestWork(e.store);
   const chat = fakeChat(e.clock, { fail: true });
-  const r = await runWorkDrain(e.deps(chat), { ...DRAIN, drain: { deadline: new Date(e.clock.t + DRAIN_MAX_MS) } });
+  const r = await runWorkDrain(e.deps(chat), DRAIN_ONLY);
   assert.equal(chat.calls.length, 1);
   assert.equal(r.drain?.outcome, "errors");
   assert.equal(workPending(e.store.workDb), true);
@@ -183,6 +185,118 @@ test("requestWork：标记只增不减，等于提交后的 L1 最大 seq", () =
   assert.equal(requestWork(e.store), max, "没有新事件时不变");
 });
 
+// ---------- A4 审查修复（卡 24） ----------
+
+const requestedSeq = (store: Store) => Number(intake.meta(store.workDb, "work_requested_seq") ?? 0);
+const doneSeq = (store: Store) => Number(intake.meta(store.workDb, "work_done_seq") ?? 0);
+const vecTotal = (dir: string) => {
+  const db = new DatabaseSync(join(dir, "index.db"));
+  try { return (db.prepare("SELECT COUNT(*) AS n FROM vecs").get() as { n: number }).n; } finally { db.close(); }
+};
+
+test("向量积压超过单次 200 条：排空到没有积压再判，新条目被判、水位不提前", async () => {
+  const dir = join(base, `e${n++}`);
+  mkdirSync(dir);
+  const store = new Store(join(dir, "store.db"), join(dir, "index.db"));
+  const pid = store.ensureProject("alpha");
+  const clock = { t: Date.parse("2026-12-02T00:00:00Z") };
+  for (let i = 0; i < 205; i++) store.remember(pid, null, false, { kind: "rule", text: `${BASE_TEXT} old${i}`, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
+  ensureRelateWatermark(store);
+  const fresh = store.remember(pid, null, false, { kind: "rule", text: `${BASE_TEXT} fresh`, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
+  requestWork(store);
+  const chat = fakeChat(clock);
+  const deps: WorkDeps = {
+    store, now: () => new Date(clock.t), chat: { chat, model: "fake-llm" }, embedder: fakeEmbed,
+    registry: [], registryDir: dir, resolveProject: () => null, projectId: (name) => store.ensureProject(name),
+  };
+  const r = await runWorkDrain(deps, DRAIN_ONLY);
+  assert.equal(r.drain?.outcome, "empty");
+  assert.equal(vecTotal(dir), 206, "206 条向量都算完了");
+  assert.notEqual(store.project().props.get(fresh)!.judged, null, "新条目被判了");
+  assert.equal(workPending(store.workDb), false);
+});
+
+test("向量排空中途撞墙钟上限：按撞上限处理，不推进 work_done_seq", async () => {
+  const dir = join(base, `e${n++}`);
+  mkdirSync(dir);
+  const store = new Store(join(dir, "store.db"), join(dir, "index.db"));
+  const pid = store.ensureProject("alpha");
+  const clock = { t: Date.parse("2026-12-02T00:00:00Z") };
+  for (let i = 0; i < 205; i++) store.remember(pid, null, false, { kind: "rule", text: `${BASE_TEXT} old${i}`, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
+  ensureRelateWatermark(store);
+  store.remember(pid, null, false, { kind: "rule", text: `${BASE_TEXT} fresh`, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
+  requestWork(store);
+  const slowEmbed: Embedder = Object.assign(async (texts: string[]) => { clock.t += DRAIN_MAX_MS + 1; return fakeEmbed(texts); }, { model: "fake-embed" });
+  const chat = fakeChat(clock);
+  const deps: WorkDeps = {
+    store, now: () => new Date(clock.t), chat: { chat, model: "fake-llm" }, embedder: slowEmbed,
+    registry: [], registryDir: dir, resolveProject: () => null, projectId: (name) => store.ensureProject(name),
+  };
+  const r = await runWorkDrain(deps, DRAIN_ONLY);
+  assert.equal(r.drain?.outcome, "capped");
+  assert.equal(chat.calls.length, 0, "向量没同步完不判");
+  assert.equal(doneSeq(store), 0, "水位没动");
+  assert.equal(workPending(store.workDb), true);
+});
+
+test("租约被接管：旧进程模型返回后不写 relate、不推 work_done_seq", async () => {
+  const e = env();
+  for (let i = 0; i < 2 * RELATE_BATCH; i++) e.put(`n${i}`);
+  requestWork(e.store);
+  const judgedCount = () => [...e.store.project().props.values()].filter((x) => x.judged !== null).length;
+  const before = judgedCount();
+  let other: string | null = null;
+  const chat = fakeChat(e.clock, {
+    stepMs: 11 * MIN, // 这次调用比租约时长（10 分钟）还久
+    side: { 1: () => { other = intake.acquireLease(e.store.workDb, new Date(e.clock.t)); } },
+  });
+  const r = await runWorkDrain(e.deps(chat), DRAIN_ONLY);
+  assert.ok(other, "另一持有者接管了租约");
+  assert.equal(chat.calls.length, 1, "旧进程不再发下一批");
+  assert.equal(r.drain?.outcome, "errors");
+  assert.equal(judgedCount(), before, "旧进程没写任何 relate");
+  assert.equal(doneSeq(e.store), 0, "水位没推");
+  assert.ok(r.problems.some((p) => p.includes("接管")), r.problems.join("|"));
+  assert.equal(intake.leaseHeld(e.store.workDb, new Date(e.clock.t)), true, "接管者的租约还在，旧进程没误删");
+});
+
+test("模型不可用：relatePass 把原因写进 problems", async () => {
+  const e = env();
+  e.put("x");
+  requestWork(e.store);
+  const r = await runWorkDrain(e.deps(fakeChat(e.clock), { chat: { error: "no_config", message: "没配 extract.json" } as WorkDeps["chat"] }), DRAIN_ONLY);
+  assert.equal(r.drain?.outcome, "errors");
+  assert.ok(r.problems.some((p) => p.includes("没配 extract.json")), r.problems.join("|"));
+});
+
+test("向量服务不可用：原因写进 problems", async () => {
+  const e = env();
+  e.put("x");
+  requestWork(e.store);
+  const r = await runWorkDrain(e.deps(fakeChat(e.clock), { embedder: null }), DRAIN_ONLY);
+  assert.equal(r.drain?.outcome, "errors");
+  assert.ok(r.problems.some((p) => p.includes("向量服务不可用")), r.problems.join("|"));
+});
+
+test("释放后再查撞上限且仍有活：outcome 记 capped，不报 empty", async () => {
+  const e = env();
+  e.put("x");
+  requestWork(e.store);
+  let fired = false;
+  const chat = fakeChat(e.clock);
+  const deps = e.deps(chat, {
+    beforeRelease: () => {
+      if (fired) return;
+      fired = true;
+      e.write("late");
+      e.clock.t += DRAIN_MAX_MS + 1;
+    },
+  });
+  const r = await runWorkDrain(deps, DRAIN_ONLY);
+  assert.equal(workPending(e.store.workDb), true);
+  assert.equal(r.drain?.outcome, "capped");
+});
+
 // ---------- 端到端：真跑 ab 子进程 ----------
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-drain-e2e-")));
@@ -203,6 +317,8 @@ const vec = (t: string) => {
   return v;
 };
 let relateCalls = 0;
+/** 模型收到下一次请求时先跑这个（此刻发起请求的命令还持着租约），只跑一次。 */
+let duringChat: (() => Promise<void>) | null = null;
 const server = createServer(async (req: IncomingMessage, res) => {
   const chunks: Buffer[] = [];
   for await (const c of req) chunks.push(c as Buffer);
@@ -211,6 +327,9 @@ const server = createServer(async (req: IncomingMessage, res) => {
   if (req.url === "/v1/embeddings") res.end(JSON.stringify({ data: body.input.map((t: string, index: number) => ({ index, embedding: vec(t) })) }));
   else if (req.url === "/v1/chat/completions") {
     relateCalls++;
+    const hook = duringChat;
+    duringChat = null;
+    await hook?.();
     const count = (body.messages[1].content as string).split("## ").length - 1;
     const results = Array.from({ length: count }, (_, i) => ({ id: `q${i + 1}`, relations: [{ relation: "unrelated", target: null, reason: "假模型" }] }));
     res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify({ results }) } }], usage: { total_tokens: 7 } }));
@@ -224,9 +343,9 @@ after(() => server.close());
 
 const CLI = join(import.meta.dirname, "cli.ts");
 const ENV = { ...process.env, AB_HOME: abHome, AB_REGISTRY: repos, HOME: fakeHome, PATH: `${bin}:${process.env.PATH}` };
-function ab(args: string[]): Promise<{ out: string; err: string; code: number }> {
+function ab(args: string[], home = abHome): Promise<{ out: string; err: string; code: number }> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [CLI, ...args], { cwd: repo, env: ENV });
+    const child = spawn(process.execPath, [CLI, ...args], { cwd: repo, env: { ...ENV, AB_HOME: home } });
     let out = "";
     let err = "";
     child.stdout.on("data", (d) => (out += d));
@@ -235,8 +354,8 @@ function ab(args: string[]): Promise<{ out: string; err: string; code: number }>
     child.stdin.end("");
   });
 }
-const peek = <T>(f: (s: Store) => T): T => {
-  const s = new Store(join(abHome, "store.db"), join(abHome, "index.db"));
+const peek = <T>(f: (s: Store) => T, home = abHome): T => {
+  const s = new Store(join(home, "store.db"), join(home, "index.db"));
   try { return f(s); } finally { s.close(); }
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -269,4 +388,103 @@ test("端到端：批量命令不拉后台；手工 ab remember 拉起 ab work -
   }
   assert.deepEqual(state, { todo: 0, pending: false, held: false });
   assert.match(readFileSync(join(abHome, "work.log"), "utf8"), /ab work --drain/);
+});
+
+/** 另起一个隔离库，配置同一个本机假服务；种子条目写在覆盖水位之前（回填才会判），再写几条水位之后的。 */
+function freshHome(name: string, before: string[], after: string[]): string {
+  const home = join(dir, name);
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, "embedding.json"), JSON.stringify({ baseUrl: `http://127.0.0.1:${port}/v1`, model: "fake-embed" }));
+  writeFileSync(join(home, "extract.json"), JSON.stringify({ model: "fake-llm" }));
+  const s = new Store(join(home, "store.db"), join(home, "index.db"));
+  const pid = s.ensureProject("alpha");
+  const put = (l: string) => s.remember(pid, null, false, { kind: "rule", text: `${BASE_TEXT} ${l}`, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
+  before.forEach(put);
+  ensureRelateWatermark(s);
+  after.forEach(put);
+  s.close();
+  return home;
+}
+
+async function settle(home: string): Promise<{ todo: number; pending: boolean; held: boolean }> {
+  let state = { todo: -1, pending: true, held: true };
+  for (let i = 0; i < 150; i++) {
+    await sleep(200);
+    state = peek((s) => ({ todo: relateTodo(s).length, pending: workPending(s.workDb), held: intake.leaseHeld(s.workDb, new Date()) }), home);
+    if (state.todo === 0 && !state.pending && !state.held) break;
+  }
+  return state;
+}
+
+for (const [label, args, before, after] of [
+  ["ab relate --backfill", ["relate", "--backfill"], ["甲", "乙"], []],
+  ["无参 ab work", ["work"], ["甲"], ["乙"]],
+] as const) {
+  test(`端到端：${label} 持租约期间 ab remember，释放后拉起 --drain 判完`, async () => {
+    const home = freshHome(`kick-${before.length}${after.length}`, [...before], [...after]);
+    duringChat = async () => {
+      const r = await ab(["remember", "--kind", "rule", "--text", `${BASE_TEXT} 期间写入`, "--summary", "A4 修复"], home);
+      assert.equal(r.code, 0, r.err);
+    };
+    const r = await ab([...args], home);
+    assert.equal(r.code, 0, r.err);
+    assert.equal(duringChat, null, "模型请求时钩子已跑过（命令此刻持着租约）");
+    const state = await settle(home);
+    assert.deepEqual(state, { todo: 0, pending: false, held: false });
+    assert.match(readFileSync(join(home, "work.log"), "utf8"), /ab work --drain/);
+    const props = peek((s) => [...s.project().props.values()].filter((p) => p.text.includes("期间写入")), home);
+    assert.equal(props.length, 1);
+    assert.notEqual(props[0].judged, null, "期间写入的条目被判了");
+  });
+}
+
+test("端到端：ab work --drain --dry-run 报错退出；纯 --drain 不扫 agy", async () => {
+  const home = freshHome("drain-dry", ["甲"], []);
+  const bad = await ab(["work", "--drain", "--dry-run"], home);
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.err, /--drain/);
+  assert.equal(bad.out.includes("没有待处理的会话"), false);
+
+  const ok = await ab(["work", "--drain"], home);
+  assert.equal(ok.code, 0, ok.err);
+  assert.equal(/agy/.test(ok.out), false, `纯排空不扫 agy：${ok.out}`);
+});
+
+test("端到端：ab synthesize 真写入新条目后记请求标记", async () => {
+  const sdir = join(dir, "synth");
+  const srepo = join(sdir, "repo");
+  const sreg = join(sdir, "repos");
+  const shome = join(sdir, "home");
+  for (const d of [join(srepo, "src"), sreg, shome]) mkdirSync(d, { recursive: true });
+  const git = (...a: string[]) => new Promise<void>((res, rej) => {
+    const c = spawn("git", ["-C", srepo, "-c", "user.name=v", "-c", "user.email=v@local", ...a]);
+    c.on("close", (code) => (code === 0 ? res() : rej(new Error(`git ${a.join(" ")} 失败`))));
+  });
+  await git("init", "-qb", "main");
+  writeFileSync(join(srepo, "src/m.ts"), "export const V = 1;\n");
+  await git("add", ".");
+  await git("commit", "-qm", "init");
+  await git("checkout", "-qb", "feat");
+  writeFileSync(join(srepo, "src/m.ts"), "export const V = 2;\n");
+  await git("add", ".");
+  await git("commit", "-qm", "bump");
+  writeFileSync(join(sreg, "synthrepo.md"), `- 路径：\`${srepo}\`\n- 主干：\`main\`\n`);
+  writeFileSync(join(sdir, "spec.md"), "# 定谱\n模块版本定为 2。\n");
+  const synth = createServer(async (req, res) => {
+    for await (const _ of req) { /* 读完 */ }
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify({ candidates: [{ kind: "decision", text: "收口决定：模块版本定为 2", why: "A4 修复", anchors: ["src/m.ts"] }] }) } }], usage: { total_tokens: 5 } }));
+  });
+  await new Promise<void>((r) => synth.listen(0, "127.0.0.1", r));
+  after(() => synth.close());
+  writeFileSync(join(shome, "extract.json"), JSON.stringify({ baseUrl: `http://127.0.0.1:${(synth.address() as AddressInfo).port}/v1`, model: "fake-llm" }));
+  const r = await new Promise<{ code: number; err: string }>((resolve) => {
+    const c = spawn(process.execPath, [CLI, "synthesize", "synthrepo", "--spec", join(sdir, "spec.md"), "--diff-base", "main", "--json"], { cwd: srepo, env: { ...ENV, AB_HOME: shome, AB_REGISTRY: sreg } });
+    let err = "";
+    c.stderr.on("data", (d) => (err += d));
+    c.on("close", (code) => resolve({ code: code ?? -1, err }));
+    c.stdin.end("");
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.notEqual(peek((s) => intake.meta(s.workDb, "work_requested_seq"), shome), null, "synthesize 写入后记了请求标记");
 });

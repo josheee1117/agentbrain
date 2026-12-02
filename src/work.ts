@@ -98,8 +98,8 @@ export interface WorkOptions {
   changeScan?: boolean;
   /** 只配合 session：清掉该会话的处理进度从头重跑。 */
   redo?: boolean;
-  /** 排空：关系判定一直做到没有待判，墙钟到 deadline 为止（A4）。 */
-  drain?: { deadline: Date };
+  /** 只排空关系判定：不扫 agy、不处理会话（ab work --drain，A4）。 */
+  drainOnly?: boolean;
 }
 
 export interface WorkReport {
@@ -1040,8 +1040,11 @@ const emptyAdmission = (): Admission => ({ appends: [], keys: [], legacyKeys: []
  * 暂停后恢复的旧进程不能再往库里写：抛错回滚整个窗口的写入。
  */
 function holdsLease(tx: DatabaseSync, holder: string, now: Date): void {
-  if (!intake.renewLease(tx, holder, now)) throw new Error("工作租约已被接管，本窗口不写库");
+  if (!intake.renewLease(tx, holder, now)) throw new LeaseLostError("工作租约已被接管，本窗口不写库");
 }
+
+/** 租约被别的进程接管：调用方据此停手，和库写失败这类别的错误区分开。 */
+class LeaseLostError extends Error {}
 
 /** 本次运行里已经撞上额度/限流的宿主：同一次运行不再给它发请求（窗口照常延后，到时再跑）。 */
 const hostCooldown = new WeakMap<TopicDeps, Map<Host, string>>();
@@ -1359,24 +1362,119 @@ export function relateTodo(store: Store, backfill?: { projectId?: string }): Rel
 interface RelatePassResult {
   /** 这一轮写下结论的条目数。 */
   judged: number;
-  /** 模型、向量或这一批出错：待判还在，不能当成判完。 */
+  /** 模型、向量、租约或这一批出错：待判还在，不能当成判完。 */
   errored: boolean;
   /** 撞上排空的墙钟上限。 */
   capped: boolean;
 }
 
-/** 关系判定第 2 层：重复（两端都未确认才并）→ 来源并入旧条目并归档本条（可 reactivate 撤销）；补充 / 无关 → 解除关系未判定；冲突 → 待确认纠正；拿不准 → 照旧。 */
-async function relatePass(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): Promise<RelatePassResult> {
-  // 模型或 embedding 不可用时待判留着：排空模式要把它当"出错"，不能当"判完了"去清标记
-  if ("error" in deps.chat || !deps.embedder) return { judged: 0, errored: true, capped: false };
+type RelateChat = { chat: Chat; model: string };
+type RelateVerdicts = ReturnType<typeof parseRelate>;
+
+const LEASE_LOST_TEXT = "工作租约已被别的进程接管，这一轮停止判定，不写库";
+
+/**
+ * 向量一批批算到没有积压。syncVectors 单次最多 200 条，没算向量的新条目 relateTodo 会跳过：
+ * 只算一批就去判，会把"没轮到"误当成"没有待判"。没排空前返回 capped / errored，调用方不能推进已处理水位。
+ */
+async function syncVectorsToEnd(deps: WorkDeps, embedder: Embedder, report: WorkReport, holder: string, deadline?: Date): Promise<"ready" | "capped" | "errored"> {
+  for (;;) {
+    let sync;
+    try {
+      sync = await deps.store.syncVectors(embedder, embedder.model!);
+    } catch (e) {
+      report.relate.errors++;
+      problem(report, "关系判定", `向量没更新，这一轮没判: ${failureDetail(e)}`);
+      return "errored";
+    }
+    if (!intake.renewLease(deps.store.workDb, holder, deps.now())) {
+      report.relate.errors++;
+      problem(report, "关系判定", LEASE_LOST_TEXT);
+      return "errored";
+    }
+    if (sync.pending === 0) return "ready";
+    if (sync.embedded === 0) {
+      report.relate.errors++;
+      problem(report, "关系判定", `向量没有进展，还有 ${sync.pending} 条没算，这一轮没判`);
+      return "errored";
+    }
+    if (deadline && deps.now() >= deadline) return "capped";
+  }
+}
+
+/** 判一批：调模型、记额度、解析结论。模型出错或回来时租约已被接管返回 null（原因已记进 problems）。 */
+async function judgeBatch(deps: WorkDeps, chat: RelateChat, report: WorkReport, holder: string, batch: RelateItem[]): Promise<{ verdicts: RelateVerdicts; model: string } | null> {
   const db = deps.store.workDb;
+  // 关系判定可能落到备用渠道：记下这一批真正回话的模型名
+  let model = chat.model;
+  let verdicts;
+  let renewed = false;
   try {
-    await deps.store.syncVectors(deps.embedder, deps.embedder.model!);
+    const r = await chat.chat(buildRelateMessages(batch), { json: true });
+    if (r.model) model = r.model;
+    intake.spend(db, deps.now(), 1, r.tokens);
+    verdicts = parseRelate(parseJsonLoose(r.message.content), batch);
   } catch (e) {
     report.relate.errors++;
-    problem(report, "关系判定", `向量没更新，这一轮没判: ${failureDetail(e)}`);
+    problem(report, "关系判定", `${batch.length} 条这一批没判（${batch.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${failureDetail(e)}`);
+    return null;
+  } finally {
+    renewed = intake.renewLease(db, holder, deps.now());
+  }
+  if (!renewed) {
+    report.relate.errors++;
+    problem(report, "关系判定", LEASE_LOST_TEXT);
+    return null;
+  }
+  return { verdicts, model };
+}
+
+/** 一批的结论逐条落库；每条提交时在事务里复核租约，被接管就抛 LeaseLostError，旧进程一条都不再写。返回写下结论的条数，errored 表示有条没拿到结论。 */
+function commitBatch(deps: WorkDeps, report: WorkReport, holder: string, batch: RelateItem[], batchVerdicts: { verdicts: RelateVerdicts; model: string }): { judged: number; errored: boolean } {
+  const { verdicts, model } = batchVerdicts;
+  let judged = 0;
+  let errored = false;
+  for (let k = 0; k < batch.length; k++) {
+    const vs = verdicts[k];
+    if (!vs) {
+      report.relate.errors++;
+      errored = true;
+      problem(report, "关系判定", `[${batch[k].prop.id.slice(0, 8)}] 模型的回复里没有这一条的结论`);
+      continue;
+    }
+    // 同一批里前面的结论可能已经归档了本条或目标：以当前投影为准，目标不在了的那条留到下次
+    const props = deps.store.project().props;
+    const p = props.get(batch[k].prop.id);
+    if (!p || p.state !== "active") continue;
+    const live = vs.filter((v) => !v.target || props.get(v.target.id)?.state === "active");
+    if (!live.length) continue;
+    // 已确认的条目也判，但模型的建议到不了它：applyVerdicts 和 fold 保证只记关系、不归档不替代（§9.4.5 2026-12-01 修订）
+    const { appends, applied } = applyVerdicts(p, live.map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null })), model, {
+      mode: "absorb-new",
+      corroborate: (np, t, basis) => corroborationConfirm(t, { source: np.source, basis, evidence: np.evidence }),
+    }, modelRelatedAmong(p, batch[k].neighbors, deps.store.project().relations));
+    deps.store.commit(appends, (tx) => holdsLease(tx, holder, deps.now()));
+    judged++;
+    for (const a of applied) {
+      if (a.corroborated) report.relate.corroborated++;
+      report.relate[a.outcome]++;
+    }
+  }
+  return { judged, errored };
+}
+
+/** 关系判定第 2 层：重复（两端都未确认才并）→ 来源并入旧条目并归档本条（可 reactivate 撤销）；补充 / 无关 → 解除关系未判定；冲突 → 待确认纠正；拿不准 → 照旧。 */
+async function relatePass(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): Promise<RelatePassResult> {
+  const { chat, embedder } = deps;
+  // 模型或 embedding 不可用时待判留着：排空模式要把它当"出错"，不能当"判完了"去清标记；原因写进 problems
+  if ("error" in chat || !embedder) {
+    report.relate.errors++;
+    problem(report, "关系判定", "error" in chat ? `模型不可用: ${chat.message}` : "向量服务不可用，没法找近邻");
     return { judged: 0, errored: true, capped: false };
   }
+  const vectors = await syncVectorsToEnd(deps, embedder, report, holder, deadline);
+  if (vectors !== "ready") return { judged: 0, errored: vectors === "errored", capped: vectors === "capped" };
+
   const todo = relateTodo(deps.store);
   const result: RelatePassResult = { judged: 0, errored: false, capped: false };
   for (let i = 0, calls = 0; i < todo.length && calls < MAX_RELATE_CALLS_PER_RUN; i += RELATE_BATCH, calls++) {
@@ -1385,49 +1483,24 @@ async function relatePass(deps: WorkDeps, report: WorkReport, holder: string, de
       break;
     }
     const batch = todo.slice(i, i + RELATE_BATCH);
-    let verdicts;
-    // 关系判定可能落到备用渠道：记下这一批真正回话的模型名
-    let model = deps.chat.model;
-    try {
-      const r = await deps.chat.chat(buildRelateMessages(batch), { json: true });
-      if (r.model) model = r.model;
-      intake.spend(db, deps.now(), 1, r.tokens);
-      verdicts = parseRelate(parseJsonLoose(r.message.content), batch);
-    } catch (e) {
-      report.relate.errors++;
-      problem(report, "关系判定", `${batch.length} 条这一批没判（${batch.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${failureDetail(e)}`);
+    const judgedBatch = await judgeBatch(deps, chat, report, holder, batch);
+    if (!judgedBatch) {
       result.errored = true;
       break;
-    } finally {
-      intake.renewLease(db, holder, deps.now());
     }
-    for (let k = 0; k < batch.length; k++) {
-      const vs = verdicts[k];
-      if (!vs) {
-        report.relate.errors++;
-        result.errored = true;
-        problem(report, "关系判定", `[${batch[k].prop.id.slice(0, 8)}] 模型的回复里没有这一条的结论`);
-        continue;
-      }
-      // 同一批里前面的结论可能已经归档了本条或目标：以当前投影为准，目标不在了的那条留到下次
-      const props = deps.store.project().props;
-      const p = props.get(batch[k].prop.id);
-      if (!p || p.state !== "active") continue;
-      const live = vs.filter((v) => !v.target || props.get(v.target.id)?.state === "active");
-      if (!live.length) continue;
-      // 已确认的条目也判，但模型的建议到不了它：applyVerdicts 和 fold 保证只记关系、不归档不替代（§9.4.5 2026-12-01 修订）
-      const { appends, applied } = applyVerdicts(p, live.map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null })), model, {
-        mode: "absorb-new",
-        corroborate: (np, t, basis) => corroborationConfirm(t, { source: np.source, basis, evidence: np.evidence }),
-      }, modelRelatedAmong(p, batch[k].neighbors, deps.store.project().relations));
-      deps.store.commit(appends, () => {});
-      result.judged++;
-      for (const a of applied) {
-        if (a.corroborated) report.relate.corroborated++;
-        report.relate[a.outcome]++;
-      }
+    try {
+      const committed = commitBatch(deps, report, holder, batch, judgedBatch);
+      result.judged += committed.judged;
+      if (committed.errored) result.errored = true;
+    } catch (e) {
+      if (!(e instanceof LeaseLostError)) throw e;
+      report.relate.errors++;
+      problem(report, "关系判定", LEASE_LOST_TEXT);
+      result.errored = true;
+      break;
     }
-  }  return result;
+  }
+  return result;
 }
 
 /** 这次改动之前留下的「证据不足」没有次数，按已经重复过算，等满 8 天。 */
@@ -1640,17 +1713,17 @@ export function kickWork(db: DatabaseSync, now: Date, spawn: () => void): "spawn
   return "spawned";
 }
 
-/** 一直判到没有待判。每一轮开始先记下标记，判空后把它记为已处理，再看标记有没有被抬高，抬高了就再来。 */
-async function drainRelate(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date): Promise<DrainOutcome> {
+/** 一直判到没有待判，结果记在 report.drain.outcome。每一轮开始先记下标记，判空后把它记为已处理，再看标记有没有被抬高，抬高了就再来。 */
+async function drainRelate(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date): Promise<void> {
   const db = deps.store.workDb;
   const drain = (report.drain ??= { outcome: "empty", rounds: 0 });
   for (;;) {
     const seen = metaSeq(db, WORK_REQUESTED_KEY);
     drain.rounds++;
-    const outcome = await relateUntilEmpty(deps, report, holder, deadline);
-    if (outcome !== "empty") return outcome;
+    drain.outcome = await relateUntilEmpty(deps, report, holder, deadline);
+    if (drain.outcome !== "empty") return;
     if (seen > 0) raiseMeta(db, WORK_DONE_KEY, String(seen));
-    if (metaSeq(db, WORK_REQUESTED_KEY) <= seen) return "empty";
+    if (metaSeq(db, WORK_REQUESTED_KEY) <= seen) return;
   }
 }
 
@@ -1676,22 +1749,25 @@ function releaseHeld(deps: WorkDeps, holder: string): void {
  */
 export async function runWorkDrain(deps: WorkDeps, opts: WorkOptions): Promise<WorkReport> {
   const deadline = new Date(deps.now().getTime() + DRAIN_MAX_MS);
-  const report = await runWork(deps, { ...opts, drain: { deadline } });
+  const report = await runWork(deps, opts, deadline);
   if (report.busy || opts.dryRun) return report;
   const db = deps.store.workDb;
   while (report.drain?.outcome === "empty" && workPending(db) && deps.now() < deadline) {
     const holder = intake.acquireLease(db, deps.now());
     if (!holder) break;
     try {
-      report.drain.outcome = await drainRelate(deps, report, holder, deadline);
+      await drainRelate(deps, report, holder, deadline);
     } finally {
       releaseHeld(deps, holder);
     }
   }
+  // 释放后再查时已经到上限、标记还高于已处理：没判完，不能报"没有待判了"
+  if (report.drain?.outcome === "empty" && workPending(db)) report.drain.outcome = "capped";
   return report;
 }
 
-export async function runWork(deps: WorkDeps, opts: WorkOptions): Promise<WorkReport> {
+/** drainDeadline 只由 runWorkDrain 传：有就把关系判定一直做到没有待判（墙钟到它为止），没有就一轮最多 MAX_RELATE_CALLS_PER_RUN 次调用。 */
+export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?: Date): Promise<WorkReport> {
   const report: WorkReport = {
     busy: false,
     scanned: 0,
@@ -1713,7 +1789,7 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions): Promise<WorkRe
   }
   try {
     if (!opts.dryRun) ensureRelateWatermark(deps.store);
-    const agy = agyDiscover(agyRoots(), deps.now(), (id) => intake.knownSession(db, "agy", id));
+    const agy = opts.drainOnly ? { conversations: [], conflicts: [], problems: [] } : agyDiscover(agyRoots(), deps.now(), (id) => intake.knownSession(db, "agy", id));
     const conflictIds = new Set(agy.conflicts.map((c) => c.id));
     for (const c of agy.conflicts) report.problems.push(`agy 会话 ${c.id} 在多处有完整日志，已跳过：${c.roots.join("，")}`);
     for (const p of agy.problems) {
@@ -1734,8 +1810,7 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions): Promise<WorkRe
     }
     // hook / 手动登记的会话先处理；扫描补登记的排后面，并受 BACKLOG_WINDOWS_PER_SWEEP 限制
     // 单会话运行（hook 拉起）也顺带重试别的会话里已到期的延后窗口：launchd 没开时它们没有别的机会重跑
-    const drainOnly = !!opts.drain && !opts.session && !opts.sweep;
-    const list = drainOnly ? [] : opts.session ? [...intake.sessions(db, opts.session), ...intake.dueDeferredSessions(db, deps.now(), opts.session)] : intake.sessions(db);
+    const list = opts.drainOnly ? [] : opts.session ? [...intake.sessions(db, opts.session), ...intake.dueDeferredSessions(db, deps.now(), opts.session)] : intake.sessions(db);
     const ordered = [...list.filter((x) => !isBacklog(x)), ...list.filter(isBacklog)];
     const backlog: Backlog = { left: BACKLOG_WINDOWS_PER_SWEEP };
     for (const s of ordered) {
@@ -1743,10 +1818,8 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions): Promise<WorkRe
       await processSession(deps, s, opts, report, holder, backlog);
     }
     if (!opts.dryRun) {
-      if (opts.drain) {
-        const outcome = await drainRelate(deps, report, holder, opts.drain.deadline);
-        report.drain!.outcome = outcome;
-      } else await relatePass(deps, report, holder);
+      if (drainDeadline) await drainRelate(deps, report, holder, drainDeadline);
+      else await relatePass(deps, report, holder);
     }
     if (opts.sweep && !opts.dryRun) {
       if (opts.changeScan ?? AUTO_CHANGE_SCAN_ENABLED) {
