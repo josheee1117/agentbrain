@@ -16,6 +16,7 @@
 
 - 后台判定排空（A4，设计 §5.7"依赖实时维护的落地写法"）：手工 `ab remember` / `correct` / `confirm` / `archive` / `tag` 提交后记 `work_meta.work_requested_seq` 并在没有存活持有者时拉起分离的 `ab work --drain`；`--session`、`--sweep` 跑完原有处理后同样排空；持有者释放租约后再读标记；单进程墙钟上限 20 分钟，到上限留标记。`ab relate --backfill`、`ab scenes --backfill` 不触发。由 `verify.sh run` 的 `work-drain` 步骤覆盖
 - 主题与成员（B1，设计 §5.7"主题与成员"）：关系判定判空之后，同一租约里 `themePass` 给"已判过关系、`themed.input` 不等于当前输入或判过之后关系变了"的 active 条目归主题（后台只判新增或内容变更，`ab relate --backfill` 判出的存量留给 `ab themes --backfill`）（候选 = 有关系的邻居所在主题 ∪ 向量近邻所在主题），写 `member` 事件（join / leave，带模型、提示词版本、判定时的 `input`）；`ab themes --backfill [--project <名>] [--limit N] [--dry-run] [--json]` 是存量批量版，事件带运行 id，`ab revert <run>` 整次撤销。`ab get <主题 id>` 列标题、范围、成员，`ab get <条目>` 多一行"所属主题"。代码里的"主题"一律叫 theme，和 `topic.ts` 的话题（会话切段）无关。由 `verify.sh run` 的 `themes` 步骤覆盖
+- 知识版本（B2，设计 §5.7"知识版本（原句）"）：`themePass` 判空之后同一租约里 `knowledgePass` 给脏主题（没有知识、成员集合或成员 `fp` 与依据快照不同、重复分组变了）用成员原句重算，零模型；内容没变只写 `points: null` 的核对事件；批量运行建立、从没有过知识的存量主题后台不碰，留给 `ab knowledge --build`（`derive` 事件带运行 id，`ab revert` 整次撤销）。`ab get <主题>` 在成员之上列知识，标脏标“更新中”。
 - 失败原因存库（§12.6.6）：`capture_windows.error_detail` 是 HTTP 状态码加脱敏后的上游报错；`ab work` 输出末尾有「出错明细」
 - 钩子拉起的 `ab work --session` 输出追加到 `<AB_HOME>/work.log`（超过 5 MB 轮转一份）
 - 窗口用完重试次数时，多于一轮且超过 8000 字就对半拆开重试（原窗口记 `failed/split`，不算失败）；401/403 和没配密钥一样延后不计次数
@@ -31,6 +32,7 @@
 - 压缩会话：隔离 HOME 放 `~/.codex/sessions/…/rollout-…-<id>.jsonl.zst`，`capture --hook --host codex` 不带 transcript 也能登记，`work --session codex:<id> --dry-run` 报出待处理窗口（verify.sh 里 `cli-codex-zst-capture`、`cli-codex-zst-work`，读时解压、不开盘缓存）
 - `cli-citations-before-lifecycle` 在隔离库从转写回读一条引用，再用 SQLite 和投影核对两个 CLI 入口都保留了对应规则。
 - B1 端到端（`themes` 步骤，`src/themes-cli.test.ts`）：隔离库写入邮箱 5 条夹具，跑 `ab relate --backfill`、`ab themes --backfill --dry-run --json`（待判 4、预计调用 1、零写库）、`ab themes --backfill --json`（新建主题 2、单成员主题 0、一条进两个主题）、`ab get <主题 id>`、`ab get <条目>`、`ab revert <run>`，撤销后 `ab get <主题 id>` 报"找不到主题"。真实模型的全库演练归数据线 M3，不在本技能里跑。
+- B2 端到端（`knowledge` 步骤，`src/knowledge-cli.test.ts`）：隔离库写入邮箱 5 条夹具，跑 `relate --backfill`、`themes --backfill`，`ab knowledge --build --dry-run --json`（待处理 2、零写库）、`--build --json`（新版 2、要点 6、不调模型）、`ab get <主题>`（知识 3 个要点、条件逐条在、在成员列表之上）、`ab tag --on-demand` 后 `ab work --drain`（只写 1 条核对事件、模型调用数不变）、`ab revert <run>`（知识清空）。
 - 真服务故障恢复验收。隔离 HOME、库和项目清单，配置实际抽取模型。把临时 `embedding.json` 指向本机未监听端口，执行 `ab capture --hook --host claude` 和 `ab work --session claude:<id>`。回读窗口为 `done`、L1 有本会话的新条目，`ab search --project` 立即搜到。恢复原 embedding 地址，再跑同一条 `ab work`，核对向量补齐、关系判定执行且窗口未重复抽取。`verify.sh run` 的离线校验不调用真实模型。
 
 ## Gotchas

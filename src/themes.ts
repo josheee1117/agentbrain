@@ -272,7 +272,7 @@ function chooseThemes(proj: Projection, p: Proposition, verdict: ThemeVerdict): 
     if (!neighbors.length) continue;
     const id = newThemeId(`${p.id}|${c.title}`, taken);
     taken.add(id);
-    created.push({ theme: { id, project_id: p.project_id, title: c.title, members: [p.id, ...neighbors.map((w) => w.id)] }, neighbors });
+    created.push({ theme: { id, project_id: p.project_id, title: c.title, members: [p.id, ...neighbors.map((w) => w.id)], member_sessions: [], knowledge: null, dirty: false }, neighbors });
   }
   return { existing, created };
 }

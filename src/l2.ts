@@ -7,9 +7,9 @@ import { createHash } from "node:crypto";
 import { sanitize, secretKinds } from "./sanitize.ts";
 
 export type PropKind = "rule" | "decision" | "pitfall" | "note";
-export type EventKind = "remember" | "archive" | "reactivate" | "confirm" | "purge" | "evidence" | "verify" | "relate" | "unconfirm" | "tag" | "stage" | "curate" | "detail" | "revert" | "member";
+export type EventKind = "remember" | "archive" | "reactivate" | "confirm" | "purge" | "evidence" | "verify" | "relate" | "unconfirm" | "tag" | "stage" | "curate" | "detail" | "revert" | "member" | "derive";
 /** 本版本认识的事件种类。不在这里的种类不改任何条目，只计数（§12.6.1）。 */
-const KNOWN_KINDS: ReadonlySet<string> = new Set<EventKind>(["remember", "archive", "reactivate", "confirm", "purge", "evidence", "verify", "relate", "unconfirm", "tag", "stage", "curate", "detail", "revert", "member"]);
+const KNOWN_KINDS: ReadonlySet<string> = new Set<EventKind>(["remember", "archive", "reactivate", "confirm", "purge", "evidence", "verify", "relate", "unconfirm", "tag", "stage", "curate", "detail", "revert", "member", "derive"]);
 
 /** 谁、在哪台机器上写的（§12.6.2）。不是身份认证：操作系统登录名和主机名。旧事件两项都是 null。 */
 export interface Who {
@@ -274,12 +274,70 @@ export interface MemberBody extends ModelProvenance, RunTagged {
   peer?: true;
 }
 
+/**
+ * 知识要点（B2，§5.7"知识版本"）：成员原句加它的适用条件，不改写。
+ * 一个要点对应一组"已判 duplicate 的对"连通的成员，其余成员各一个要点。
+ */
+export interface KnowledgePoint {
+  /** 成员原句（去重组的代表句：已确认优先，再取最新）。 */
+  text: string;
+  /** 引用的 L2 id（去重组的全部成员），排序。 */
+  cites: string[];
+  /** 适用条件：被引条目的 trigger，原样、去重、排序，一条都不能丢。 */
+  conditions: string[];
+  /** 范围：项目 id 或 null（全局）。 */
+  scope: string | null;
+  /** 被引条目场景的并集；任一被引条目没有场景就是 []（全阶段）。 */
+  scenes: Scene[];
+  /** 和哪些被引外的成员冲突（双方的要点都保留）；没有冲突为 null。 */
+  conflict: string[] | null;
+  /** 被引条目是否全部已确认。 */
+  confirmed: boolean;
+}
+
+/**
+ * derive 事件（B2，§5.7"知识版本"）：一个主题的一次知识生成或核对。target_id = null，project_id = 主题范围，session_id = null。
+ * 命名：代码里的"主题"一律叫 theme，和 topic.ts 的"话题"无关。
+ */
+export interface DeriveBody extends RunTagged {
+  theme: string;
+  mode: "verbatim";
+  /** null = 已核对、内容没变（早停）：只把 basis 更新到当前 fp，不出新版。 */
+  points: KnowledgePoint[] | null;
+  /** 生成时全部有效成员的 { L2 id → fp }。 */
+  basis: Record<string, string>;
+  /**
+   * 去重分组用到的 duplicate 对（两端都是成员，"小id|大id"，排序）。重复关系不进 fp，
+   * 只靠成员集合和 fp 发现不了"重复组变了"，所以和 basis 一起记下，对不上就标脏。
+   */
+  groups: string[];
+  /** 依赖的会话：成员来源会话 ∪ 决定成员归属与关系的事件会话（B3 清除反查用），排序。 */
+  sessions: string[];
+  check: { ok: boolean; missing: string[] };
+}
+
+/** 主题当前知识：最近一次 points 非空的版本，加最近一次生成或核对记下的 basis 和 groups。 */
+export interface ThemeKnowledge {
+  event_id: string;
+  seq: number;
+  points: KnowledgePoint[];
+  basis: Record<string, string>;
+  groups: string[];
+}
+
 /** 主题：一组讲同一件事的 L2 条目，是 L3 知识的身份。members = 已 join 未 leave 且当前 active 的条目，按 id 排序。 */
 export interface Theme {
   id: string;
   project_id: string | null;
   title: string;
   members: string[];
+  /** 建立这个主题的批量运行 id（创建那条 join 带的 run）；后台不替这类存量主题首次生成知识，留给 ab knowledge --build。 */
+  run?: string;
+  /** 写过本主题 member 事件的会话（含 leave），排序；清除反查要用。 */
+  member_sessions: string[];
+  knowledge: ThemeKnowledge | null;
+  /** 没有知识（有成员时）、成员集合或任一成员 fp 和依据快照不同、重复分组变了；成员全空时只有残留的非空知识才算。 */
+  dirty: boolean;
 }
 
 export interface ExtraSource {
@@ -564,21 +622,23 @@ export function modelDuplicateIds(
 /** 主题成员关系的原始状态：join 加、leave 删，按 seq；条目是否 active 要等状态定下来再看。 */
 interface MemberState {
   joined: Map<string, Set<string>>;
-  themeMeta: Map<string, { project_id: string | null; title: string }>;
+  themeMeta: Map<string, { project_id: string | null; title: string; run?: string }>;
+  sessions: Map<string, Set<string>>;
 }
 
 /**
  * 应用一条 member 事件（B1）：只有"带标题的创建 join"能建立主题。
  * 引用不存在主题的事件（它的创建 join 被 ab revert 撤销了）整条不认：不凭空建出无标题主题，也不把本条记成已判，本条回到待判。
  */
-function applyMemberEvent(state: MemberState, target: Proposition, seq: number, b: MemberBody): void {
+function applyMemberEvent(state: MemberState, target: Proposition, seq: number, sessionId: string | null, b: MemberBody): void {
   const known = state.themeMeta.has(b.theme);
   if (b.theme !== "" && !known && !(b.op === "join" && b.title)) return;
   // peer（邻居跟着入主题）不代表本条自己判过归属，只有本条作主语的判定才更新 themed
   if (b.peer !== true && typeof b.input === "string" && (target.themed?.seq ?? -1) < seq) target.themed = { input: b.input, seq };
   // 空主题 id 只是"判过、不属于任何主题"的记号
   if (b.theme === "") return;
-  if (!known) state.themeMeta.set(b.theme, { project_id: b.project_id, title: b.title! });
+  if (!known) state.themeMeta.set(b.theme, { project_id: b.project_id, title: b.title!, ...(typeof b.run === "string" ? { run: b.run } : {}) });
+  if (sessionId !== null) state.sessions.set(b.theme, (state.sessions.get(b.theme) ?? new Set<string>()).add(sessionId));
   const set = state.joined.get(target.id) ?? new Set<string>();
   if (b.op === "join") set.add(b.theme);
   else set.delete(b.theme);
@@ -588,7 +648,9 @@ function applyMemberEvent(state: MemberState, target: Proposition, seq: number, 
 /** 从最终状态生成双向成员列表：只算 active 的条目，归档、替代、合并、过期的自动不在，恢复后自动回来，不靠 leave 事件。 */
 function memberLists(props: Map<string, Proposition>, state: MemberState): Map<string, Theme> {
   const themes = new Map<string, Theme>();
-  for (const [id, meta] of state.themeMeta) themes.set(id, { id, ...meta, members: [] });
+  for (const [id, meta] of state.themeMeta) {
+    themes.set(id, { id, ...meta, members: [], member_sessions: [...(state.sessions.get(id) ?? [])].sort(), knowledge: null, dirty: false });
+  }
   for (const [entry, set] of state.joined) {
     const p = props.get(entry)!;
     if (p.state !== "active") continue;
@@ -597,6 +659,34 @@ function memberLists(props: Map<string, Proposition>, state: MemberState): Map<s
   }
   for (const t of themes.values()) t.members.sort();
   return themes;
+}
+
+/** 主题成员之间已判 duplicate 的对（"小id|大id"，排序）：原句知识的去重分组依据。 */
+export function duplicatePairs(memberIds: readonly string[], relations: readonly Relation[]): string[] {
+  const inside = new Set(memberIds);
+  return relations
+    .filter((r) => r.outcome === "duplicate" && inside.has(r.ids[0]) && inside.has(r.ids[1]))
+    .map((r) => `${r.ids[0]}|${r.ids[1]}`)
+    .sort();
+}
+
+/** 一个主题的知识：最近一次 points 非空的版本，basis 和 groups 取最近一次生成或核对（核对事件把它们更新到当时的现状）。 */
+function knowledgeOf(events: { id: string; seq: number; body: DeriveBody }[]): ThemeKnowledge | null {
+  const latest = events[events.length - 1];
+  const version = [...events].reverse().find((e) => e.body.points !== null);
+  if (!latest || !version) return null;
+  return { event_id: version.id, seq: version.seq, points: version.body.points!, basis: latest.body.basis, groups: latest.body.groups };
+}
+
+/** 标脏（§5.7"标脏"）：确定性，零模型。成员全空的主题只在还留着非空知识时才算脏（要写一版空知识清掉）。 */
+function isDirty(t: Theme, props: ReadonlyMap<string, Proposition>, relations: readonly Relation[]): boolean {
+  const k = t.knowledge;
+  if (!t.members.length) return k !== null && k.points.length > 0;
+  if (!k) return true;
+  const sameMembers = Object.keys(k.basis).length === t.members.length && t.members.every((id) => k.basis[id] === props.get(id)!.fp);
+  if (!sameMembers) return true;
+  const groups = duplicatePairs(t.members, relations);
+  return groups.length !== k.groups.length || groups.some((g, i) => g !== k.groups[i]);
 }
 
 /** 确定性投影：同一事件序列必然产生同一结果；不调用任何外部状态。 */
@@ -622,7 +712,8 @@ export function fold(rows: EventRow[]): Projection {
   /** 代码核验自动转正的条目：关系定下来之后再查争议，有争议的撤回转正（核验事实 code_evidence 照常留着）。 */
   const codeConfirmed = new Map<string, true>();
   const revertedRuns = revertedRunsOf(rows);
-  const members: MemberState = { joined: new Map(), themeMeta: new Map() };
+  const members: MemberState = { joined: new Map(), themeMeta: new Map(), sessions: new Map() };
+  const derives = new Map<string, { id: string; seq: number; body: DeriveBody }[]>();
   for (const r of rows) {
     if (r.kind === "purge") continue;
     if (!KNOWN_KINDS.has(r.kind)) {
@@ -643,6 +734,12 @@ export function fold(rows: EventRow[]): Projection {
     if (r.kind === "revert") continue; // 已汇总成撤销集合，本身不改任何条目
     if (isRevertedRun(r.body, revertedRuns)) {
       reverted++;
+      continue;
+    }
+    if (r.kind === "derive") {
+      // 知识版本挂在主题上，不指向条目：先收下，主题和成员都定下来之后再算 knowledge 与 dirty
+      const b = JSON.parse(r.body) as DeriveBody;
+      derives.set(b.theme, [...(derives.get(b.theme) ?? []), { id: r.id, seq: r.seq, body: b }]);
       continue;
     }
     if (r.kind === "remember") {
@@ -821,7 +918,7 @@ export function fold(rows: EventRow[]): Projection {
       continue;
     }
     if (r.kind === "member") {
-      applyMemberEvent(members, target, r.seq, JSON.parse(r.body) as MemberBody);
+      applyMemberEvent(members, target, r.seq, r.session_id, JSON.parse(r.body) as MemberBody);
       continue;
     }
     // 走到这里的只剩 archive 和 reactivate；其他种类上面都已处理或计入 unknown
@@ -907,6 +1004,10 @@ export function fold(rows: EventRow[]): Projection {
   const themes = memberLists(props, members);
   // 指纹最后算：pending_corrections、superseded_by、superseded_draft、conflicts 都是上面几轮才定下来的
   for (const p of props.values()) p.fp = fingerprint(p);
+  for (const t of themes.values()) {
+    t.knowledge = knowledgeOf(derives.get(t.id) ?? []);
+    t.dirty = isDirty(t, props, relations);
+  }
   return { props, themes, relations, conflict_pairs, orphans, detail_ignored, unknown, reverted, ephemeral, purged };
 }
 

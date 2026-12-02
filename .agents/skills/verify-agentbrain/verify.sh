@@ -113,6 +113,9 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     # B1：主题与成员。themes.test.ts 用假模型和可控时钟覆盖投影、排空循环里的位置、批量命令、邮箱 5 条写完再排空与每写一条就排空（120 种顺序）；
     # themes-cli.test.ts 真跑 ab 子进程（隔离 AB_HOME/HOME，本机假模型和 embedding 服务）：relate --backfill → themes --backfill → ab get 主题与条目 → ab revert
     step themes node --test src/themes.test.ts src/themes-cli.test.ts
+    # B2：标脏与原句知识。knowledge.test.ts 覆盖生成、条件覆盖校验拒收坏输出、早停与新版、六类变化追踪、排空循环里的位置、批量命令与撤销（假模型、零模型调用）；
+    # knowledge-cli.test.ts 真跑 ab 子进程：relate --backfill → themes --backfill → knowledge --build → ab get 主题 → 改标签后 ab work --drain 只写核对事件 → ab revert
+    step knowledge node --test src/knowledge.test.ts src/knowledge-cli.test.ts
     step change-prescreen node --test src/changeverify.test.ts src/registry.test.ts
     step cli-stale-guard env AB1_EVIDENCE="$EV/stale-guard" node --test --test-name-pattern="^ab-1" src/stale-cli.test.ts
     step cli-change-verify env AB1_EVIDENCE="$EV/change-verify" node --test --test-name-pattern="^ab-2" src/stale-cli.test.ts

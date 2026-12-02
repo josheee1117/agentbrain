@@ -14,6 +14,7 @@ import { checkAlternatives, checkBodyField, checkRememberBody, pairKey, parseAnc
 import { VEC_MIN_SIM, vectorTextOf, type Store, type Embedder, type PendingAppend } from "./store.ts";
 import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody, SourcePointer, TopicProvenance, VerifyBody } from "./l2.ts";
 import { applyVerdicts, buildRelateMessages, confirmCostly, isCostly, modelRelatedAmong, parseRelate, settleQuestion, type RelateItem, type RelateOutcome, type RelateVerdict } from "./relate.ts";
+import { backgroundKnowledgeTodo, publishKnowledge } from "./knowledge.ts";
 import { THEME_BATCH, backgroundThemeTodo, buildThemeItem, buildThemeMessages, parseThemes, planThemeAppends, themeViewChanged, type ThemeItem } from "./themes.ts";
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
 import { addHits, sanitize, secretKinds } from "./sanitize.ts";
@@ -118,6 +119,8 @@ export interface WorkReport {
   recheck: RecheckStats;
   /** 主题归属判定（B1）：判过的条目数、新建的主题数、join / leave 事件数（含邻居顺带 join）、模型或回复出错数。 */
   theme: { judged: number; created: number; joined: number; left: number; errors: number };
+  /** 知识版本（B2，原句、零模型）：出新版的主题数、只写核对事件的主题数、没过校验的主题数。 */
+  knowledge: { derived: number; checked: number; rejected: number };
   dry: { session: string; windows: number; chars: number }[];
   /** 这次运行里拆开重试的窗口数（§12.6.6）。 */
   split: number;
@@ -1664,11 +1667,38 @@ async function themePass(deps: WorkDeps, report: WorkReport, holder: string, dea
   return result;
 }
 
-/** 关系判定接主题归属：关系这一轮还有新判的、出错或撞上限，就先不进主题（主题要读完整的关系）；关系判空了才轮到主题。 */
+/**
+ * 知识版本（B2，设计 §5.7"知识版本（原句）"）：主题归属判完之后，给每个脏主题重算原句知识。零模型，按主题逐个短事务，
+ * 每个事务里验租（失租抛 LeaseLostError，旧进程什么都不再写），主题之间查墙钟上限。
+ * 批量运行建立、从没有过知识的存量主题不在这里做（backgroundKnowledgeTodo），留给 ab knowledge --build。
+ * 返回的 judged 恒为 0：知识版本不产生新的关系或归属待判，不触发下一轮。校验不过的主题算 errored（原句方式下是 bug，留标记不空转）。
+ */
+function knowledgePass(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): RelatePassResult {
+  const result: RelatePassResult = { judged: 0, errored: false, capped: false };
+  for (const theme of backgroundKnowledgeTodo(deps.store.project())) {
+    if (deadline && deps.now() >= deadline) {
+      result.capped = true;
+      break;
+    }
+    const published = publishKnowledge(deps.store, theme.id, { fence: (tx) => holdsLease(tx, holder, deps.now()) });
+    if (published.outcome === "version") report.knowledge.derived++;
+    if (published.outcome === "check") report.knowledge.checked++;
+    if (published.outcome === "rejected") {
+      report.knowledge.rejected++;
+      result.errored = true;
+      problem(report, "知识版本", `[${theme.id}] 校验没过，没写新版: ${published.missing.slice(0, 3).join("；")}`);
+    }
+  }
+  return result;
+}
+
+/** 关系判定接主题归属再接知识版本：前一步这一轮还有新判的、出错或撞上限，就先不进下一步（下一步读的是前一步完整的结果）。 */
 async function relateThenThemes(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): Promise<RelatePassResult> {
   const related = await relatePass(deps, report, holder, deadline);
   if (related.judged > 0 || related.errored || related.capped) return related;
-  return themePass(deps, report, holder, deadline);
+  const themed = await themePass(deps, report, holder, deadline);
+  if (themed.judged > 0 || themed.errored || themed.capped) return themed;
+  return knowledgePass(deps, report, holder, deadline);
 }
 
 /** 这次改动之前留下的「证据不足」没有次数，按已经重复过算，等满 8 天。 */
@@ -1979,6 +2009,7 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
     relate: { duplicate: 0, refines: 0, supersedes: 0, conflicts: 0, unrelated: 0, unsure: 0, corroborated: 0, errors: 0 },
     recheck: emptyRecheckStats(),
     theme: { judged: 0, created: 0, joined: 0, left: 0, errors: 0 },
+    knowledge: { derived: 0, checked: 0, rejected: 0 },
     dry: [],
     split: 0,
     problems: [],

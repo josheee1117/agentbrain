@@ -511,6 +511,30 @@ export class Store {
     return ids;
   }
 
+  /**
+   * 和 commit 一样一个事务里写事件和 work store，区别：事件由事务内读到的最新投影生成。
+   * 读投影、生成、和旧版比较、写入在同一个写事务里（BEGIN IMMEDIATE 排除了别的写入方），不存在"生成期间依据又变了"。
+   * plan 返回空数组就什么都不写（事务照常提交 work）；plan 或 work 抛错整体回滚。
+   */
+  commitFrom(plan: (proj: Projection) => PendingAppend[], work: (db: DatabaseSync, ids: string[]) => void): string[] {
+    this.assertWritable();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const appends = plan(this.project());
+      const ids = appends.map(() => randomUUID());
+      appends.forEach((a, i) => {
+        this.assertSessionOpen(a.session_id);
+        this.insertEvent(ids[i], a.kind, a.project_id, a.session_id, false, a.target_id, JSON.stringify(a.body));
+      });
+      work(this.db, ids);
+      this.db.exec("COMMIT");
+      return ids;
+    } catch (e) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
   private append(
     kind: EventKind,
     projectId: string | null,

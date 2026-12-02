@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { Store, tighten, type Embedder } from "./store.ts";
 import { backup, backupDue, inspectDb, listBackups, purge, purgePlan, renderPurge, restore } from "./admin.ts";
 import { createInterface } from "node:readline/promises";
-import { checkAnchors, parseAnchor, type Alternative, type Host, type PropKind, type Proposition, type Scene, type SourcePointer, type TagBody, SCENES } from "./l2.ts";
+import { checkAnchors, parseAnchor, type Alternative, type Host, type PropKind, type Proposition, type Scene, type SourcePointer, type TagBody, type Theme, SCENES } from "./l2.ts";
 import { embed, loadEmbedConfig, readKey } from "./embed.ts";
 import { expandImport, expandSource, latestAnchor } from "./source.ts";
 import { firstLine, LINK_LABEL, linkIndex, linkSummary, stateMark as linkState } from "./links.ts";
@@ -24,6 +24,7 @@ import { allowedTranscript } from "./transcript-file.ts";
 import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
 import { formatSceneBackfill, runSceneBackfill } from "./scene-backfill.ts";
 import { formatThemeBackfill, planThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
+import { formatKnowledgeBuild, planKnowledgeBuild, runKnowledgeBuild } from "./knowledge-build.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
 import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, formatRecheck, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject } from "./changeverify.ts";
@@ -847,12 +848,32 @@ function showTheme(store: Store, prefix: string): void {
   const scope = theme.project_id === null ? "全局" : (namesOf(store).get(theme.project_id) ?? "未知项目");
   console.log([
     `[${theme.id}] 主题（${scope}）: ${theme.title}`,
+    ...knowledgeLines(theme),
     `成员 ${theme.members.length} 条${theme.members.length ? "" : "（成员都已归档或退出）"}:`,
     ...theme.members.map((id) => {
       const m = props.get(id)!;
       return `  [${short(id)}] ${KIND_LABEL[m.kind]}: ${firstLine(m.text, SEARCH_BRIEF_CHARS)}`;
     }),
   ].join("\n"));
+}
+
+const SCENE_ZH: Record<string, string> = { design: "设计", code: "开发", test: "测试", review: "review" };
+const KNOWLEDGE_TEXT_CHARS = 80;
+
+/** ab get <主题> 在成员列表之上的知识（B2）：每个要点一行，标脏时标"更新中"。 */
+function knowledgeLines(theme: Theme): string[] {
+  const k = theme.knowledge;
+  if (!k) return [!theme.dirty ? "知识: 没有" : theme.run !== undefined ? "知识: 尚未生成（存量主题，用 ab knowledge --build 生成）" : "知识: 更新中（后台生成）"];
+  const stale = theme.dirty ? "，更新中（下面是上一版）" : "";
+  const rows = k.points.map((pt, i) => [
+    `  ${i + 1}. ${firstLine(pt.text, KNOWLEDGE_TEXT_CHARS)}`,
+    `引用 ${pt.cites.map(short).join("、")}`,
+    pt.conditions.length ? `条件 ${pt.conditions.join("；")}` : "无条件",
+    `场景 ${pt.scenes.length ? pt.scenes.map((x) => SCENE_ZH[x]).join("/") : "全阶段"}`,
+    pt.conflict ? `冲突 ${pt.conflict.map(short).join("、")}` : "",
+    pt.confirmed ? "全部已确认" : "含未确认",
+  ].filter(Boolean).join(" | "));
+  return [`知识（${k.points.length} 个要点，原句生成${stale}）:`, ...rows];
 }
 
 function cmdGet(argv: string[]): void {
@@ -1563,6 +1584,47 @@ async function cmdThemes(argv: string[]): Promise<void> {
   }
 }
 
+const KNOWLEDGE_USAGE = "用法: ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json]";
+
+/** ab knowledge --build：存量主题的原句知识批量生成（B2）。零模型，derive 事件带运行 id，ab revert 整次撤销。 */
+async function cmdKnowledge(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      build: { type: "boolean", default: false },
+      project: { type: "string" },
+      limit: { type: "string" },
+      "dry-run": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    strict: true,
+    allowPositionals: true,
+  });
+  if (!values.build || positionals.length) die(KNOWLEDGE_USAGE);
+  const limit = values.limit === undefined ? undefined : Number(values.limit);
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
+  const dryRun = values["dry-run"] === true;
+  // 预演只算计划：读快照，不创建、不迁移真实库
+  const handle = dryRun ? openReadOnlySnapshot(home(), "ab-knowledge-ro-") : null;
+  const store = handle?.store ?? open();
+  try {
+    const opts = { project: values.project, limit, dryRun, home: home() };
+    const report = handle ? planKnowledgeBuild(store, opts) : await runKnowledgeBuild(workDeps(store, () => kickIfPending(store)), opts);
+    if (values.json) {
+      const { themes, ...summary } = report;
+      console.log(JSON.stringify(summary));
+    } else {
+      console.log(formatKnowledgeBuild(report, dryRun));
+    }
+    if (report.busy || report.errors > 0) process.exitCode = 1; // 驱动脚本靠退出码判断有没有主题没处理成
+  } catch (e) {
+    die(e instanceof Error ? e.message : String(e));
+  } finally {
+    if (handle) handle.cleanup();
+    else store.close();
+  }
+}
+
 /** ab revert：整次撤销一个运行 id 写下的事件（追加 revert 事件，fold 跳过那次运行）；--list 列出库里出现过的运行。 */
 function cmdRevert(argv: string[]): void {
   const { values, positionals } = parseArgs({
@@ -2097,6 +2159,7 @@ async function cmdWork(argv: string[]): Promise<void> {
         Object.values(r.relate).some(Boolean) ? `关系判定: 重复 ${r.relate.duplicate}（两端有已确认条目的只标疑似重复，不并入），补充 ${r.relate.refines}，替代 ${r.relate.supersedes}，冲突 ${r.relate.conflicts}，无关 ${r.relate.unrelated}，拿不准 ${r.relate.unsure}，并入后跨会话印证转正 ${r.relate.corroborated}，出错 ${r.relate.errors}` : "",
         r.recheck.asked ? `关系复核（duplicate / supersedes 写前单对再问）: ${formatRecheck(r.recheck)}，其中复核调用失败 ${r.recheck.failed} 次` : "",
         Object.values(r.theme).some(Boolean) ? `主题归属: 判过 ${r.theme.judged} 条，新建主题 ${r.theme.created} 个，加入 ${r.theme.joined} 次，退出 ${r.theme.left} 次，出错 ${r.theme.errors}` : "",
+        Object.values(r.knowledge).some(Boolean) ? `知识版本: 新版 ${r.knowledge.derived} 个主题，只核对 ${r.knowledge.checked} 个，校验没过 ${r.knowledge.rejected} 个` : "",
         r.drain ? `排空: ${r.drain.rounds} 轮，${{ empty: "没有待判了", capped: "撞上墙钟上限，标记留着等下次", errors: "判定出错，标记留着等下次" }[r.drain.outcome]}` : "",
         values.sweep ? `代码核验: 转正 ${r.verify.verified}，与代码不符 ${r.verify.contradicted}，代码无法核验 ${r.verify.not_verifiable}，证据不足 ${r.verify.inconclusive}，出错 ${r.verify.errors}` : "",
         r.lifecycle
@@ -2369,7 +2432,8 @@ const USAGE = `用法:
                                     只列出该场景的全部条目（含未确认；--kind 再按种类筛；不和关键词、--archived 同用）
   ab get <id 前缀> [--expand]       看一条：为什么、否掉的方案、详情正文、全部原话（带角色和时间），
                                     再列双向关联（补充/合并/纠正/冲突，含已归档的）、所属主题、待确认的纠正、向量近邻；
-                                    id 以 th 开头是主题：列标题、范围和全部成员（每条一行：id、种类、正文前 60 字）；
+                                    id 以 th 开头是主题：列标题、范围和全部成员（每条一行：id、种类、正文前 60 字），
+                                    成员之前列知识要点（每点一行：正文前 80 字、引用、条件、场景、冲突、是否全部确认；标脏的标“更新中”）；
                                     --expand 展开记下这条时的原始讨论；原对话不在时先列库里存的原话
                                     （Pensieve 导入条打开原 md 文件）
   ab verify --changed <项目> [--ref <git-ref>] [--run] [--dry-run] [--json]
@@ -2391,6 +2455,8 @@ const USAGE = `用法:
                                     存量场景回填：抽取模型给 active、场景为空、非偏好的条目判场景，非空才写 tag 事件（带运行 id）；用户确认过的条目也加，报告单独计数；空场景也算判过，撤销前不重判；逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 不调模型
   ab themes --backfill [--project <名>] [--limit N] [--dry-run] [--json]
                                     存量主题归属回填：给已判过关系的 active 条目判属于哪些主题（一条可属多个；没有讲同一件事的邻居就不入主题）；join / leave 事件带运行 id，逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待判数与预计调用次数，不调模型；有一批模型没判成退出码为 1
+  ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json]
+                                    存量主题的原句知识批量生成：给脏主题（没有知识、成员或成员内容变了）用成员原句生成要点（引用、适用条件、场景、冲突），不调模型；内容没变只写核对事件；derive 事件带运行 id，逐主题结果写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待处理主题数；有主题没过校验退出码为 1。后台排空自己维护新增主题的知识，存量主题（批量运行建立、从没有过知识）留给本命令
   ab revert <run> [--dry-run] [--reason <文字>]
                                     整次撤销一次批量运行：先列写了多少条、按种类计数、涉及多少条目，--dry-run 到此为止；否则追加 revert 事件，投影跳过那次运行的事件
   ab revert --list [--json]           列出库里出现过的运行（运行 id、种类计数、首末时间、是否已撤销）
@@ -2602,6 +2668,7 @@ async function main(): Promise<void> {
     if (cmd === "revert") return cmdRevert(rest);
     if (cmd === "scenes") return await cmdScenes(rest);
     if (cmd === "themes") return await cmdThemes(rest);
+    if (cmd === "knowledge") return await cmdKnowledge(rest);
     if (cmd === "guidance") return cmdGuidance(rest);
     if (cmd === "audit") return cmdAudit(rest);
     if (cmd === "status" || cmd === "doctor") return cmdStatus(rest);
