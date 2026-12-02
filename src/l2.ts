@@ -471,13 +471,21 @@ function fingerprint(p: Proposition): string {
 
 export const pairKey = (a: string, b: string): string => JSON.stringify(a < b ? [a, b] : [b, a]);
 
-/** 未清除的 revert 事件撤销的运行 id 集合。不支持"撤销的撤销"：revert 事件自己带的 run 不会让别的 revert 失效。 */
+/**
+ * 批量运行 id 的格式（runs.ts 的 newRunId 生成）：`<步骤>-<14 位本机时间>-<4 位十六进制>`。
+ * ab revert 和 fold 只认这个格式：curate 改写、话题撤销早就在 body 顶层用 `run`（curate-<ISO>-<pid>、topic-<ISO>-<hex>），
+ * 它们各有自己的撤销命令，不能被 revert 事件整条跳过。
+ */
+const BATCH_RUN_ID = /^[a-z]+-\d{14}-[0-9a-f]{4}$/;
+export const isBatchRunId = (run: string): boolean => BATCH_RUN_ID.test(run);
+
+/** 未清除的 revert 事件撤销的运行 id 集合；不是批量运行格式的 id 不收。不支持"撤销的撤销"：revert 事件自己带的 run 不会让别的 revert 失效。 */
 function revertedRunsOf(rows: EventRow[]): Set<string> {
   const runs = new Set<string>();
   for (const r of rows) {
     if (r.kind !== "revert" || r.body === null || r.ephemeral) continue;
     const run = (JSON.parse(r.body) as Partial<RevertBody>).run;
-    if (typeof run === "string") runs.add(run);
+    if (typeof run === "string" && isBatchRunId(run)) runs.add(run);
   }
   return runs;
 }
@@ -769,19 +777,11 @@ export function fold(rows: EventRow[]): Projection {
     target.state = "superseded";
     target.superseded_by = p.id;
   }
-  // 草稿退场只看最终替代状态，不能让已被替代的草稿继续隐藏旧条目。
-  for (const p of props.values()) {
-    if (p.state !== "active" || p.confirmed || !p.supersedes) continue;
-    const target = props.get(p.supersedes);
-    if (target?.state !== "active" || target.confirmed || target.origin !== "extract" || target.project_id !== p.project_id) continue;
-    const previous = target.superseded_draft ? props.get(target.superseded_draft) : undefined;
-    if (!previous || p.seq > previous.seq) target.superseded_draft = p.id;
-  }
   // 两端都还在库里才算一对（清除掉的目标不留残骸）；按 ids 排序，不吃 Map 的遍历顺序。
   const relations = [...pairs.values()]
     .filter((rel) => props.has(rel.ids[0]) && props.has(rel.ids[1]))
     .sort((a, b) => (a.ids[0] === b.ids[0] ? (a.ids[1] < b.ids[1] ? -1 : 1) : a.ids[0] < b.ids[0] ? -1 : 1));
-  // 争议查在关系定下来之后；代码核验刚转正的条目作主语时按未确认算，有争议就撤回转正（核验事实 code_evidence 照常留着）
+  // 争议查在关系定下来之后、草稿退场之前：撤回的代码确认不能再让主语按已确认条目去退场旧草稿；代码核验刚转正的条目作主语时按未确认算，有争议就撤回转正（核验事实 code_evidence 照常留着）
   const duplicated = modelDuplicateIds(props, relations, new Set(codeConfirmed.keys()));
   for (const id of codeConfirmed.keys()) {
     const p = props.get(id)!;
@@ -791,6 +791,14 @@ export function fold(rows: EventRow[]): Projection {
     p.confirmed_event = null;
   }
   for (const id of duplicated) props.get(id)!.disputed_by_duplicate = true;
+  // 草稿退场只看最终替代状态，不能让已被替代的草稿继续隐藏旧条目。
+  for (const p of props.values()) {
+    if (p.state !== "active" || p.confirmed || !p.supersedes) continue;
+    const target = props.get(p.supersedes);
+    if (target?.state !== "active" || target.confirmed || target.origin !== "extract" || target.project_id !== p.project_id) continue;
+    const previous = target.superseded_draft ? props.get(target.superseded_draft) : undefined;
+    if (!previous || p.seq > previous.seq) target.superseded_draft = p.id;
+  }
   const conflict_pairs: ConflictPair[] = [];
   for (const rel of relations) {
     if (rel.outcome !== "conflicts") continue;

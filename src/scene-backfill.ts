@@ -163,6 +163,54 @@ function parseScenes(raw: unknown, count: number): (Scene[] | null)[] {
   return out;
 }
 
+type BackfillChat = Extract<WorkDeps["chat"], { chat: unknown }>;
+
+/** 问模型并校验一批；失败记进报告并返回 null，调用方停下（已写的批保留，下次接着判）。续租放这里，一批一续。 */
+async function judgeSceneBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: Proposition[], report: SceneBackfillReport): Promise<(Scene[] | null)[] | null> {
+  try {
+    const r = await chat.chat(buildMessages(batch), { json: true });
+    report.calls++;
+    report.tokens += r.tokens;
+    if (r.model) report.model = r.model;
+    intake.spend(deps.store.workDb, deps.now(), 1, r.tokens);
+    return parseScenes(parseJsonLoose(r.message.content), batch.length);
+  } catch (e) {
+    report.errors++;
+    report.problems.push(`${batch.length} 条这一批没判（${batch.map((b) => b.id.slice(0, 8)).join("、")}）: ${failureDetail(e)}`);
+    return null;
+  } finally {
+    intake.renewLease(deps.store.workDb, holder, deps.now());
+  }
+}
+
+/** 一条结论落库并记进报告；非空才写 tag 事件。判的时候条目被归档、被打了场景或标成偏好就不覆盖、不记判过。 */
+function commitSceneVerdict(store: WorkDeps["store"], live: ReadonlyMap<string, Proposition>, p: Proposition, given: Scene[] | null, run: string, report: SceneBackfillReport): void {
+  if (!given) {
+    report.errors++;
+    report.problems.push(`[${p.id.slice(0, 8)}] 模型的回复里没有这一条的场景`);
+    return;
+  }
+  if (!eligible(live.get(p.id))) return;
+  if (given.length) {
+    const wrote = store.lifecycleIf("tag", p.id, null, { scenes: given, run }, (cur) => (eligible(cur) ? null : "条目在判的当中变了"));
+    if ("skipped" in wrote) return;
+  }
+  const confirmed = p.confirmed && p.confirmed_by === "user";
+  const stats = report.byKind[p.kind];
+  report.judged++;
+  stats.judged++;
+  if (given.length) {
+    report.tagged++;
+    stats.tagged++;
+    if (confirmed) report.taggedConfirmed++;
+    for (const s of given) stats.scenes[s]++;
+  } else {
+    report.empty++;
+    stats.empty++;
+  }
+  report.verdicts.push({ entry: p.id, kind: p.kind, scenes: given, confirmed });
+}
+
 export async function runSceneBackfill(deps: WorkDeps, opts: SceneBackfillOptions): Promise<SceneBackfillReport> {
   const { store } = deps;
   const report: SceneBackfillReport = {
@@ -197,52 +245,11 @@ export async function runSceneBackfill(deps: WorkDeps, opts: SceneBackfillOption
     report.model = chat.model;
     for (let i = 0; i < items.length; i += SCENE_BATCH) {
       const batch = items.slice(i, i + SCENE_BATCH);
-      let scenes: (Scene[] | null)[];
-      try {
-        const r = await chat.chat(buildMessages(batch), { json: true });
-        report.calls++;
-        report.tokens += r.tokens;
-        if (r.model) report.model = r.model;
-        intake.spend(store.workDb, deps.now(), 1, r.tokens);
-        scenes = parseScenes(parseJsonLoose(r.message.content), batch.length);
-      } catch (e) {
-        report.errors++;
-        report.problems.push(`${batch.length} 条这一批没判（${batch.map((b) => b.id.slice(0, 8)).join("、")}）: ${failureDetail(e)}`);
-        break;
-      } finally {
-        intake.renewLease(store.workDb, holder, deps.now());
-      }
+      const scenes = await judgeSceneBatch(deps, chat, holder, batch, report);
+      if (!scenes) break;
 
-      const live = store.project().props;
-      for (let k = 0; k < batch.length; k++) {
-        const p = batch[k];
-        const given = scenes[k];
-        if (!given) {
-          report.errors++;
-          report.problems.push(`[${p.id.slice(0, 8)}] 模型的回复里没有这一条的场景`);
-          continue;
-        }
-        // 判的时候钩子或别的命令可能归档了它、给它打了场景或标成偏好：以当前投影为准，不覆盖，也不记成判过
-        if (!eligible(live.get(p.id))) continue;
-        if (given.length) {
-          const wrote = store.lifecycleIf("tag", p.id, null, { scenes: given, run }, (cur) => (eligible(cur) ? null : "条目在判的当中变了"));
-          if ("skipped" in wrote) continue;
-        }
-        const confirmed = p.confirmed && p.confirmed_by === "user";
-        const stats = report.byKind[p.kind];
-        report.judged++;
-        stats.judged++;
-        if (given.length) {
-          report.tagged++;
-          stats.tagged++;
-          if (confirmed) report.taggedConfirmed++;
-          for (const s of given) stats.scenes[s]++;
-        } else {
-          report.empty++;
-          stats.empty++;
-        }
-        report.verdicts.push({ entry: p.id, kind: p.kind, scenes: given, confirmed });
-      }
+      const live = store.project().props; // 一批一份投影；写 tag 时 lifecycleIf 在事务里再查一次
+      batch.forEach((p, k) => commitSceneVerdict(store, live, p, scenes[k], run, report));
       saveRun(opts.home, report);
     }
     saveRun(opts.home, report);

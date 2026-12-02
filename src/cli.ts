@@ -1430,7 +1430,7 @@ async function cmdRelateBackfill(values: { project?: string; limit?: string; "dr
     } else {
       console.log(formatBackfill(report, dryRun));
     }
-    if (report.busy) process.exitCode = 1;
+    if (report.busy || report.errors > 0) process.exitCode = 1; // 驱动脚本靠退出码判断有没有批没判成
   } catch (e) {
     die(e instanceof Error ? e.message : String(e));
   } finally {
@@ -1467,7 +1467,7 @@ async function cmdScenes(argv: string[]): Promise<void> {
     } else {
       console.log(formatSceneBackfill(report, dryRun));
     }
-    if (report.busy) process.exitCode = 1;
+    if (report.busy || report.errors > 0) process.exitCode = 1; // 驱动脚本靠退出码判断有没有批没判成
   } catch (e) {
     die(e instanceof Error ? e.message : String(e));
   } finally {

@@ -10,7 +10,7 @@ import { join } from "node:path";
 import * as intake from "./intake.ts";
 import { failureDetail, parseJsonLoose } from "./llm.ts";
 import type { RelateBody } from "./l2.ts";
-import { applyVerdicts, buildRelateMessages, modelRelatedAmong, parseRelate, type RelateOutcome } from "./relate.ts";
+import { applyVerdicts, buildRelateMessages, modelRelatedAmong, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
 import { newRunId } from "./runs.ts";
 import { RELATE_BATCH, relateTodo, type WorkDeps } from "./work.ts";
 
@@ -62,6 +62,55 @@ function saveRun(home: string, report: BackfillReport): void {
   writeFileSync(runFile(home, report.run!), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
 }
 
+type BackfillChat = Extract<WorkDeps["chat"], { chat: unknown }>;
+type BatchVerdicts = ReturnType<typeof parseRelate>;
+
+/** 问模型并校验一批；失败记进报告并返回 null，调用方停下（已写的批保留，下次接着判）。续租放这里，一批一续。 */
+async function judgeBackfillBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: RelateItem[], report: BackfillReport): Promise<{ verdicts: BatchVerdicts; model: string } | null> {
+  let model = chat.model;
+  try {
+    const r = await chat.chat(buildRelateMessages(batch), { json: true });
+    report.calls++;
+    report.tokens += r.tokens;
+    if (r.model) model = r.model;
+    intake.spend(deps.store.workDb, deps.now(), 1, r.tokens);
+    return { verdicts: parseRelate(parseJsonLoose(r.message.content), batch), model };
+  } catch (e) {
+    report.errors++;
+    report.problems.push(`${batch.length} 条这一批没判（${batch.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${failureDetail(e)}`);
+    return null;
+  } finally {
+    intake.renewLease(deps.store.workDb, holder, deps.now());
+  }
+}
+
+/** 一条主语的结论落库：只留 relate 追加并带运行 id，改状态的一律丢掉；判的时候主语或目标被归档了就留到下次。 */
+function commitBackfillSubject(store: WorkDeps["store"], item: RelateItem, vs: BatchVerdicts[number], model: string, run: string, report: BackfillReport): void {
+  if (!vs) {
+    report.errors++;
+    report.problems.push(`[${item.prop.id.slice(0, 8)}] 模型的回复里没有这一条的结论`);
+    return;
+  }
+  const props = store.project().props;
+  const p = props.get(item.prop.id);
+  if (!p || p.state !== "active") return;
+  const live = vs.filter((v) => !v.target || props.get(v.target.id)?.state === "active");
+  if (!live.length) return;
+  const { appends } = applyVerdicts(p, live.map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null })), model, {
+    mode: "absorb-new",
+    corroborate: () => null,
+  }, modelRelatedAmong(p, item.neighbors, store.project().relations));
+  // 只记关系：并入、证据、转正、归档这些改状态的追加一律丢掉
+  const relates = appends.filter((a) => a.kind === "relate").map((a) => ({ ...a, body: { ...(a.body as RelateBody), run } }));
+  store.commit(relates, () => {});
+  report.judged++;
+  for (const a of relates) {
+    const b = a.body as RelateBody;
+    report.outcomes[b.outcome]++;
+    report.verdicts.push({ subject: a.target_id!, target: b.target, outcome: b.outcome, reason: b.reason });
+  }
+}
+
 export async function runRelateBackfill(deps: WorkDeps, opts: BackfillOptions): Promise<BackfillReport> {
   const { store } = deps;
   const report: BackfillReport = { run: null, pending: 0, selected: 0, batches: 0, calls: 0, tokens: 0, judged: 0, outcomes: emptyOutcomes(), errors: 0, problems: [], file: null, verdicts: [] };
@@ -94,49 +143,10 @@ export async function runRelateBackfill(deps: WorkDeps, opts: BackfillOptions): 
     report.file = runFile(opts.home, run);
     for (let i = 0; i < items.length; i += RELATE_BATCH) {
       const batch = items.slice(i, i + RELATE_BATCH);
-      let verdicts;
-      let model = chat.model;
-      try {
-        const r = await chat.chat(buildRelateMessages(batch), { json: true });
-        report.calls++;
-        report.tokens += r.tokens;
-        if (r.model) model = r.model;
-        intake.spend(store.workDb, deps.now(), 1, r.tokens);
-        verdicts = parseRelate(parseJsonLoose(r.message.content), batch);
-      } catch (e) {
-        report.errors++;
-        report.problems.push(`${batch.length} 条这一批没判（${batch.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${failureDetail(e)}`);
-        break;
-      } finally {
-        intake.renewLease(store.workDb, holder, deps.now());
-      }
-      for (let k = 0; k < batch.length; k++) {
-        const vs = verdicts[k];
-        if (!vs) {
-          report.errors++;
-          report.problems.push(`[${batch[k].prop.id.slice(0, 8)}] 模型的回复里没有这一条的结论`);
-          continue;
-        }
-        // 判的时候钩子可能归档了主语或目标：以当前投影为准，目标不在了的留到下次
-        const props = store.project().props;
-        const p = props.get(batch[k].prop.id);
-        if (!p || p.state !== "active") continue;
-        const live = vs.filter((v) => !v.target || props.get(v.target.id)?.state === "active");
-        if (!live.length) continue;
-        const { appends } = applyVerdicts(p, live.map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null })), model, {
-          mode: "absorb-new",
-          corroborate: () => null,
-        }, modelRelatedAmong(p, batch[k].neighbors, store.project().relations));
-        // 只记关系：并入、证据、转正、归档这些改状态的追加一律丢掉
-        const relates = appends.filter((a) => a.kind === "relate").map((a) => ({ ...a, body: { ...(a.body as RelateBody), run } }));
-        store.commit(relates, () => {});
-        report.judged++;
-        for (const a of relates) {
-          const b = a.body as RelateBody;
-          report.outcomes[b.outcome]++;
-          report.verdicts.push({ subject: a.target_id!, target: b.target, outcome: b.outcome, reason: b.reason });
-        }
-      }
+      const judged = await judgeBackfillBatch(deps, chat, holder, batch, report);
+      if (!judged) break;
+
+      batch.forEach((item, k) => commitBackfillSubject(store, item, judged.verdicts[k], judged.model, run, report));
       saveRun(opts.home, report);
     }
     saveRun(opts.home, report);

@@ -110,7 +110,7 @@ test("revert：运行不存在、重复撤销都报错；列表给出种类计�
   const [a, b] = [e.put("甲"), e.put("乙")];
   e.relate(a, b, "refines", { run: "relate-20261201153000-aaaa", input: "x" });
   e.store.lifecycle("tag", a, null, { scenes: ["code"], run: "relate-20261201153000-aaaa" });
-  assert.throws(() => revertRun(e.store, "relate-19990101000000-zzzz", "测试"), /没有运行/);
+  assert.throws(() => revertRun(e.store, "relate-19990101000000-ffff", "测试"), /没有运行/);
   const [run] = listRuns(e.store);
   assert.deepEqual([run.run, run.kinds, run.events, run.entries, run.reverted], ["relate-20261201153000-aaaa", { relate: 1, tag: 1 }, 2, 1, false]);
   revertRun(e.store, run.run, "测试");
@@ -214,7 +214,7 @@ test("ab revert CLI：--list 列运行，--dry-run 只列不写，真撤销后�
   assert.match(cli(["revert", "relate-20261201153000-aaaa", "--dry-run"]), /dry-run：没写库/);
   assert.match(cli(["revert", "relate-20261201153000-aaaa", "--reason", "测试"]), /已撤销/);
   assert.match(cli(["revert", "relate-20261201153000-aaaa"], 1), /已经撤销过/);
-  assert.match(cli(["revert", "nope-1"], 1), /没有运行/);
+  assert.match(cli(["revert", "nope-19990101000000-ffff"], 1), /没有运行/);
   const s = new Store(join(home, "store.db"), join(home, "index.db"));
   assert.equal(s.project().relations.length, 0);
   assert.equal(s.project().reverted, 1);

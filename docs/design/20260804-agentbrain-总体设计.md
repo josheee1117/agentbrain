@@ -333,7 +333,7 @@ Proposition 必须保留正交 facets：
 - **`revert` 事件**：`RevertBody { run, reason }`，`project_id`、`target_id` 都为 null，只含运行 id 和理由、不含记忆正文，所以清除不需要额外处理它。`ab revert <run>` 追加这一条。
 - **跳过规则**：`fold` 先扫一遍全部未清除的 `revert` 事件得到已撤销运行集合；之后任何事件 body 顶层的 `run` 在集合里就整条跳过，如同没写过，计入诊断计数 `Projection.reverted`。按 body 通用判断、不按事件种类写死，新事件自动适用。关系回到运行前每一对的最新结论（运行前没判过的对消失），`judged`、冲突标记、`fp` 随之恢复。
 - **不支持"撤销的撤销"**：撤销后想重来就重跑一次，得到新运行 id。重复撤销、撤销不存在的运行都报错退出。
-- **旧版本兼容**：旧版本的 `ab` 读到 `revert` 只计入 `unknown`、不生效，带 `run` 的事件照常投影，所以 `revert` 一旦写进正式库，之后所有用这个库的 `ab` 都要升到认识它的版本（单向门）。此前 `ab curate` 的事件已在 body 里带同名 `run`，`ab revert` 对它同样生效。
+- **旧版本兼容**：旧版本的 `ab` 读到 `revert` 只计入 `unknown`、不生效，带 `run` 的事件照常投影，所以 `revert` 一旦写进正式库，之后所有用这个库的 `ab` 都要升到认识它的版本（单向门）。`ab curate` 的改写归档和话题撤销（`topic_undo`）早就在 body 顶层带同名 `run`（格式 `curate-<ISO>-<pid>`、`topic-<ISO>-<hex>`），它们有自己的撤销命令（`ab curate --undo`、`ab work --undo`）；所以 `ab revert`、`--list` 和 `fold` 的跳过都**只认运行 id 的格式** `^[a-z]+-\d{14}-[0-9a-f]{4}$`（`isBatchRunId`），其余一律不认，`ab revert` 对它们报错并提示对应命令。
 - **命令**：`ab revert <run> [--dry-run] [--reason <文字>]` 先列这次运行写了多少条、按种类计数、涉及多少条目，`--dry-run` 到此为止；`ab revert --list [--json]` 列出库里出现过的运行（运行 id、种类计数、首末时间、是否已撤销）。`ab relate --backfill [--project <名>] [--limit N] [--dry-run] [--json]` 是 M2 关系重判用的回填：待判是 active、非话题沉淀、`judged` 为 null 或没记 `input` 的条目，**不看 A2 的覆盖水位**，近邻规则、批大小、提示词同第 2 层；**只记关系、不改状态**（两边都未确认的 duplicate 也只写 relate 事件，不写 evidence / confirm / archive，不并入是有意的：重复由知识层凝练），每条 relate 带 `run` 和 `input`；持 work 租约，`--limit` 控制一次处理多少条主语，中断后重跑接着判；`--dry-run` 不调模型不写库，只报待判条数、批数、预计调用次数；每次真跑把逐条结论、调用次数和 token 写进 `<AB_HOME>/runs/<run>.json`。
 
 **拆单**：A 指纹、多目标关系、关系判定扩覆盖与保护、worker 消费到空；S 场景标签扩到全部种类；B 主题与成员、标脏、原句知识、清除反查、search 先列知识；C 归纳知识与对比；D brief 接入、变更通知、回退；M 存量数据全量梳理（场景回填、关系重判、主题建库、知识建库，先副本后正式库）。验收门槛见需求 `plan.md` 第 10、13 节。
@@ -3318,6 +3318,7 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 - 2026-12-02 A2 审查修复（修 A2 向内重要 1、向外重要 1/2/4 与次要）：详见 §9.4.5 修订段"A2 审查修复"；`recallable` 多了一个参数（模型重复集合）。
 - 2026-12-02 A3 已实现：通用按运行撤销（事件 body 可选 `run`、新 L1 事件 `revert`、`fold` 整批跳过已撤销运行并计 `Projection.reverted`、`ab revert <run> [--dry-run] [--reason]` 与 `ab revert --list [--json]`）和关系回填 `ab relate --backfill`（只记关系不改状态，不看覆盖水位，持租约，逐条结论写 `<AB_HOME>/runs/<run>.json`）；`relateTodo` 加可选回填参数，其余关系判定逻辑未动。`revert` 是新增 L1 事件种类，旧版本只计 unknown、不生效（单向门）。写法见 §5.7"批量运行与撤销"。
 - 2026-12-02 S2 已实现：`ab scenes --backfill`（存量场景回填，写法见 §11.10.2）。用抽取模型批量判场景，结果非空才写只带 `scenes` 和 `run` 的 `tag` 事件，`ab revert <run>` 整次撤销；空场景和已判条目靠 `<AB_HOME>/runs/<run>.json` 识别，不重判；用户确认过的条目也加场景、单独计数；持租约、`--limit` 续跑、`--dry-run` 零写库零调用。未改 `runs.ts`、`relate-backfill.ts`（只引用 `runFile`、`newRunId`、`listRuns`）。命令未在正式库上跑，归数据线 M1。
+- 2026-12-02 修 A3/修复 17 审查重要 1–3 与次要 2：① `ab revert`、`listRuns`、`fold` 只认 `newRunId` 格式的运行 id，curate / 话题撤销的旧 `run` 不再被误撤（见 §5.7）；② `fold` 把有争议的代码确认撤回挪到草稿退场之前，先代码核验转正、后被判替代未确认旧草稿且与已确认条目重复时旧草稿照常标 `superseded_draft`；③ `relate-backfill.ts`、`scene-backfill.ts` 入口拆成 `judge…Batch` 与 `commit…` 两步；④ `ab relate --backfill`、`ab scenes --backfill` 有模型失败（`errors > 0`）时退出码为 1。
 - 2026-11-30 AGY 和 Pi 保留调用方的非系统目录顺序，只将四个系统默认目录移到末尾。这样既能避开 ApacheBench，也不会让 Homebrew 抢在用户原有的 Python 等工具前面。
 
 - 2026-11-30 AGY 和 Pi 的钩子路径优先搜索本地安装目录，避免 macOS 把 `ab` 解析为 ApacheBench。检测到 `~/.local/bin/ab` 时，Pi 扩展加载时也更新 Pi 进程的 `PATH`，让内置 bash 工具从 GUI 启动后仍能找到 agentbrain 和 Homebrew Node。

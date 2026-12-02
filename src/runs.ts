@@ -5,7 +5,7 @@
  */
 import { createHash } from "node:crypto";
 
-import type { RevertBody } from "./l2.ts";
+import { isBatchRunId, type RevertBody } from "./l2.ts";
 import type { Store } from "./store.ts";
 
 export interface RunSummary {
@@ -48,6 +48,7 @@ export function listRuns(store: Store): RunSummary[] {
   );
   const byRun = new Map<string, { kinds: Record<string, number>; entries: Set<string>; first: string; last: string; events: number }>();
   for (const r of rows) {
+    if (!isBatchRunId(r.run)) continue; // curate 改写、话题撤销的顶层 run 不是批量运行
     const agg = byRun.get(r.run) ?? { kinds: {}, entries: new Set<string>(), first: r.ts, last: r.ts, events: 0 };
     agg.kinds[r.kind] = (agg.kinds[r.kind] ?? 0) + 1;
     if (r.entry) agg.entries.add(r.entry);
@@ -62,6 +63,9 @@ export function listRuns(store: Store): RunSummary[] {
 
 /** 撤销前先看这次运行写了什么；运行不存在或已撤销时抛错（不支持撤销的撤销，想重来就重跑得到新运行 id）。 */
 export function findRevertable(store: Store, run: string): RunSummary {
+  if (!isBatchRunId(run)) {
+    throw new Error(`${run} 不是批量运行 id（<步骤>-<14 位时间>-<4 位十六进制>）；curate 改写用 ab curate --undo <run>，话题沉淀用 ab work --undo <run>`);
+  }
   const found = listRuns(store).find((r) => r.run === run);
   if (!found) throw new Error(`库里没有运行 ${run} 写下的事件（ab revert --list 看有哪些运行）`);
   if (found.reverted) throw new Error(`运行 ${run} 已经撤销过；不支持撤销的撤销，想重来请重跑得到新运行 id`);
