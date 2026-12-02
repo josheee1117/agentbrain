@@ -1434,8 +1434,8 @@ async function cmdRelateBackfill(values: { project?: string; limit?: string; "dr
   const dryRun = values["dry-run"] === true;
   const store = open();
   try {
-    const report = await runRelateBackfill(workDeps(store), { project: values.project, limit, dryRun, home: home() });
-    if (!dryRun && !report.busy) kickIfPending(store);
+    // 租约在服务里放掉，放掉后补查持租约期间的唤醒；向量服务报错这类异常退出也走同一个出口
+    const report = await runRelateBackfill(workDeps(store, () => kickIfPending(store)), { project: values.project, limit, dryRun, home: home() });
     if (values.json) {
       const { verdicts, ...summary } = report;
       console.log(JSON.stringify(summary));
@@ -1479,8 +1479,7 @@ async function cmdScenes(argv: string[]): Promise<void> {
   const { json, ...opts } = parseScenesArgs(argv);
   const store = open();
   try {
-    const report = await runSceneBackfill(workDeps(store), { ...opts, home: home() });
-    if (!opts.dryRun && !report.busy) kickIfPending(store);
+    const report = await runSceneBackfill(workDeps(store, () => kickIfPending(store)), { ...opts, home: home() });
     if (json) {
       const { verdicts, ...summary } = report;
       console.log(JSON.stringify(summary));
@@ -1790,12 +1789,12 @@ function spawnWork(args: string[]): void {
   if (typeof out === "number") closeSync(out);
 }
 
-/** 唤醒后台判定失败不能推翻已经成功的写命令：标记在库里，巡检接着做；只在 stderr 说一声。 */
+/** 唤醒后台判定失败不能推翻已经成功的写命令：业务写入已在库里，巡检按水位接着做；只在 stderr 说一声。 */
 function tryWake(wake: () => void): void {
   try {
     wake();
   } catch (e) {
-    console.error(`唤醒后台判定失败（写入已成功，标记留在库里，巡检会接着做）：${e instanceof Error ? e.message : String(e)}`);
+    console.error(`业务写入已成功，后台判定唤醒失败（请求标记不一定登记上，巡检会接着做）：${e instanceof Error ? e.message : String(e)}`);
   }
 }
 
@@ -1925,7 +1924,7 @@ function captureManually(input: string, values: { transcript?: string; cwd?: str
   }
 }
 
-function workDeps(store: Store): WorkDeps {
+function workDeps(store: Store, afterRelease?: () => void): WorkDeps {
   const cfg = loadChatConfig(home());
   // 主渠道与备用渠道串成一条链；备用渠道读不到 key 就跳过它（chatChain 负责）
   const chat: WorkDeps["chat"] = "error" in cfg ? { error: "no_config", message: cfg.error } : chatChain(cfg, readKey, (c, k) => chatClient(c, k, undefined));
@@ -1938,6 +1937,7 @@ function workDeps(store: Store): WorkDeps {
     registryDir: registryDir(),
     resolveProject: (cwd) => resolveProject(cwd),
     projectId: (name) => store.ensureProject(name),
+    afterRelease,
     debugDir: process.env.AB_DEBUG === "1" ? join(home(), "debug") : undefined,
     // 话题结束时一步式沉淀（§8.6）：extract.json "topic": true 才开（默认关）
     ...(topicEnabled(home()) ? { topic: { run: newTopicRun(new Date()), chatFor: topicChatFor(home()), save: (r) => void saveTopicReport(home(), r) } } : {}),
@@ -1997,13 +1997,12 @@ async function cmdWork(argv: string[]): Promise<void> {
     // --session（钩子）和 --sweep（巡检）跑完原有处理后都进排空循环；--drain 只排空，不处理会话（A4）
     const drain = values.drain || values.session || values.sweep;
     const label = `ab work${values.sweep ? " --sweep" : values.session ? ` --session ${values.session}` : ""}${values.drain ? " --drain" : ""}`;
-    const r = await (drain ? runWorkDrain : runWork)(workDeps(store), workOpts);
+    // 无参 ab work 一轮判不完也不排空：放掉租约后补查期间手工写入的标记（排空模式自己会再查，出错时不能再拉，免得空转）
+    const r = await (drain ? runWorkDrain : runWork)(workDeps(store, drain ? undefined : () => kickIfPending(store)), workOpts);
     if (r.busy) {
       console.log(`${new Date().toISOString()} ${label}：另一个 ab work 正在运行，本次跳过。`);
       return;
     }
-    // 无参 ab work 一轮判不完也不排空：释放租约后补查期间手工写入的标记（排空模式自己会再查，出错时不能再拉，免得空转）
-    if (!drain && !workOpts.dryRun) kickIfPending(store);
     if (values["dry-run"]) {
       console.log(r.dry.length ? r.dry.map((d) => `${d.session}: 待处理窗口 ${d.windows}，${d.chars} 字`).join("\n") : "没有待处理的会话。");
       return;

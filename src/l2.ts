@@ -503,14 +503,21 @@ function isRevertedRun(body: string | null, runs: ReadonlySet<string>): boolean 
  * 反过来（已确认条目判未确认条目为重复）不压对方，否则全局草稿会因某个项目的已确认条目而在所有项目都不可召回。
  * 用户裁决过的一对关系来源是 user，不在这里。
  * `codeConfirmed`：刚由代码核验自动转正的条目；它们作主语时按未确认算（有争议就撤回转正），作目标时仍按已确认算。
+ * `retired`：已被用户显式纠正替代、状态还没推导出来的条目；两端沾上它的重复关系都不算。
  */
-export function modelDuplicateIds(props: ReadonlyMap<string, Proposition>, relations: readonly Relation[], codeConfirmed: ReadonlySet<string> = new Set()): Set<string> {
+export function modelDuplicateIds(
+  props: ReadonlyMap<string, Proposition>,
+  relations: readonly Relation[],
+  codeConfirmed: ReadonlySet<string> = new Set(),
+  retired: ReadonlySet<string> = new Set(),
+): Set<string> {
   const out = new Set<string>();
   for (const rel of relations) {
     if (rel.outcome !== "duplicate" || rel.source === "user") continue;
     const subject = props.get(rel.from);
     const target = props.get(rel.to);
     if (!subject || !target || subject.state !== "active" || target.state !== "active") continue;
+    if (retired.has(subject.id) || retired.has(target.id)) continue;
     if ((!subject.confirmed || (codeConfirmed.has(subject.id) && subject.confirmed_by === "code")) && target.confirmed) out.add(subject.id);
   }
   return out;
@@ -754,7 +761,12 @@ export function fold(rows: EventRow[]): Projection {
     .sort((a, b) => (a.ids[0] === b.ids[0] ? (a.ids[1] < b.ids[1] ? -1 : 1) : a.ids[0] < b.ids[0] ? -1 : 1));
   // 有争议的代码确认在 supersedes 推导之前撤回：下面的待确认纠正、草稿退场都读撤回后的 confirmed。
   // 代码核验刚转正的条目作主语时按未确认算，有争议就撤回转正（核验事实 code_evidence 照常留着）。
-  for (const id of modelDuplicateIds(props, relations, new Set(codeConfirmed.keys()))) {
+  // 已被用户显式纠正替代的目标马上就会失效，不能再拿它们当"已确认的重复目标"去撤回别人的代码确认。
+  const correctedByUser = new Set<string>();
+  for (const p of props.values()) {
+    if (p.state === "active" && p.supersedes && !p.supersedes_by_relate && p.confirmed && p.confirmed_by === "user") correctedByUser.add(p.supersedes);
+  }
+  for (const id of modelDuplicateIds(props, relations, new Set(codeConfirmed.keys()), correctedByUser)) {
     const p = props.get(id)!;
     if (p.confirmed_by !== "code" || !codeConfirmed.has(id)) continue;
     p.confirmed = false;

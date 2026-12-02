@@ -165,13 +165,14 @@ export async function runRelateBackfill(deps: WorkDeps, opts: BackfillOptions): 
     return report;
   } finally {
     intake.releaseLease(store.workDb, holder);
+    deps.afterRelease?.();
   }
 }
 
 export function formatBackfill(r: BackfillReport, dryRun: boolean): string {
   if (r.busy) return "后台 ab work 正在跑，等它跑完再回填（ab status 看进度）。";
   if (dryRun) return `待判 ${r.pending} 条主语，这次处理 ${r.selected} 条，分 ${r.batches} 批，预计模型调用 ${r.calls} 次（dry-run，没调模型、没写库）。`;
-  if (!r.run) return r.errors ? `没写入。问题：${r.problems.join("；")}` : "没有待判的条目。";
+  if (!r.run) return "没有待判的条目。";
   const dist = Object.entries(r.outcomes).filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n}`).join("，");
   return [
     `运行 ${r.run}：待判 ${r.pending} 条，这次处理 ${r.selected} 条，写下 ${r.judged} 条主语的结论（${dist || "无"}），模型调用 ${r.calls} 次，${r.tokens} token，出错 ${r.errors}`,

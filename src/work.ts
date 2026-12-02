@@ -81,6 +81,8 @@ export interface WorkDeps {
   topic?: TopicDeps;
   /** 测试缝：持有者释放租约的那一刻前调用，用来确定地复现"写入方看到忙、持有者正要退出"的窗口。 */
   beforeRelease?: () => void;
+  /** 持有者放掉租约之后（正常或异常退出都走）调用：非排空的调用方在这里补查持租约期间登记的唤醒。排空自己会再查，不设。 */
+  afterRelease?: () => void;
 }
 
 /** 话题模式的依赖：每个宿主用它自己的命令行子模型和额度（§8.6 第 6 点），不跨宿主借额度。 */
@@ -1387,11 +1389,7 @@ async function syncVectorsToEnd(deps: WorkDeps, embedder: Embedder, report: Work
       problem(report, "关系判定", `向量没更新，这一轮没判: ${failureDetail(e)}`);
       return "errored";
     }
-    if (!intake.renewLease(deps.store.workDb, holder, deps.now())) {
-      report.relate.errors++;
-      problem(report, "关系判定", LEASE_LOST_TEXT);
-      return "errored";
-    }
+    if (!intake.renewLease(deps.store.workDb, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
     if (sync.pending === 0) return "ready";
     if (sync.embedded === 0) {
       report.relate.errors++;
@@ -1402,31 +1400,29 @@ async function syncVectorsToEnd(deps: WorkDeps, embedder: Embedder, report: Work
   }
 }
 
-/** 判一批：调模型、记额度、解析结论。模型出错或回来时租约已被接管返回 null（原因已记进 problems）。 */
+/** 判一批：调模型、记额度、解析结论。模型出错返回 null（原因已记进 problems）；回来时租约已被接管抛 LeaseLostError。 */
 async function judgeBatch(deps: WorkDeps, chat: RelateChat, report: WorkReport, holder: string, batch: RelateItem[]): Promise<{ verdicts: RelateVerdicts; model: string } | null> {
   const db = deps.store.workDb;
   // 关系判定可能落到备用渠道：记下这一批真正回话的模型名
   let model = chat.model;
   let verdicts;
-  let renewed = false;
+  let failure: unknown = null;
   try {
     const r = await chat.chat(buildRelateMessages(batch), { json: true });
     if (r.model) model = r.model;
     intake.spend(db, deps.now(), 1, r.tokens);
     verdicts = parseRelate(parseJsonLoose(r.message.content), batch);
   } catch (e) {
-    report.relate.errors++;
-    problem(report, "关系判定", `${batch.length} 条这一批没判（${batch.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${failureDetail(e)}`);
-    return null;
-  } finally {
-    renewed = intake.renewLease(db, holder, deps.now());
+    failure = e;
   }
-  if (!renewed) {
+  // 失租优先于模型失败：旧进程的任何结论、任何后续写入都不再认
+  if (!intake.renewLease(db, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
+  if (failure) {
     report.relate.errors++;
-    problem(report, "关系判定", LEASE_LOST_TEXT);
+    problem(report, "关系判定", `${batch.length} 条这一批没判（${batch.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${failureDetail(failure)}`);
     return null;
   }
-  return { verdicts, model };
+  return { verdicts: verdicts!, model };
 }
 
 /** 一批的结论逐条落库；每条提交时在事务里复核租约，被接管就抛 LeaseLostError，旧进程一条都不再写。返回写下结论的条数，errored 表示有条没拿到结论。 */
@@ -1488,17 +1484,9 @@ async function relatePass(deps: WorkDeps, report: WorkReport, holder: string, de
       result.errored = true;
       break;
     }
-    try {
-      const committed = commitBatch(deps, report, holder, batch, judgedBatch);
-      result.judged += committed.judged;
-      if (committed.errored) result.errored = true;
-    } catch (e) {
-      if (!(e instanceof LeaseLostError)) throw e;
-      report.relate.errors++;
-      problem(report, "关系判定", LEASE_LOST_TEXT);
-      result.errored = true;
-      break;
-    }
+    const committed = commitBatch(deps, report, holder, batch, judgedBatch);
+    result.judged += committed.judged;
+    if (committed.errored) result.errored = true;
   }
   return result;
 }
@@ -1713,6 +1701,38 @@ export function kickWork(db: DatabaseSync, now: Date, spawn: () => void): "spawn
   return "spawned";
 }
 
+/** 推进"已处理到"水位：验租和写水位在同一个写事务里，被接管的旧进程推不动新持有者的水位。 */
+function markDone(deps: WorkDeps, holder: string, seen: number): void {
+  const db = deps.store.workDb;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    holdsLease(db, holder, deps.now());
+    raiseMeta(db, WORK_DONE_KEY, String(seen));
+    db.exec("COMMIT");
+  } catch (e) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+/**
+ * 持租约做关系判定。向量续租、模型续租、提交围栏任一处发现租约被接管就抛 LeaseLostError，在这里统一记下并返回 "lost"：
+ * 调用方必须马上收手，不能再写任何 L1（核验、生命周期、last_run 都不写）。普通的模型失败不走这里，照旧留待下轮。
+ */
+async function relateHoldingLease(deps: WorkDeps, report: WorkReport, holder: string, drainDeadline?: Date): Promise<"held" | "lost"> {
+  try {
+    if (drainDeadline) await drainRelate(deps, report, holder, drainDeadline);
+    else await relatePass(deps, report, holder);
+    return "held";
+  } catch (e) {
+    if (!(e instanceof LeaseLostError)) throw e;
+    report.relate.errors++;
+    problem(report, "关系判定", LEASE_LOST_TEXT);
+    if (report.drain) report.drain.outcome = "errors";
+    return "lost";
+  }
+}
+
 /** 一直判到没有待判，结果记在 report.drain.outcome。每一轮开始先记下标记，判空后把它记为已处理，再看标记有没有被抬高，抬高了就再来。 */
 async function drainRelate(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date): Promise<void> {
   const db = deps.store.workDb;
@@ -1722,7 +1742,7 @@ async function drainRelate(deps: WorkDeps, report: WorkReport, holder: string, d
     drain.rounds++;
     drain.outcome = await relateUntilEmpty(deps, report, holder, deadline);
     if (drain.outcome !== "empty") return;
-    if (seen > 0) raiseMeta(db, WORK_DONE_KEY, String(seen));
+    if (seen > 0) markDone(deps, holder, seen);
     if (metaSeq(db, WORK_REQUESTED_KEY) <= seen) return;
   }
 }
@@ -1740,6 +1760,7 @@ async function relateUntilEmpty(deps: WorkDeps, report: WorkReport, holder: stri
 function releaseHeld(deps: WorkDeps, holder: string): void {
   deps.beforeRelease?.();
   intake.releaseLease(deps.store.workDb, holder);
+  deps.afterRelease?.();
 }
 
 /**
@@ -1756,7 +1777,7 @@ export async function runWorkDrain(deps: WorkDeps, opts: WorkOptions): Promise<W
     const holder = intake.acquireLease(db, deps.now());
     if (!holder) break;
     try {
-      await drainRelate(deps, report, holder, deadline);
+      if (await relateHoldingLease(deps, report, holder, deadline) === "lost") break;
     } finally {
       releaseHeld(deps, holder);
     }
@@ -1817,10 +1838,7 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
       if (s.host === "agy" && conflictIds.has(s.session_id)) continue;
       await processSession(deps, s, opts, report, holder, backlog);
     }
-    if (!opts.dryRun) {
-      if (drainDeadline) await drainRelate(deps, report, holder, drainDeadline);
-      else await relatePass(deps, report, holder);
-    }
+    if (!opts.dryRun && await relateHoldingLease(deps, report, holder, drainDeadline) === "lost") return report;
     if (opts.sweep && !opts.dryRun) {
       if (opts.changeScan ?? AUTO_CHANGE_SCAN_ENABLED) {
         for (const entry of deps.registry) {

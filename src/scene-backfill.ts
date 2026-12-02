@@ -250,6 +250,7 @@ export async function runSceneBackfill(deps: WorkDeps, opts: SceneBackfillOption
     return report;
   } finally {
     intake.releaseLease(store.workDb, holder);
+    deps.afterRelease?.();
   }
 }
 
@@ -257,7 +258,7 @@ export function formatSceneBackfill(r: SceneBackfillReport, dryRun: boolean): st
   if (r.busy) return "后台 ab work 正在跑，等它跑完再回填（ab status 看进度）。";
   const byKind = KINDS.filter((k) => r.pendingByKind[k]).map((k) => `${k} ${r.pendingByKind[k]}`).join("，");
   if (dryRun) return `待判 ${r.pending} 条（${byKind || "无"}），这次处理 ${r.selected} 条，分 ${r.batches} 批，预计模型调用 ${r.calls} 次（dry-run，没调模型、没写库）。`;
-  if (!r.run) return r.errors ? `没写入。问题：${r.problems.join("；")}` : "没有待判的条目。";
+  if (!r.run) return "没有待判的条目。";
   const kinds = KINDS.filter((k) => r.byKind[k].judged)
     .map((k) => `${k} 判 ${r.byKind[k].judged}、给场景 ${r.byKind[k].tagged}（${SCENES.map((s) => `${s} ${r.byKind[k].scenes[s]}`).join(" ")}）`)
     .join("；");
