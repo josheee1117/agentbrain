@@ -311,6 +311,14 @@ Proposition 必须保留正交 facets：
 
 **依赖实时维护**：改变条目 `fp`、关系或成员的事件都写入持久工作队列（§5.2），写完立即拉起 `ab work`；worker 消费到队列空才退出，同一轮合并同一主题的任务，不设固定等待；launchd 30 分钟巡检兜底。新增或 `fp` 变了的条目，在同范围（本项目 + 全局）全部有效条目里找候选（向量、字面、同锚点、同主题成员），不限来源和确认状态，可判多个目标（§9.4.5 修订），同时判主题归属（0 到多个或开新主题）。条目归档、替代、合并时退出所有主题；重判时对新旧成员集合做差。
 
+**依赖实时维护的落地写法（A4，2026-12-02）**：本阶段只覆盖关系判定（第 2 层），主题重算以后挂在同一个循环里。
+- **请求标记**：work 库 `work_meta` 里 `work_requested_seq` = 写入方提交后的 L1 最大 seq（`requestWork`，一条 upsert 语句取 MAX，只增不减）；`work_done_seq` = 持有者排空到空时记下的"开始那一轮看到的 requested"。`requested > done` 即有活（`workPending`）。
+- **谁触发**：手工写命令（`ab remember`、`correct`、`confirm`、`archive`、`tag`）提交成功后调 `kickAfterWrite`：记标记，再 `kickWork`——有存活的租约持有者（行未过期且进程在）什么都不做，否则拉一个分离的 `ab work --drain`，输出追加到 `work.log`。会话结束钩子仍拉 `ab work --session`，它跑完会话处理后同样排空。批量命令（`ab relate --backfill`、`ab scenes --backfill`）和 `ab work` 自己不记标记、不拉进程。
+- **排空循环**：`ab work --drain`（只排空，不处理会话）、`--session`、`--sweep` 拿租约后，`relatePass` 一轮做完（单轮仍最多 `MAX_RELATE_CALLS_PER_RUN` = 10 次调用），判出结论就再来一轮，直到一轮没有新结论；然后把本轮开始时看到的 requested 记为 done，再读 requested，被抬高就再来一轮。一轮里模型、向量或某一批出错，或回复缺某条结论，立即停并留着标记（不空转）。
+- **释放后再查**：`runWorkDrain` 在 `runWork` 释放租约之后再读一次 `workPending`，为真就重新抢租约接着排空——堵住"写入方看到忙而不拉进程、持有者刚好查完准备退出"的窗口；抢不到说明别的进程接手了。
+- **硬上限**：单个进程墙钟 `DRAIN_MAX_MS` = 20 分钟（含释放后再查的各轮）。依据：P95 目标 10 分钟、巡检 30 分钟一次、租约每次调用续 10 分钟；20 分钟够判完几百条积压（单次调用几秒到几十秒），又在下一次巡检前退出，不无限占租约和额度。到上限退出前不推进 `work_done_seq`，标记留着，由巡检或下一次触发接着做。
+- 已知边界：一批里目标中途被归档的条目留到下次触发；钩子拉起的 `--session` 进程遇到持有者时仍直接退出（会话由巡检接手，行为不变）。
+
 **标脏**（确定性，零模型）：成员集合变了，或任一成员当前 `fp` 与上一版依据快照不同。只影响依赖链上的主题。
 
 **生成**：先做**原句**方式（去重后的成员原句，保留适用条件、来源和冲突双方，不自由改写）；**归纳**方式（模型凝练成要点）只有在同字数预算下 20 道跨条目题比原句至少多答全 2 题才切成默认。输入只给当前成员，旧版只用于生成后比较。
@@ -3319,6 +3327,7 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 - 2026-12-02 A3 已实现：通用按运行撤销（事件 body 可选 `run`、新 L1 事件 `revert`、`fold` 整批跳过已撤销运行并计 `Projection.reverted`、`ab revert <run> [--dry-run] [--reason]` 与 `ab revert --list [--json]`）和关系回填 `ab relate --backfill`（只记关系不改状态，不看覆盖水位，持租约，逐条结论写 `<AB_HOME>/runs/<run>.json`）；`relateTodo` 加可选回填参数，其余关系判定逻辑未动。`revert` 是新增 L1 事件种类，旧版本只计 unknown、不生效（单向门）。写法见 §5.7"批量运行与撤销"。
 - 2026-12-02 S2 已实现：`ab scenes --backfill`（存量场景回填，写法见 §11.10.2）。用抽取模型批量判场景，结果非空才写只带 `scenes` 和 `run` 的 `tag` 事件，`ab revert <run>` 整次撤销；空场景和已判条目靠 `<AB_HOME>/runs/<run>.json` 识别，不重判；用户确认过的条目也加场景、单独计数；持租约、`--limit` 续跑、`--dry-run` 零写库零调用。未改 `runs.ts`、`relate-backfill.ts`（只引用 `runFile`、`newRunId`、`listRuns`）。命令未在正式库上跑，归数据线 M1。
 - 2026-12-02 修 A3/修复 17 审查重要 1–3 与次要 2：① `ab revert`、`listRuns`、`fold` 只认 `newRunId` 格式的运行 id，curate / 话题撤销的旧 `run` 不再被误撤（见 §5.7）；② `fold` 把有争议的代码确认撤回挪到草稿退场之前，先代码核验转正、后被判替代未确认旧草稿且与已确认条目重复时旧草稿照常标 `superseded_draft`；③ `relate-backfill.ts`、`scene-backfill.ts` 入口拆成 `judge…Batch` 与 `commit…` 两步；④ `ab relate --backfill`、`ab scenes --backfill` 有模型失败（`errors > 0`）时退出码为 1。
+- 2026-12-02 A4 已实现：后台关系判定有活就跑到没活。请求标记 `work_requested_seq` / `work_done_seq`、`kickWork`、`ab work --drain`、`--session` / `--sweep` 跑完后同样排空、释放租约后再查标记、单进程墙钟上限 20 分钟；手工写命令触发，批量命令不触发。不改 launchd，不新增常驻进程。写法见 §5.7"依赖实时维护的落地写法"。
 - 2026-11-30 AGY 和 Pi 保留调用方的非系统目录顺序，只将四个系统默认目录移到末尾。这样既能避开 ApacheBench，也不会让 Homebrew 抢在用户原有的 Python 等工具前面。
 
 - 2026-11-30 AGY 和 Pi 的钩子路径优先搜索本地安装目录，避免 macOS 把 `ab` 解析为 ApacheBench。检测到 `~/.local/bin/ab` 时，Pi 扩展加载时也更新 Pi 进程的 `PATH`，让内置 bash 工具从 GUI 启动后仍能找到 agentbrain 和 Homebrew Node。

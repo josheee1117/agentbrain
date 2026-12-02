@@ -288,6 +288,12 @@ function alive(pid: number): boolean {
   }
 }
 
+/** 现在有没有存活的租约持有者（只读，不抢）：行没过期且进程还在。kickWork 用它决定要不要拉新进程。 */
+export function leaseHeld(db: DatabaseSync, now: Date): boolean {
+  const row = db.prepare("SELECT pid,expires_at FROM work_lease WHERE name='work'").get() as { pid: number; expires_at: string } | undefined;
+  return !!row && row.expires_at > now.toISOString() && alive(row.pid);
+}
+
 export function acquireLease(db: DatabaseSync, now: Date): string | null {
   const holder = `${process.pid}:${randomUUID()}`;
   db.exec("BEGIN IMMEDIATE");

@@ -108,6 +108,8 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     step cli-agy-denoise node --test --test-name-pattern='agy 去噪|agy 定位点|agy 三处去噪|assistant_citations' src/agy.test.ts src/extract.test.ts
     step cli-conflicts node --test src/conflicts.test.ts
     step stale-guard node --test src/stale-guard.test.ts src/codeverify.test.ts
+    # A4：后台关系判定排空。单测用假模型与可控时钟；末尾一个用例真跑 ab 子进程（隔离 AB_HOME/HOME，假模型服务）：手工 ab remember 拉起 ab work --drain，批量命令不拉
+    step work-drain node --test src/work-drain.test.ts
     step change-prescreen node --test src/changeverify.test.ts src/registry.test.ts
     step cli-stale-guard env AB1_EVIDENCE="$EV/stale-guard" node --test --test-name-pattern="^ab-1" src/stale-cli.test.ts
     step cli-change-verify env AB1_EVIDENCE="$EV/change-verify" node --test --test-name-pattern="^ab-2" src/stale-cli.test.ts

@@ -24,7 +24,7 @@ import { allowedTranscript } from "./transcript-file.ts";
 import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
 import { formatSceneBackfill, runSceneBackfill } from "./scene-backfill.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
-import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, nextVerifyOutcome, piSessionId, runWork, verifyQueuedForProject, type WorkDeps } from "./work.ts";
+import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject } from "./changeverify.ts";
 import { loadSpecs, synthesizeProject } from "./synthesize.ts";
 import * as intake from "./intake.ts";
@@ -702,6 +702,7 @@ async function cmdRemember(argv: string[]): Promise<void> {
     if (!confirmed) out += `\n未确认：不进 brief，用户认可后 ab confirm ${short(id)}`;
     const reason = await updateVectors(store);
     if (reason) out += `\n向量未更新：${reason}`;
+    kickAfterWrite(store);
     console.log(out);
   } finally {
     store.close();
@@ -1018,6 +1019,7 @@ async function cmdCorrect(argv: string[]): Promise<void> {
     if (!values.confirmed) out += `\n未确认：不进 brief，也不替代旧条目，用户认可后 ab confirm ${short(id)}`;
     const reason = await updateVectors(store);
     if (reason) out += `\n向量未更新：${reason}`;
+    kickAfterWrite(store);
     console.log(out);
   } finally {
     store.close();
@@ -1049,6 +1051,7 @@ function cmdConfirm(argv: string[]): void {
         intake.dequeueReverify(tx, p.id);
       });
     } else store.lifecycle("confirm", p.id, det?.session_id ?? null);
+    kickAfterWrite(store);
     console.log(`已确认${p.stale ? "并清除与代码不符标记" : ""} [${short(p.id)}] ${p.text}`);
     // §12.6.7 T7：在 agent 会话里执行也记成用户确认，所以把这件事说出来，并记下是哪个会话执行的
     if (det) console.log(`这次记为用户确认，由 ${det.host} 会话 ${(det.session_id ?? "未知").slice(0, 8)} 执行。只有用户明确说认可时才该执行这条命令；如果不是，请如实告诉用户。`);
@@ -1306,6 +1309,7 @@ function cmdArchive(argv: string[]): void {
     const p = findByPrefix(store, positionals[0]);
     const found = detectHost();
     store.lifecycle(values.reactivate ? "reactivate" : "archive", p.id, found.ok ? (found.detection?.session_id ?? null) : null);
+    kickAfterWrite(store);
     console.log(`${values.reactivate ? "已恢复" : "已归档"} [${short(p.id)}] ${p.text}`);
   } finally {
     store.close();
@@ -1376,6 +1380,7 @@ function cmdTag(argv: string[]): void {
       if (!anchorInfo.isNone && anchorInfo.anchorHead) body.anchor_head = anchorInfo.anchorHead;
     }
     store.lifecycle("tag", p.id, null, body);
+    kickAfterWrite(store);
     const out: string[] = [];
     if (hasScene) out.push(scenes!.length ? `已设场景 [${short(p.id)}] ${scenes!.join(",")}: ${p.text}` : `已清空场景 [${short(p.id)}]: ${p.text}`);
     if (anchorInfo) out.push(anchorInfo.isNone ? `已清空锚点 [${short(p.id)}]: ${p.text}` : `已设锚点 [${short(p.id)}] ${anchorInfo.anchors!.join("，")}: ${p.text}`);
@@ -1747,10 +1752,10 @@ function rotateWorkLog(root: string): void {
 }
 
 /**
- * SessionEnd 后拉起分离的 ab work，只处理这一个会话。宿主等不到它，它自己有租约。
+ * 拉起分离的 ab work（args 是 work 之后的参数）。宿主或写入命令等不到它，它自己有租约。
  * 输出追加到 work.log（§12.6.6）：以前直接丢掉，近一半的窗口由这种进程处理，出了错没有任何记录。
  */
-function spawnWork(key: string): void {
+function spawnWork(args: string[]): void {
   let out: number | "ignore" = "ignore";
   try {
     mkdirSync(home(), { recursive: true, mode: 0o700 });
@@ -1759,13 +1764,22 @@ function spawnWork(key: string): void {
   } catch {
     // 日志打不开不能挡住抽取
   }
-  const child = spawn(process.execPath, [...process.execArgv, process.argv[1], "work", "--session", key], {
+  const child = spawn(process.execPath, [...process.execArgv, process.argv[1], "work", ...args], {
     detached: true,
     stdio: ["ignore", out, out],
     env: process.env,
   });
   child.unref();
   if (typeof out === "number") closeSync(out);
+}
+
+/**
+ * 手工写命令（remember / correct / confirm / archive / tag）提交成功后调：记"有活"标记，没有存活的持有者就拉一个 ab work --drain。
+ * 批量命令（ab relate --backfill、ab scenes --backfill）和 ab work 自己不调它（A4）。
+ */
+function kickAfterWrite(store: Store): void {
+  requestWork(store);
+  kickWork(store.workDb, new Date(), () => spawnWork(["--drain"]));
 }
 
 /**
@@ -1826,7 +1840,7 @@ function recordCapture(coords: Omit<intake.Registration, "ended" | "via">, event
   } finally {
     store.close();
   }
-  if ((ended || compact || idle) && project && !ephemeral) spawnWork(`${host}:${sessionId}`);
+  if ((ended || compact || idle) && project && !ephemeral) spawnWork(["--session", `${host}:${sessionId}`]);
 }
 
 async function cmdCapture(argv: string[]): Promise<void> {
@@ -1899,6 +1913,7 @@ async function cmdWork(argv: string[]): Promise<void> {
       sweep: { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
       redo: { type: "boolean", default: false },
+      drain: { type: "boolean", default: false },
       undo: { type: "string" },
       runs: { type: "boolean", default: false },
     },
@@ -1931,14 +1946,18 @@ async function cmdWork(argv: string[]): Promise<void> {
   }
   const store = open();
   try {
-    const r = await runWork(workDeps(store), {
+    const workOpts = {
       session: values.session ? parseSessionKey(values.session, "会话必须写成 claude|codex|pi|opencode|agy:<session_id>") : undefined,
       sweep: values.sweep === true,
       dryRun: values["dry-run"] === true,
       redo: values.redo === true,
-    });
+    };
+    // --session（钩子）和 --sweep（巡检）跑完原有处理后都进排空循环；--drain 只排空，不处理会话（A4）
+    const drain = (values.drain || values.session || values.sweep) && !workOpts.dryRun;
+    const label = `ab work${values.sweep ? " --sweep" : values.session ? ` --session ${values.session}` : ""}${values.drain ? " --drain" : ""}`;
+    const r = await (drain ? runWorkDrain : runWork)(workDeps(store), workOpts);
     if (r.busy) {
-      console.log(`${new Date().toISOString()} ab work${values.sweep ? " --sweep" : values.session ? ` --session ${values.session}` : ""}：另一个 ab work 正在运行，本次跳过。`);
+      console.log(`${new Date().toISOString()} ${label}：另一个 ab work 正在运行，本次跳过。`);
       return;
     }
     if (values["dry-run"]) {
@@ -1958,11 +1977,12 @@ async function cmdWork(argv: string[]): Promise<void> {
     }
     console.log(
       [
-        `${new Date().toISOString()} ab work${values.sweep ? " --sweep" : values.session ? ` --session ${values.session}` : ""}`,
+        `${new Date().toISOString()} ${label}`,
         `窗口: 完成 ${r.windows.done}，延后 ${r.windows.deferred}，失败 ${r.windows.failed}，跳过 ${r.windows.skipped}${r.split ? `，拆开重试 ${r.split}` : ""}${r.scanned ? `；扫描补登记 ${r.scanned}` : ""}${r.backlogLeft ? `；补登记会话留到下次 ${r.backlogLeft}（每次 sweep 最多 ${BACKLOG_WINDOWS_PER_SWEEP} 个窗口）` : ""}`,
         `产出: 候选 ${x.candidates}，提议 ${x.proposals}，附加来源 ${x.attached}，待确认纠正 ${x.corrections}，关系未判定 ${x.unreconciled}，跨会话印证转正 ${x.corroborated}，同窗口合并 ${x.merged}`,
         `丢弃: 整条候选 ${fmtCounts(x.dropped)}；单条证据 ${fmtCounts(x.evidence_dropped)}`,
         Object.values(r.relate).some(Boolean) ? `关系判定: 重复 ${r.relate.duplicate}（两端有已确认条目的只标疑似重复，不并入），补充 ${r.relate.refines}，替代 ${r.relate.supersedes}，冲突 ${r.relate.conflicts}，无关 ${r.relate.unrelated}，拿不准 ${r.relate.unsure}，并入后跨会话印证转正 ${r.relate.corroborated}，出错 ${r.relate.errors}` : "",
+        r.drain ? `排空: ${r.drain.rounds} 轮，${{ empty: "没有待判了", capped: "撞上墙钟上限，标记留着等下次", errors: "判定出错，标记留着等下次" }[r.drain.outcome]}` : "",
         values.sweep ? `代码核验: 转正 ${r.verify.verified}，与代码不符 ${r.verify.contradicted}，代码无法核验 ${r.verify.not_verifiable}，证据不足 ${r.verify.inconclusive}，出错 ${r.verify.errors}` : "",
         r.lifecycle
           ? `生命周期: 印证转正 ${r.lifecycle.promotedCorroboration.length}，采纳转正 ${r.lifecycle.promotedAdoption.length}，核验入温层 ${r.lifecycle.warmTieredCode.length}，衰减转按需 ${r.lifecycle.demotedToOnDemand.length}，超14天草稿归档 ${r.lifecycle.archivedDrafts.length}`
@@ -2284,14 +2304,16 @@ const USAGE = `用法:
                                     只手动跑；自动抽取和 agent 自记的条目直接生效（未确认），不靠它转正
                                     默认 dry-run 只写报告（~/.agentbrain/curate/）；--apply 才写库，只动未确认条目，用户确认过的不动；--undo 整次撤销
                                     --host：只审该宿主会话抽出的未确认条目，用 review.json hostReviewers 里给它配的审稿人（用该宿主自己的额度）
-  ab work [--session <host>:<id> [--redo]] [--sweep] [--dry-run]
+  ab work [--session <host>:<id> [--redo]] [--sweep] [--drain] [--dry-run]
                                     处理已静置或已结束会话的新内容，自动沉淀为未确认记忆
                                     --redo 清掉该会话的处理进度从头重跑（已入库的候选不重复）
                                     extract.json 写 "topic": true 时改为话题结束时一步式沉淀（§8.6，默认关）：静置 20 分钟、上下文压缩、会话结束
                                     算话题结束，由该宿主的命令行子模型一次决定记不记，直接写进正式库（未确认）
   ab work --runs | ab work --undo <run>
                                     话题沉淀的运行记录（~/.agentbrain/topic/）；--undo 整次撤销（归档该次写入、之后没被动过的条目）
-                                    --sweep 另扫描漏登记的会话、按代码核验未确认的坑（到期条目不再自动归档，见 ab review）（launchd 每 30 分钟）`;
+                                    --sweep 另扫描漏登记的会话、按代码核验未确认的坑（到期条目不再自动归档，见 ab review）（launchd 每 30 分钟）
+                                    --drain 只把关系判定做到没有待判（手工 ab remember / tag / correct / confirm / archive 提交后自动拉起）；
+                                    --session / --sweep 跑完原有处理后也这样排空，单个进程最多 20 分钟，到上限留着标记等下次`;
 
 async function cmdCurate(argv: string[]): Promise<void> {
   const { values } = parseArgs({

@@ -14,6 +14,7 @@
 - 模型产出留痕（§8.10）：普通抽取、一步式话题、重复追加证据、关系判定、代码核验写下的 L1 事件都带 `model` 与 `prompt_version`（实发系统提示词全文的 SHA-256 前 12 位），`ab get` 按事件逐条列出
 - `ab work --sweep` 与 `ab lifecycle` 先对账，再应用四层生命周期。实盘采纳需要两个有真实会话坐标的独立会话引用或主动读取。`cite=on` 才允许零采纳降级，用户确认条目豁免。满 14 天、无交付或采纳的抽取草稿可自动归档。
 
+- 后台判定排空（A4，设计 §5.7"依赖实时维护的落地写法"）：手工 `ab remember` / `correct` / `confirm` / `archive` / `tag` 提交后记 `work_meta.work_requested_seq` 并在没有存活持有者时拉起分离的 `ab work --drain`；`--session`、`--sweep` 跑完原有处理后同样排空；持有者释放租约后再读标记；单进程墙钟上限 20 分钟，到上限留标记。`ab relate --backfill`、`ab scenes --backfill` 不触发。由 `verify.sh run` 的 `work-drain` 步骤覆盖
 - 失败原因存库（§12.6.6）：`capture_windows.error_detail` 是 HTTP 状态码加脱敏后的上游报错；`ab work` 输出末尾有「出错明细」
 - 钩子拉起的 `ab work --session` 输出追加到 `<AB_HOME>/work.log`（超过 5 MB 轮转一份）
 - 窗口用完重试次数时，多于一轮且超过 8000 字就对半拆开重试（原窗口记 `failed/split`，不算失败）；401/403 和没配密钥一样延后不计次数
@@ -31,6 +32,7 @@
 - 真服务故障恢复验收。隔离 HOME、库和项目清单，配置实际抽取模型。把临时 `embedding.json` 指向本机未监听端口，执行 `ab capture --hook --host claude` 和 `ab work --session claude:<id>`。回读窗口为 `done`、L1 有本会话的新条目，`ab search --project` 立即搜到。恢复原 embedding 地址，再跑同一条 `ab work`，核对向量补齐、关系判定执行且窗口未重复抽取。`verify.sh run` 的离线校验不调用真实模型。
 
 ## Gotchas
+- 手工写命令现在会在后台拉 `ab work --drain`：在隔离环境里跑 `ab remember` 等命令后，要等 `work_meta` 的 `work_requested_seq` 追平 `work_done_seq` 且租约放掉，再数行或拷库（模型没配时这个进程立即退出，标记留着）
 - 会话一律写成 `host:<session_id>`，首个冒号之后整段都算 session id（子代理 id 带冒号也能用）；`capture` / `work --session` / `remember --from-worker` 各自的报错文案不同，都不接受未知宿主或空 id
 - 真实的抽取沉淀和代码核验依赖远程大模型 API key（`~/.agentbrain/extract.json`）
 - 本地无真实 key 时真实模型调用受限，通过 `--dry-run` 验证调度与积压扫描逻辑。429 封顶、被越过的延后行退出、Codex 换文件后续切，都用 `src/work.test.ts` 覆盖。真实额度恢复未在本技能里跑
