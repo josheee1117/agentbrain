@@ -7,9 +7,9 @@ import { createHash } from "node:crypto";
 import { sanitize, secretKinds } from "./sanitize.ts";
 
 export type PropKind = "rule" | "decision" | "pitfall" | "note";
-export type EventKind = "remember" | "archive" | "reactivate" | "confirm" | "purge" | "evidence" | "verify" | "relate" | "unconfirm" | "tag" | "stage" | "curate" | "detail" | "revert";
+export type EventKind = "remember" | "archive" | "reactivate" | "confirm" | "purge" | "evidence" | "verify" | "relate" | "unconfirm" | "tag" | "stage" | "curate" | "detail" | "revert" | "member";
 /** 本版本认识的事件种类。不在这里的种类不改任何条目，只计数（§12.6.1）。 */
-const KNOWN_KINDS: ReadonlySet<string> = new Set<EventKind>(["remember", "archive", "reactivate", "confirm", "purge", "evidence", "verify", "relate", "unconfirm", "tag", "stage", "curate", "detail", "revert"]);
+const KNOWN_KINDS: ReadonlySet<string> = new Set<EventKind>(["remember", "archive", "reactivate", "confirm", "purge", "evidence", "verify", "relate", "unconfirm", "tag", "stage", "curate", "detail", "revert", "member"]);
 
 /** 谁、在哪台机器上写的（§12.6.2）。不是身份认证：操作系统登录名和主机名。旧事件两项都是 null。 */
 export interface Who {
@@ -250,6 +250,36 @@ export interface RelateBody extends ModelProvenance, RunTagged {
   input?: string;
 }
 
+/**
+ * member 事件（知识层 B1，§5.7"主题与成员"）：条目加入或退出一个主题。target_id = 条目 id；session_id 沿用写事件的会话（后台为 null）。
+ * 成员关系不改条目本身，不进 fp、不改确认状态。归档、替代、合并、过期的条目投影时自动不算成员，不写 leave。
+ * 命名：代码里的"主题"一律叫 theme，和 topic.ts 的"话题"（会话切段）无关。
+ */
+export interface MemberBody extends ModelProvenance, RunTagged {
+  /** 主题 id：`th` 加 6 位十六进制，前缀和条目 id（十六进制）区分开，ab get 靠前缀分辨。空串 = 判过、不属于任何主题（只为记下 input，op 必须是 leave）。 */
+  theme: string;
+  op: "join" | "leave";
+  /** 只在新建主题的那条 join 上出现。 */
+  title?: string;
+  /** 主题范围：项目或全局（null）。 */
+  project_id: string | null;
+  reason: string;
+  model: string;
+  prompt_version: string;
+  /** 判定时条目的 relateInput，用来判断要不要重判。 */
+  input: string;
+  /** 为别的条目的判定顺带写的 join（邻居跟着入主题）：不代表本条自己判过归属，不更新 themed。 */
+  peer?: true;
+}
+
+/** 主题：一组讲同一件事的 L2 条目，是 L3 知识的身份。members = 已 join 未 leave 且当前 active 的条目，按 id 排序。 */
+export interface Theme {
+  id: string;
+  project_id: string | null;
+  title: string;
+  members: string[];
+}
+
 export interface ExtraSource {
   host: Host | null;
   session_id: string | null;
@@ -307,6 +337,10 @@ export interface Proposition {
   /** 第 2 层关系判定最后一次以本条为主语的记录：input 是该事件记下的 relateInput，旧事件没记时为 null。
    *  整个字段为 null 表示第 2 层从没以本条为主语判过。 */
   judged: { input: string | null; seq: number } | null;
+  /** 本条当前所属的主题 id（只算 active 的本条，按 id 排序）。 */
+  themes: string[];
+  /** 主题归属最后一次以本条为主语的判定：input 是当时的 relateInput，输入变了才重判（同 judged）。顺带写的 peer 事件不算。null = 没判过。 */
+  themed: { input: string | null; seq: number } | null;
   /** 判定为重复、已并入的条目。 */
   merged_into: string | null;
   /** 当前与本条冲突的有效条目；两端都记录，只标记、不替代。 */
@@ -364,6 +398,8 @@ export interface Relation {
 
 export interface Projection {
   props: Map<string, Proposition>;
+  /** 全部主题（含当前没有 active 成员的）；读方要列成员时自己过滤空主题。 */
+  themes: Map<string, Theme>;
   /** 全部关系对，每对只留最新一次判定（含 unrelated / unsure，读方自己筛）。按 ids 排序，两端都还在库里。 */
   relations: Relation[];
   conflict_pairs: ConflictPair[];
@@ -546,6 +582,9 @@ export function fold(rows: EventRow[]): Projection {
   /** 代码核验自动转正的条目：关系定下来之后再查争议，有争议的撤回转正（核验事实 code_evidence 照常留着）。 */
   const codeConfirmed = new Map<string, true>();
   const revertedRuns = revertedRunsOf(rows);
+  /** 主题成员关系的原始状态：join 加、leave 删，按 seq；条目是否 active 要等状态定下来再看。 */
+  const joined = new Map<string, Set<string>>();
+  const themeMeta = new Map<string, { project_id: string | null; title: string }>();
   for (const r of rows) {
     if (r.kind === "purge") continue;
     if (!KNOWN_KINDS.has(r.kind)) {
@@ -605,6 +644,8 @@ export function fold(rows: EventRow[]): Projection {
         said_at: typeof b.said_at === "string" ? b.said_at : null,
         fp: "", // 末尾统一算（替代循环、草稿退场、冲突回填之后）
         judged: null,
+        themes: [],
+        themed: null,
         merged_into: null,
         conflicts: [],
         import_ref: b.import_ref ?? null,
@@ -741,6 +782,21 @@ export function fold(rows: EventRow[]): Projection {
       judgePair(target.id, b.target, b.outcome, byUser ? "user" : "relate", r);
       continue;
     }
+    if (r.kind === "member") {
+      const b = JSON.parse(r.body) as MemberBody;
+      // peer（邻居跟着入主题）不代表本条自己判过归属，只有本条作主语的判定才更新 themed
+      if (b.peer !== true && typeof b.input === "string" && (target.themed?.seq ?? -1) < r.seq) target.themed = { input: b.input, seq: r.seq };
+      // 空主题 id 只是"判过、不属于任何主题"的记号
+      if (b.theme === "") continue;
+      const meta = themeMeta.get(b.theme);
+      if (!meta) themeMeta.set(b.theme, { project_id: b.project_id, title: b.title ?? "" });
+      else if (!meta.title && b.title) meta.title = b.title;
+      const set = joined.get(target.id) ?? new Set<string>();
+      if (b.op === "join") set.add(b.theme);
+      else set.delete(b.theme);
+      joined.set(target.id, set);
+      continue;
+    }
     // 走到这里的只剩 archive 和 reactivate；其他种类上面都已处理或计入 unknown
     target.state = r.kind === "archive" ? "archived" : "active";
     const ab = r.kind === "archive" ? (JSON.parse(r.body) as ArchiveBody) : null;
@@ -821,9 +877,19 @@ export function fold(rows: EventRow[]): Projection {
     b.conflicts.push(a.id);
     conflict_pairs.push({ ids: rel.ids, ts: rel.ts });
   }
+  // 成员只算 active 的条目：归档、替代、合并、过期的自动不在，恢复后自动回来，不靠 leave 事件
+  const themes = new Map<string, Theme>();
+  for (const [id, meta] of themeMeta) themes.set(id, { id, ...meta, members: [] });
+  for (const [entry, set] of joined) {
+    const p = props.get(entry)!;
+    if (p.state !== "active") continue;
+    p.themes = [...set].sort();
+    for (const id of p.themes) themes.get(id)!.members.push(entry);
+  }
+  for (const t of themes.values()) t.members.sort();
   // 指纹最后算：pending_corrections、superseded_by、superseded_draft、conflicts 都是上面几轮才定下来的
   for (const p of props.values()) p.fp = fingerprint(p);
-  return { props, relations, conflict_pairs, orphans, detail_ignored, unknown, reverted, ephemeral, purged };
+  return { props, themes, relations, conflict_pairs, orphans, detail_ignored, unknown, reverted, ephemeral, purged };
 }
 
 // ---------- 写入 L1 前的统一检查（§8.11.2：种类、长度、密钥只在入口查一次） ----------

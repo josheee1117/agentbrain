@@ -14,6 +14,7 @@ import { Store, type Embedder } from "./store.ts";
 import type { Chat, ChatMessage } from "./llm.ts";
 import { fold, relateInput, type EventRow, type RelateBody, type RememberBody } from "./l2.ts";
 import { collectInbox } from "./inbox.ts";
+import { isThemePrompt, isolatedThemeReply } from "./theme-fixtures.ts";
 import { ensureRelateWatermark, runWork, type WorkDeps } from "./work.ts";
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-relcov-")));
@@ -38,6 +39,8 @@ type Decide = (q: Asked, index: number) => { relation: string; target?: string |
 function relateChat(decide: Decide): Chat & { calls: ChatMessage[][]; asked: () => Asked[] } {
   const calls: ChatMessage[][] = [];
   const f = (async (msgs: ChatMessage[]) => {
+    // B1：关系判定之后多一步主题归属判定；这里只数关系判定，主题题一律答孤立
+    if (isThemePrompt(msgs)) return { message: { role: "assistant", content: JSON.stringify(isolatedThemeReply(msgs)) } as ChatMessage, tokens: 0 };
     calls.push(structuredClone(msgs));
     const results = parseQuestions(msgs).map((q, i) => ({ id: `q${i + 1}`, reason: "假模型", target: "m1", ...decide(q, i) }));
     return { message: { role: "assistant", content: JSON.stringify({ results }) } as ChatMessage, tokens: 10 };

@@ -14,6 +14,7 @@ import { checkAlternatives, checkBodyField, checkRememberBody, pairKey, parseAnc
 import { VEC_MIN_SIM, vectorTextOf, type Store, type Embedder, type PendingAppend } from "./store.ts";
 import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody, SourcePointer, TopicProvenance, VerifyBody } from "./l2.ts";
 import { applyVerdicts, buildRelateMessages, modelRelatedAmong, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
+import { THEME_BATCH, buildThemeItem, buildThemeMessages, parseThemes, planThemeAppends, themeTodo, type ThemeItem } from "./themes.ts";
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
 import { addHits, sanitize, secretKinds } from "./sanitize.ts";
 import { lexTokens } from "./lexical.ts";
@@ -113,6 +114,8 @@ export interface WorkReport {
   receipt: intake.Receipt;
   verify: { verified: number; contradicted: number; not_verifiable: number; inconclusive: number; errors: number };
   relate: Record<RelateOutcome | "corroborated" | "errors", number>;
+  /** 主题归属判定（B1）：判过的条目数、新建的主题数、join / leave 事件数（含邻居顺带 join）、模型或回复出错数。 */
+  theme: { judged: number; created: number; joined: number; left: number; errors: number };
   dry: { session: string; windows: number; chars: number }[];
   /** 这次运行里拆开重试的窗口数（§12.6.6）。 */
   split: number;
@@ -1496,6 +1499,99 @@ async function relatePass(deps: WorkDeps, report: WorkReport, holder: string, de
   return result;
 }
 
+type ThemeVerdicts = ReturnType<typeof parseThemes>;
+
+/** 判一批主题归属：调模型、记额度、解析回复。模型出错返回 null（原因已记进 problems）；回来时租约已被接管抛 LeaseLostError。 */
+async function judgeThemeBatch(deps: WorkDeps, chat: RelateChat, report: WorkReport, holder: string, items: ThemeItem[]): Promise<{ verdicts: ThemeVerdicts; model: string } | null> {
+  const db = deps.store.workDb;
+  let model = chat.model;
+  let verdicts;
+  let failure: unknown = null;
+  try {
+    const r = await chat.chat(buildThemeMessages(items), { json: true });
+    if (r.model) model = r.model;
+    intake.spend(db, deps.now(), 1, r.tokens);
+    verdicts = parseThemes(parseJsonLoose(r.message.content), items);
+  } catch (e) {
+    failure = e;
+  }
+  // 失租优先于模型失败：旧进程的任何结论、任何后续写入都不再认
+  if (!intake.renewLease(db, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
+  if (failure) {
+    report.theme.errors++;
+    problem(report, "主题归属", `${items.length} 条这一批没判（${items.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${failureDetail(failure)}`);
+    return null;
+  }
+  return { verdicts: verdicts!, model };
+}
+
+/** 一批的结论逐条落库；每条提交时在事务里复核租约，被接管就抛 LeaseLostError。errored 表示有条没拿到结论。 */
+function commitThemeBatch(deps: WorkDeps, report: WorkReport, holder: string, items: ThemeItem[], judged: { verdicts: ThemeVerdicts; model: string }): { judged: number; errored: boolean } {
+  let count = 0;
+  let errored = false;
+  items.forEach((item, k) => {
+    const verdict = judged.verdicts[k];
+    if (!verdict) {
+      report.theme.errors++;
+      errored = true;
+      problem(report, "主题归属", `[${item.prop.id.slice(0, 8)}] 模型的回复里没有这一条的合格结论`);
+      return;
+    }
+    // 同一批里前面的结论可能已经开了主题、改了成员：以提交时的投影为准
+    const plan = planThemeAppends(deps.store.project(), item, verdict, judged.model);
+    if (!plan) return;
+    deps.store.commit(plan.appends, (tx) => holdsLease(tx, holder, deps.now()));
+    count++;
+    report.theme.judged++;
+    report.theme.created += plan.created.length;
+    report.theme.joined += plan.joined;
+    report.theme.left += plan.left;
+  });
+  return { judged: count, errored };
+}
+
+/**
+ * 主题归属判定（B1，设计 §5.7"主题与成员"）：关系判定之后，同一租约里给已判过关系的条目归主题。
+ * 每批现读待判和上下文，前一批开的主题后一批看得到；同一批里看不到的靠 planThemeAppends 并进已开的主题。
+ */
+async function themePass(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): Promise<RelatePassResult> {
+  const { chat } = deps;
+  const result: RelatePassResult = { judged: 0, errored: false, capped: false };
+  if ("error" in chat) {
+    report.theme.errors++;
+    problem(report, "主题归属", `模型不可用: ${chat.message}`);
+    return { ...result, errored: true };
+  }
+  const attempted = new Set<string>();
+  for (let calls = 0; calls < MAX_RELATE_CALLS_PER_RUN; calls++) {
+    if (deadline && deps.now() >= deadline) {
+      result.capped = true;
+      break;
+    }
+    const proj = deps.store.project();
+    const batch = themeTodo(proj).filter((p) => !attempted.has(p.id)).slice(0, THEME_BATCH);
+    if (!batch.length) break;
+    batch.forEach((p) => attempted.add(p.id));
+    const items = batch.map((p) => buildThemeItem(deps.store, proj, p));
+    const judged = await judgeThemeBatch(deps, chat, report, holder, items);
+    if (!judged) {
+      result.errored = true;
+      break;
+    }
+    const committed = commitThemeBatch(deps, report, holder, items, judged);
+    result.judged += committed.judged;
+    if (committed.errored) result.errored = true;
+  }
+  return result;
+}
+
+/** 关系判定接主题归属：关系这一轮还有新判的、出错或撞上限，就先不进主题（主题要读完整的关系）；关系判空了才轮到主题。 */
+async function relateThenThemes(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): Promise<RelatePassResult> {
+  const related = await relatePass(deps, report, holder, deadline);
+  if (related.judged > 0 || related.errored || related.capped) return related;
+  return themePass(deps, report, holder, deadline);
+}
+
 /** 这次改动之前留下的「证据不足」没有次数，按已经重复过算，等满 8 天。 */
 function inconclusiveTries(outcome: string): number {
   if (outcome === "inconclusive") return VERIFY_BACKOFF_DAYS.length;
@@ -1727,7 +1823,7 @@ function markDone(deps: WorkDeps, holder: string, seen: number): void {
 async function relateHoldingLease(deps: WorkDeps, report: WorkReport, holder: string, drainDeadline?: Date): Promise<"held" | "lost"> {
   try {
     if (drainDeadline) await drainRelate(deps, report, holder, drainDeadline);
-    else await relatePass(deps, report, holder);
+    else await relateThenThemes(deps, report, holder);
     return "held";
   } catch (e) {
     if (!(e instanceof LeaseLostError)) throw e;
@@ -1755,7 +1851,7 @@ async function drainRelate(deps: WorkDeps, report: WorkReport, holder: string, d
 async function relateUntilEmpty(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date): Promise<DrainOutcome> {
   for (;;) {
     if (deps.now() >= deadline) return "capped";
-    const pass = await relatePass(deps, report, holder, deadline);
+    const pass = await relateThenThemes(deps, report, holder, deadline);
     if (pass.errored) return "errors";
     if (pass.capped) return "capped";
     if (pass.judged === 0) return "empty";
@@ -1802,6 +1898,7 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
     receipt: intake.emptyReceipt(),
     verify: { verified: 0, contradicted: 0, not_verifiable: 0, inconclusive: 0, errors: 0 },
     relate: { duplicate: 0, refines: 0, supersedes: 0, conflicts: 0, unrelated: 0, unsure: 0, corroborated: 0, errors: 0 },
+    theme: { judged: 0, created: 0, joined: 0, left: 0, errors: 0 },
     dry: [],
     split: 0,
     problems: [],

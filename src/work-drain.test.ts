@@ -17,6 +17,7 @@ import { Store, type Embedder } from "./store.ts";
 import type { Chat, ChatMessage } from "./llm.ts";
 import type { RememberBody } from "./l2.ts";
 import * as intake from "./intake.ts";
+import { isThemePrompt, isolatedThemeReply } from "./theme-fixtures.ts";
 import {
   DRAIN_MAX_MS, RELATE_BATCH, ensureRelateWatermark, kickWork, relateTodo, requestWork, runWork, runWorkDrain, workPending, type WorkDeps,
 } from "./work.ts";
@@ -38,6 +39,8 @@ const BASE_TEXT = "hook 命令写 node 绝对路径，不依赖 PATH，路径要
 function fakeChat(clock: { t: number }, opts: { stepMs?: number; side?: Record<number, () => void>; fail?: boolean } = {}): Chat & { calls: ChatMessage[][] } {
   const calls: ChatMessage[][] = [];
   const f = (async (msgs: ChatMessage[]) => {
+    // B1：关系判定之后多一步主题归属判定；这里只数关系判定，主题题一律答孤立
+    if (isThemePrompt(msgs)) return { message: { role: "assistant", content: JSON.stringify(isolatedThemeReply(msgs)) } as ChatMessage, tokens: 0 };
     calls.push(structuredClone(msgs));
     clock.t += opts.stepMs ?? 0;
     opts.side?.[calls.length]?.();
@@ -325,7 +328,9 @@ const server = createServer(async (req: IncomingMessage, res) => {
   const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   res.setHeader("content-type", "application/json");
   if (req.url === "/v1/embeddings") res.end(JSON.stringify({ data: body.input.map((t: string, index: number) => ({ index, embedding: vec(t) })) }));
-  else if (req.url === "/v1/chat/completions") {
+  else if (req.url === "/v1/chat/completions" && isThemePrompt(body.messages)) {
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify(isolatedThemeReply(body.messages)) } }], usage: { total_tokens: 0 } }));
+  } else if (req.url === "/v1/chat/completions") {
     relateCalls++;
     const hook = duringChat;
     duringChat = null;

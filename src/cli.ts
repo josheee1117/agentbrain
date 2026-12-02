@@ -23,6 +23,7 @@ import { GitRefRepoTools, RepoTools, verifyProposition, VERIFY_PROMPT_VERSION } 
 import { allowedTranscript } from "./transcript-file.ts";
 import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
 import { formatSceneBackfill, runSceneBackfill } from "./scene-backfill.ts";
+import { formatThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
 import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject } from "./changeverify.ts";
@@ -830,6 +831,30 @@ async function cmdSearch(argv: string[]): Promise<void> {
   }
 }
 
+/** ab get <条目> 多的一行：本条当前所属的主题（B1）。 */
+function themeLine(store: Store, p: Proposition): string {
+  if (!p.themes.length) return "";
+  const themes = store.project().themes;
+  return `所属主题: ${p.themes.map((id) => `[${id}] ${themes.get(id)!.title}`).join("；")}（ab get <主题 id> 看全部成员）`;
+}
+
+/** ab get <主题 id 前缀>：标题、范围、成员（每条一行：id、种类、正文前 60 字）。 */
+function showTheme(store: Store, prefix: string): void {
+  const hits = [...store.project().themes.values()].filter((t) => t.id.startsWith(prefix));
+  if (hits.length !== 1) die(hits.length === 0 ? `找不到主题: ${prefix}` : `前缀不唯一，匹配了 ${hits.length} 个主题: ${prefix}`);
+  const theme = hits[0];
+  const props = store.project().props;
+  const scope = theme.project_id === null ? "全局" : (namesOf(store).get(theme.project_id) ?? "未知项目");
+  console.log([
+    `[${theme.id}] 主题（${scope}）: ${theme.title}`,
+    `成员 ${theme.members.length} 条${theme.members.length ? "" : "（成员都已归档或退出）"}:`,
+    ...theme.members.map((id) => {
+      const m = props.get(id)!;
+      return `  [${short(id)}] ${KIND_LABEL[m.kind]}: ${firstLine(m.text, SEARCH_BRIEF_CHARS)}`;
+    }),
+  ].join("\n"));
+}
+
 function cmdGet(argv: string[]): void {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -840,6 +865,8 @@ function cmdGet(argv: string[]): void {
   if (!positionals[0]) die("用法: ab get <id 前缀>");
   const store = open();
   try {
+    // 主题 id 以 th 开头，条目 id 是十六进制，不会混
+    if (positionals[0].startsWith("th")) return showTheme(store, positionals[0]);
     const p = findByPrefix(store, positionals[0]);
     telemetry(() => {
       const ctx = detectCtx(store, process.cwd());
@@ -894,6 +921,7 @@ function cmdGet(argv: string[]): void {
         if (other.state !== "active" || p.state !== "active" || !(p.confirmed || other.confirmed)) return [];
         return [`疑似重复 [${short(other.id)}]（关系判定）: ${other.text}（确属重复就 ab archive ${short(p.id)} 或 ab archive ${short(other.id)}（归档多余的那条）；不是重复用 ab relate ${short(p.id)} ${short(other.id)} --coexist）`];
       }),
+      themeLine(store, p),
       `来源: ${p.source.summary}（${p.source.host ?? "命令行"}）${p.source.transcript ? "" : "（没有可展开的对话记录）"}${p.source.relayed_by ? `（经 ${p.source.relayed_by.host} 主会话转记）` : ""}  记录于 ${p.ts.slice(0, 10)}`,
     ].filter(Boolean);
     if (p.model_outputs.length) {
@@ -1494,6 +1522,43 @@ async function cmdScenes(argv: string[]): Promise<void> {
   }
 }
 
+const THEMES_USAGE = "用法: ab themes --backfill [--project <名>] [--limit N] [--dry-run] [--json]";
+
+/** ab themes --backfill：存量主题归属回填（B1）。给已判过关系的 active 条目判主题，member 事件带运行 id，ab revert 整次撤销。 */
+async function cmdThemes(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      backfill: { type: "boolean", default: false },
+      project: { type: "string" },
+      limit: { type: "string" },
+      "dry-run": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    strict: true,
+    allowPositionals: true,
+  });
+  if (!values.backfill || positionals.length) die(THEMES_USAGE);
+  const limit = values.limit === undefined ? undefined : Number(values.limit);
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
+  const dryRun = values["dry-run"] === true;
+  const store = open();
+  try {
+    const report = await runThemeBackfill(workDeps(store, () => kickIfPending(store)), { project: values.project, limit, dryRun, home: home() });
+    if (values.json) {
+      const { verdicts, ...summary } = report;
+      console.log(JSON.stringify(summary));
+    } else {
+      console.log(formatThemeBackfill(report, dryRun));
+    }
+    if (report.busy || report.errors > 0) process.exitCode = 1; // 驱动脚本靠退出码判断有没有批没判成
+  } catch (e) {
+    die(e instanceof Error ? e.message : String(e));
+  } finally {
+    store.close();
+  }
+}
+
 /** ab revert：整次撤销一个运行 id 写下的事件（追加 revert 事件，fold 跳过那次运行）；--list 列出库里出现过的运行。 */
 function cmdRevert(argv: string[]): void {
   const { values, positionals } = parseArgs({
@@ -2025,6 +2090,7 @@ async function cmdWork(argv: string[]): Promise<void> {
         `产出: 候选 ${x.candidates}，提议 ${x.proposals}，附加来源 ${x.attached}，待确认纠正 ${x.corrections}，关系未判定 ${x.unreconciled}，跨会话印证转正 ${x.corroborated}，同窗口合并 ${x.merged}`,
         `丢弃: 整条候选 ${fmtCounts(x.dropped)}；单条证据 ${fmtCounts(x.evidence_dropped)}`,
         Object.values(r.relate).some(Boolean) ? `关系判定: 重复 ${r.relate.duplicate}（两端有已确认条目的只标疑似重复，不并入），补充 ${r.relate.refines}，替代 ${r.relate.supersedes}，冲突 ${r.relate.conflicts}，无关 ${r.relate.unrelated}，拿不准 ${r.relate.unsure}，并入后跨会话印证转正 ${r.relate.corroborated}，出错 ${r.relate.errors}` : "",
+        Object.values(r.theme).some(Boolean) ? `主题归属: 判过 ${r.theme.judged} 条，新建主题 ${r.theme.created} 个，加入 ${r.theme.joined} 次，退出 ${r.theme.left} 次，出错 ${r.theme.errors}` : "",
         r.drain ? `排空: ${r.drain.rounds} 轮，${{ empty: "没有待判了", capped: "撞上墙钟上限，标记留着等下次", errors: "判定出错，标记留着等下次" }[r.drain.outcome]}` : "",
         values.sweep ? `代码核验: 转正 ${r.verify.verified}，与代码不符 ${r.verify.contradicted}，代码无法核验 ${r.verify.not_verifiable}，证据不足 ${r.verify.inconclusive}，出错 ${r.verify.errors}` : "",
         r.lifecycle
@@ -2296,7 +2362,8 @@ const USAGE = `用法:
   ab search --scene <design,code,test,review> [--kind <种类>]
                                     只列出该场景的全部条目（含未确认；--kind 再按种类筛；不和关键词、--archived 同用）
   ab get <id 前缀> [--expand]       看一条：为什么、否掉的方案、详情正文、全部原话（带角色和时间），
-                                    再列双向关联（补充/合并/纠正/冲突，含已归档的）、待确认的纠正、向量近邻；
+                                    再列双向关联（补充/合并/纠正/冲突，含已归档的）、所属主题、待确认的纠正、向量近邻；
+                                    id 以 th 开头是主题：列标题、范围和全部成员（每条一行：id、种类、正文前 60 字）；
                                     --expand 展开记下这条时的原始讨论；原对话不在时先列库里存的原话
                                     （Pensieve 导入条打开原 md 文件）
   ab verify --changed <项目> [--ref <git-ref>] [--run] [--dry-run] [--json]
@@ -2316,6 +2383,8 @@ const USAGE = `用法:
                                     存量关系回填：不看覆盖水位，只记关系、不改状态（duplicate 也不并入）；事件带运行 id，逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待判数与预计调用次数，不调模型
   ab scenes --backfill [--project <名>] [--kind rule|pitfall|note|decision] [--limit N] [--dry-run] [--json]
                                     存量场景回填：抽取模型给 active、场景为空、非偏好的条目判场景，非空才写 tag 事件（带运行 id）；用户确认过的条目也加，报告单独计数；空场景也算判过，撤销前不重判；逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 不调模型
+  ab themes --backfill [--project <名>] [--limit N] [--dry-run] [--json]
+                                    存量主题归属回填：给已判过关系的 active 条目判属于哪些主题（一条可属多个；没有讲同一件事的邻居就不入主题）；join / leave 事件带运行 id，逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待判数与预计调用次数，不调模型；有一批模型没判成退出码为 1
   ab revert <run> [--dry-run] [--reason <文字>]
                                     整次撤销一次批量运行：先列写了多少条、按种类计数、涉及多少条目，--dry-run 到此为止；否则追加 revert 事件，投影跳过那次运行的事件
   ab revert --list [--json]           列出库里出现过的运行（运行 id、种类计数、首末时间、是否已撤销）
@@ -2526,6 +2595,7 @@ async function main(): Promise<void> {
     if (cmd === "relate") return await cmdRelate(rest);
     if (cmd === "revert") return cmdRevert(rest);
     if (cmd === "scenes") return await cmdScenes(rest);
+    if (cmd === "themes") return await cmdThemes(rest);
     if (cmd === "guidance") return cmdGuidance(rest);
     if (cmd === "audit") return cmdAudit(rest);
     if (cmd === "status" || cmd === "doctor") return cmdStatus(rest);
