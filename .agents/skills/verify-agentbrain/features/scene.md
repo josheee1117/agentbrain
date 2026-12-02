@@ -23,11 +23,12 @@
 - `env AB_HOME="$AB_HOME" ... node src/cli.ts remember --confirmed --kind pitfall --scene test ...` + `brief --scene test`（坑进场景段、不在通用段）
 - `env AB_HOME="$AB_HOME" ... node src/cli.ts remember --confirmed --kind decision --scene test ...` + `brief --scene test`（决定不进 brief）
 - `env AB_HOME="$AB_HOME" ... node src/cli.ts search --scene code`、`search --scene test --kind pitfall`
+- `env AB_HOME="$AB_HOME" ... node src/cli.ts scenes --backfill --dry-run --json`（S2：只报待判数，零写库、不建 `runs/`）；`scenes` 不带 `--backfill` 退出 1。真实模型回填不在隔离环境跑，用正式库副本的 `AB_HOME`（见 `src/scene-backfill.test.ts` 的假模型单测与设计 §11.10.2）
 - Proof: 四场景合法校验（未知值报 `必须是 design|code|test|review`，未知 `--kind` 退出 1）；`≤8` 条专属性优先截断与触发器；`--on-demand` 不进 `brief` 但进 `search`；坑和规则同段、决定和事实只进索引行与 `search`；`ab relate --coexist|--refines` 消除冲突对；`inbox --noise` 零写库
 
 ## Gotchas
 - 取值只在 CLI 边界校验，内部只用 `Scene[]`；`--scene none` 只对 `ab tag` 有效
-- 场景不再限规则：旧断言「`--scene` 只能用于规则」已删；存量非规则条目的场景由数据线 M1 回填，本期代码不回填
+- 场景不再限规则：旧断言「`--scene` 只能用于规则」已删；存量条目的场景由数据线 M1 用 `ab scenes --backfill` 回填（S2 已交付命令，正式库上由数据线跑）
 - brief 不读环境变量定场景：场景只来自 `--scene` 参数
 - 先定范围再筛场景：项目目录 / 显式项目名取全局 + 本项目；pm 目录与未登记目录只取全局；`--worker` 时全局规则要求 `for_workers` 且上限 8 条
 - `markUsed` / `inject_log` 只记最终实际注入的 id

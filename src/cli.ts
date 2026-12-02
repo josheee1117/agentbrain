@@ -22,6 +22,7 @@ import { chatChain, chatClient, loadChatConfig, type Chat } from "./llm.ts";
 import { GitRefRepoTools, RepoTools, verifyProposition, VERIFY_PROMPT_VERSION } from "./codeverify.ts";
 import { allowedTranscript } from "./transcript-file.ts";
 import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
+import { formatSceneBackfill, runSceneBackfill } from "./scene-backfill.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
 import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, nextVerifyOutcome, piSessionId, runWork, verifyQueuedForProject, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject } from "./changeverify.ts";
@@ -1437,6 +1438,43 @@ async function cmdRelateBackfill(values: { project?: string; limit?: string; "dr
   }
 }
 
+/** ab scenes --backfill：存量场景回填（S2）。用抽取模型判场景，结果非空才写 tag 事件（带运行 id），ab revert 整次撤销。 */
+async function cmdScenes(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      backfill: { type: "boolean", default: false },
+      project: { type: "string" },
+      kind: { type: "string" },
+      limit: { type: "string" },
+      "dry-run": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    strict: true,
+    allowPositionals: true,
+  });
+  if (!values.backfill || positionals.length) die("用法: ab scenes --backfill [--project <名>] [--kind rule|pitfall|note|decision] [--limit N] [--dry-run] [--json]");
+  if (values.kind !== undefined && !KINDS.includes(values.kind as PropKind)) die(`--kind 必须是 ${KINDS.join("|")}，收到: ${values.kind}`);
+  const limit = values.limit === undefined ? undefined : Number(values.limit);
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
+  const dryRun = values["dry-run"] === true;
+  const store = open();
+  try {
+    const report = await runSceneBackfill(workDeps(store), { project: values.project, kind: values.kind as PropKind | undefined, limit, dryRun, home: home() });
+    if (values.json) {
+      const { verdicts, ...summary } = report;
+      console.log(JSON.stringify(summary));
+    } else {
+      console.log(formatSceneBackfill(report, dryRun));
+    }
+    if (report.busy) process.exitCode = 1;
+  } catch (e) {
+    die(e instanceof Error ? e.message : String(e));
+  } finally {
+    store.close();
+  }
+}
+
 /** ab revert：整次撤销一个运行 id 写下的事件（追加 revert 事件，fold 跳过那次运行）；--list 列出库里出现过的运行。 */
 function cmdRevert(argv: string[]): void {
   const { values, positionals } = parseArgs({
@@ -2211,6 +2249,8 @@ const USAGE = `用法:
                                     显式解除误报冲突：--coexist 标记互补共存，--refines 标记 id1 补充细化 id2
   ab relate --backfill [--project <名>] [--limit N] [--dry-run] [--json]
                                     存量关系回填：不看覆盖水位，只记关系、不改状态（duplicate 也不并入）；事件带运行 id，逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待判数与预计调用次数，不调模型
+  ab scenes --backfill [--project <名>] [--kind rule|pitfall|note|decision] [--limit N] [--dry-run] [--json]
+                                    存量场景回填：抽取模型给 active、场景为空、非偏好的条目判场景，非空才写 tag 事件（带运行 id）；用户确认过的条目也加，报告单独计数；空场景也算判过，撤销前不重判；逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 不调模型
   ab revert <run> [--dry-run] [--reason <文字>]
                                     整次撤销一次批量运行：先列写了多少条、按种类计数、涉及多少条目，--dry-run 到此为止；否则追加 revert 事件，投影跳过那次运行的事件
   ab revert --list [--json]           列出库里出现过的运行（运行 id、种类计数、首末时间、是否已撤销）
@@ -2418,6 +2458,7 @@ async function main(): Promise<void> {
     if (cmd === "lifecycle") return cmdLifecycle(rest);
     if (cmd === "relate") return await cmdRelate(rest);
     if (cmd === "revert") return cmdRevert(rest);
+    if (cmd === "scenes") return await cmdScenes(rest);
     if (cmd === "guidance") return cmdGuidance(rest);
     if (cmd === "audit") return cmdAudit(rest);
     if (cmd === "status" || cmd === "doctor") return cmdStatus(rest);

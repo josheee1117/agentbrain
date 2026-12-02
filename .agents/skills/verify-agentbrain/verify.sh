@@ -249,6 +249,11 @@ db.close();
     step cli-scene-search-bad-kind bash -c "! env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene code --kind nope >/dev/null 2>&1"
     step cli-scene-guidance-conflict bash -c "! env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' guidance '$SCENE_ID' 2>'$EV/cli-scene-guidance-conflict.log'"
     step cli-scene-guidance-conflict-text bash -c "grep -qF '不能同时标成干活偏好' '$EV/cli-scene-guidance-conflict.log'"
+    # S2 场景回填：dry-run 不调模型、不写库、不建 runs 目录；用法错误退出 1（真实模型回填见 §11.10.2，不进隔离环境）
+    step cli-scenes-backfill-dry env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" scenes --backfill --dry-run --json
+    step cli-scenes-backfill-dry-json bash -c "grep -qE '\"pending\":[0-9]+,\"pendingByKind\":\\{\"rule\":[0-9]+' '$EV/cli-scenes-backfill-dry.log' && ! test -d '$AB_HOME/runs'"
+    step cli-scenes-backfill-usage bash -c "! env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' scenes 2>'$EV/cli-scenes-backfill-usage.log'"
+    step cli-scenes-backfill-usage-text bash -c "grep -qF '用法: ab scenes --backfill' '$EV/cli-scenes-backfill-usage.log'"
 
     # 3c. 详情正文与否掉的方案（§8.11）：remember --body-file/--alternative → ab get 顺序 → search 正文提示
     printf '过期 300 秒。\n\n回滚：切回 60 秒。\n' > "$S/body.md"
