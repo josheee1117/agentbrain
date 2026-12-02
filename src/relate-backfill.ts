@@ -10,7 +10,7 @@ import { join } from "node:path";
 import * as intake from "./intake.ts";
 import { failureDetail, parseJsonLoose } from "./llm.ts";
 import type { RelateBody } from "./l2.ts";
-import { applyVerdicts, buildRelateMessages, parseRelate, type RelateOutcome } from "./relate.ts";
+import { applyVerdicts, buildRelateMessages, modelRelatedAmong, parseRelate, type RelateOutcome } from "./relate.ts";
 import { newRunId } from "./runs.ts";
 import { RELATE_BATCH, relateTodo, type WorkDeps } from "./work.ts";
 
@@ -126,7 +126,7 @@ export async function runRelateBackfill(deps: WorkDeps, opts: BackfillOptions): 
         const { appends } = applyVerdicts(p, live.map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null })), model, {
           mode: "absorb-new",
           corroborate: () => null,
-        });
+        }, modelRelatedAmong(p, batch[k].neighbors, store.project().relations));
         // 只记关系：并入、证据、转正、归档这些改状态的追加一律丢掉
         const relates = appends.filter((a) => a.kind === "relate").map((a) => ({ ...a, body: { ...(a.body as RelateBody), run } }));
         store.commit(relates, () => {});

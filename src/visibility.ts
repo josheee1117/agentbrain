@@ -2,7 +2,7 @@
  * 谁能看到一条记忆（§8.8）：状态只说还在不在用，可信程度单独看。
  * 搜索、近邻、每轮召回都从这里取规则，不在各处各写一份。
  */
-import type { PropKind, Projection, Proposition } from "./l2.ts";
+import { modelDuplicateIds, type PropKind, type Projection, type Proposition } from "./l2.ts";
 
 export type Trust = "user" | "code" | "corroboration" | "adoption" | "unconfirmed";
 
@@ -35,20 +35,9 @@ export function isConfirmedCorrection(p: Proposition): boolean {
   return p.confirmed && !!p.supersedes && !p.supersedes_by_relate && !p.pending_corrections.length && !p.conflicts.length && !p.stale;
 }
 
-/**
- * 未确认条目被模型判成和已确认条目重复、却没并入（absorb-new 不并已确认的，只记关系等用户在收件箱裁决）：
- * 它有争议，不注入、不自动转正。用户裁决过的一对关系来源是 user，不在这里。
- */
+/** 因模型重复而有争议的未确认条目（定义和理由见 l2.ts 的 modelDuplicateIds）。 */
 export function modelDuplicatesOfConfirmed(proj: Pick<Projection, "props" | "relations">): Set<string> {
-  const out = new Set<string>();
-  for (const rel of proj.relations) {
-    if (rel.outcome !== "duplicate" || rel.source === "user") continue;
-    const a = proj.props.get(rel.ids[0]);
-    const b = proj.props.get(rel.ids[1]);
-    if (!a || !b || a.state !== "active" || b.state !== "active" || a.confirmed === b.confirmed) continue;
-    out.add(a.confirmed ? b.id : a.id);
-  }
-  return out;
+  return modelDuplicateIds(proj.props, proj.relations);
 }
 
 /**

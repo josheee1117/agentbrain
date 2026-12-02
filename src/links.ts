@@ -33,6 +33,11 @@ export function linkIndex(props: ReadonlyMap<string, Proposition>, relations: re
     add(rel.from, "refines", rel.to);
     add(rel.to, "refined_by", rel.from);
   }
+  // 同一题建议替代多个目标：p.supersedes 只存一个，其余的靠关系对和目标的待确认纠正补上
+  for (const rel of relations) {
+    if (rel.outcome !== "supersedes" || rel.source !== "relate" || props.get(rel.from)?.supersedes === rel.to) continue;
+    if (props.get(rel.to)?.pending_corrections.includes(rel.from)) add(rel.from, "supersedes_pending", rel.to);
+  }
   for (const p of props.values()) {
     if (p.merged_into) {
       add(p.id, "merged_into", p.merged_into);

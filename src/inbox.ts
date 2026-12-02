@@ -109,6 +109,8 @@ function gatherInboxItems(
   const names = new Map(store.listProjects().map((p) => [p.id, p.name]));
 
   const seenSingle = new Set<string>();
+  const correctionIds = new Set<string>();
+  const seenPairs = new Set<string>();
 
   // 1. stale: 已确认但与代码不符（排除被草稿替代和代码核验转正的）
   const staleItems: InboxItem[] = [...props.values()]
@@ -136,9 +138,14 @@ function gatherInboxItems(
     if (t.state !== "active") continue;
     for (const cid of t.pending_corrections) {
       const c = props.get(cid);
-      if (!c || c.state !== "active" || (c.confirmed && !c.supersedes_by_relate) || c.superseded_draft || seenSingle.has(c.id)) continue;
+      if (!c || c.state !== "active" || (c.confirmed && !c.supersedes_by_relate) || c.superseded_draft) continue;
+      // 同一条建议替代多个目标时每个目标一行；别的区段已列过它才跳过
+      if (seenSingle.has(c.id) && !correctionIds.has(c.id)) continue;
+      if (seenPairs.has(`${c.id}>${t.id}`)) continue;
       if (!inScope(c.project_id) && !inScope(t.project_id)) continue;
       seenSingle.add(c.id);
+      correctionIds.add(c.id);
+      seenPairs.add(`${c.id}>${t.id}`);
       correctionRows.push({
         seq: c.seq,
         item: {

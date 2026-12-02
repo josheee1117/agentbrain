@@ -278,6 +278,11 @@ export interface Proposition {
   superseded_by?: string;
   /** 指向本条、仍 active 且未获用户确认的纠正，读路径必须标出（§9.2）。 */
   pending_corrections: string[];
+  /**
+   * 本条是未确认条目、被模型判成和某条已确认条目重复却没并入（absorb-new 不并已确认的）：有争议，不注入、不自动转正。
+   * 派生值，fold 在关系定下来之后算，进 fp（它改变注入资格）。用户裁决过的一对不算（见 modelDuplicateIds）。
+   */
+  disputed_by_duplicate: boolean;
   superseded_draft: string | null;
   origin: Origin;
   basis?: Basis;
@@ -456,6 +461,8 @@ function fingerprint(p: Proposition): string {
     confirmed_by: p.confirmed_by,
     demoted: p.demoted,
     unreconciled: p.unreconciled,
+    // 因模型重复而有争议：recallable 与自动转正都看它，是注入资格；只在为真时进，别的条目的 fp 不因此全变
+    disputed_by_duplicate: p.disputed_by_duplicate || undefined,
     stale: p.stale !== null,
     pending_corrections: [...p.pending_corrections].sort(),
     conflicts: [...p.conflicts].sort(),
@@ -482,6 +489,25 @@ function isRevertedRun(body: string | null, runs: ReadonlySet<string>): boolean 
   return typeof run === "string" && runs.has(run);
 }
 
+/**
+ * 未确认条目被模型判成和已确认条目重复、却没并入（absorb-new 不并已确认的，只记关系等用户在收件箱裁决）：
+ * 它有争议，不注入、不自动转正。只看"未确认主语（relation.from）对已确认目标（relation.to）"这个方向：
+ * 反过来（已确认条目判未确认条目为重复）不压对方，否则全局草稿会因某个项目的已确认条目而在所有项目都不可召回。
+ * 用户裁决过的一对关系来源是 user，不在这里。
+ * `codeConfirmed`：刚由代码核验自动转正的条目；它们作主语时按未确认算（有争议就撤回转正），作目标时仍按已确认算。
+ */
+export function modelDuplicateIds(props: ReadonlyMap<string, Proposition>, relations: readonly Relation[], codeConfirmed: ReadonlySet<string> = new Set()): Set<string> {
+  const out = new Set<string>();
+  for (const rel of relations) {
+    if (rel.outcome !== "duplicate" || rel.source === "user") continue;
+    const subject = props.get(rel.from);
+    const target = props.get(rel.to);
+    if (!subject || !target || subject.state !== "active" || target.state !== "active") continue;
+    if ((!subject.confirmed || (codeConfirmed.has(subject.id) && subject.confirmed_by === "code")) && target.confirmed) out.add(subject.id);
+  }
+  return out;
+}
+
 /** 确定性投影：同一事件序列必然产生同一结果；不调用任何外部状态。 */
 export function fold(rows: EventRow[]): Projection {
   const props = new Map<string, Proposition>();
@@ -502,6 +528,8 @@ export function fold(rows: EventRow[]): Projection {
   let purged = 0;
   /** 已清除的记忆：之后再指向它的事件算已清除，不算损坏（§19.1：合法 purge 不当成 unknown parent）。 */
   const purgedIds = new Set<string>();
+  /** 代码核验自动转正的条目：关系定下来之后再查争议，有争议的撤回转正（核验事实 code_evidence 照常留着）。 */
+  const codeConfirmed = new Map<string, true>();
   const revertedRuns = revertedRunsOf(rows);
   for (const r of rows) {
     if (r.kind === "purge") continue;
@@ -543,6 +571,7 @@ export function fold(rows: EventRow[]): Projection {
         supersedes: b.supersedes,
         supersedes_by_relate: false,
         pending_corrections: [],
+        disputed_by_duplicate: false,
         superseded_draft: null,
         origin: b.origin ?? "manual",
         basis: b.basis,
@@ -672,6 +701,7 @@ export function fold(rows: EventRow[]): Projection {
         if (!target.confirmed) {
           target.confirmed_by = "code";
           target.confirmed_event = by;
+          codeConfirmed.set(target.id, true);
         }
         target.confirmed = true;
       } else {
@@ -710,6 +740,14 @@ export function fold(rows: EventRow[]): Projection {
     p.supersedes = undefined;
     p.supersedes_by_relate = false;
   }
+  // 同一题建议替代多个目标：p.supersedes 只能存一个，其余的从 pairs 逐对推导，每个目标都进待确认纠正（只是建议，不改目标状态）
+  for (const rel of pairs.values()) {
+    if (rel.outcome !== "supersedes" || rel.source !== "relate") continue;
+    const from = props.get(rel.from);
+    const to = props.get(rel.to);
+    if (!from || !to || from.state !== "active" || from.supersedes === rel.to || to.pending_corrections.includes(from.id)) continue;
+    to.pending_corrections.push(from.id);
+  }
   // 未确认的纠正不改旧条目：agent 的推断不能盖掉已确认的结论。
   // 纠正只有用户确认才生效（§8.4"待确认的纠正不走自动转正"）；被印证或代码核验转正的纠正仍只是待确认。
   for (const p of props.values()) {
@@ -743,6 +781,16 @@ export function fold(rows: EventRow[]): Projection {
   const relations = [...pairs.values()]
     .filter((rel) => props.has(rel.ids[0]) && props.has(rel.ids[1]))
     .sort((a, b) => (a.ids[0] === b.ids[0] ? (a.ids[1] < b.ids[1] ? -1 : 1) : a.ids[0] < b.ids[0] ? -1 : 1));
+  // 争议查在关系定下来之后；代码核验刚转正的条目作主语时按未确认算，有争议就撤回转正（核验事实 code_evidence 照常留着）
+  const duplicated = modelDuplicateIds(props, relations, new Set(codeConfirmed.keys()));
+  for (const id of codeConfirmed.keys()) {
+    const p = props.get(id)!;
+    if (p.confirmed_by !== "code" || !duplicated.has(id)) continue;
+    p.confirmed = false;
+    p.confirmed_by = null;
+    p.confirmed_event = null;
+  }
+  for (const id of duplicated) props.get(id)!.disputed_by_duplicate = true;
   const conflict_pairs: ConflictPair[] = [];
   for (const rel of relations) {
     if (rel.outcome !== "conflicts") continue;

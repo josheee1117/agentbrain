@@ -4,7 +4,7 @@
  * 这里管 prompt、确定性校验，以及判定落成哪些 L1 追加（applyVerdict）；真正 commit 在调用方。
  */
 import { promptVersion, type ChatMessage } from "./llm.ts";
-import { relateInput, sameAlternatives, sameBody, type ArchiveBody, type Basis, type ConfirmBody, type EvidenceBody, type Proposition, type RelateBody } from "./l2.ts";
+import { relateInput, sameAlternatives, sameBody, type ArchiveBody, type Basis, type ConfirmBody, type EvidenceBody, type Proposition, type Relation, type RelateBody } from "./l2.ts";
 import type { PendingAppend } from "./store.ts";
 import { sanitize } from "./sanitize.ts";
 
@@ -186,14 +186,34 @@ export interface AppliedVerdicts {
 }
 
 /**
+ * 本题展示过的近邻里，和主语已有模型关系（不是用户裁决、不是 unrelated / unsure）的那几条。
+ * 整题重判回"全部无关"时要逐对清掉它们，否则旧的 duplicate / conflicts 照旧压着召回，而输入指纹已更新、不会再重判。
+ */
+export function modelRelatedAmong(p: Proposition, neighbors: readonly Proposition[], relations: readonly Relation[]): Proposition[] {
+  return neighbors.filter((n) => {
+    const rel = relations.find((r) => r.ids.includes(p.id) && r.ids.includes(n.id));
+    return !!rel && rel.source !== "user" && rel.outcome !== "unrelated" && rel.outcome !== "unsure";
+  });
+}
+
+/**
  * 一题多个结论：每个目标各写一条 relate，全部 relate 写完后再做合并；
  * 多个目标都是可合并 duplicate 时只并进第一个，其余只记关系（并两次会把主语归档两次）。
+ * 整题只有一个 unrelated 时，对 `previouslyRelated`（本题展示过、已有模型关系的目标）逐对再写一条 unrelated，把旧关系清掉；
+ * 整题 unsure 不清。
  */
-export function applyVerdicts(p: Proposition, verdicts: RelateVerdict[], model: string, policy: MergePolicy): AppliedVerdicts {
+export function applyVerdicts(p: Proposition, verdicts: RelateVerdict[], model: string, policy: MergePolicy, previouslyRelated: readonly Proposition[] = []): AppliedVerdicts {
   const raw = verdicts.map((v) => applyVerdict(p, v.target, v, model, policy));
   const mergeAt = raw.findIndex((a) => a.merge !== null);
   const applied = raw.map((a, i) => (a.merge !== null && i !== mergeAt ? { ...a, appends: a.appends.slice(0, 1), merge: null, corroborated: false } : a));
   const relates = applied.map((a) => a.appends[0]);
   const mergeAppends = mergeAt >= 0 ? applied[mergeAt].appends.slice(1) : [];
-  return { appends: [...relates, ...mergeAppends], applied };
+  const wholeUnrelated = verdicts.length === 1 && verdicts[0].outcome === "unrelated";
+  const clears: PendingAppend[] = wholeUnrelated
+    ? previouslyRelated.map((t) => {
+        const body: RelateBody = { outcome: "unrelated", target: t.id, reason: verdicts[0].reason, model, prompt_version: RELATE_PROMPT_VERSION, input: relateInput(p) };
+        return { kind: "relate", project_id: p.project_id, session_id: null, target_id: p.id, body };
+      })
+    : [];
+  return { appends: [...relates, ...clears, ...mergeAppends], applied };
 }

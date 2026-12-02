@@ -13,7 +13,7 @@ import { join, resolve, sep } from "node:path";
 import { checkAlternatives, checkBodyField, checkRememberBody, pairKey, parseAnchor, relateInput, sameAlternatives, sameBody } from "./l2.ts";
 import { VEC_MIN_SIM, vectorTextOf, type Store, type Embedder, type PendingAppend } from "./store.ts";
 import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody, SourcePointer, TopicProvenance, VerifyBody } from "./l2.ts";
-import { applyVerdicts, buildRelateMessages, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
+import { applyVerdicts, buildRelateMessages, modelRelatedAmong, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
 import { addHits, sanitize, secretKinds } from "./sanitize.ts";
 import { lexTokens } from "./lexical.ts";
@@ -555,8 +555,8 @@ function distinctUserSessions(p: Proposition, extra: { host: Host | null; sessio
   return independent;
 }
 
-function corroborationConfirm(target: Proposition, extra: Pick<EvidenceBody, "source" | "basis" | "evidence">): ConfirmBody | null {
-  if (!CORROBORATE_KINDS.has(target.kind) || target.project_id === null || target.confirmed || target.demoted || target.unreconciled || target.conflicts.length || target.pending_corrections.length || target.supersedes) return null;
+export function corroborationConfirm(target: Proposition, extra: Pick<EvidenceBody, "source" | "basis" | "evidence">): ConfirmBody | null {
+  if (!CORROBORATE_KINDS.has(target.kind) || target.project_id === null || target.confirmed || target.demoted || target.unreconciled || target.disputed_by_duplicate || target.conflicts.length || target.pending_corrections.length || target.supersedes) return null;
   const sessions = distinctUserSessions(target, {
     host: extra.source.host,
     session_id: extra.source.session_id,
@@ -1396,7 +1396,7 @@ async function relatePass(deps: WorkDeps, report: WorkReport, holder: string): P
       const { appends, applied } = applyVerdicts(p, live.map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null })), model, {
         mode: "absorb-new",
         corroborate: (np, t, basis) => corroborationConfirm(t, { source: np.source, basis, evidence: np.evidence }),
-      });
+      }, modelRelatedAmong(p, batch[k].neighbors, deps.store.project().relations));
       deps.store.commit(appends, () => {});
       for (const a of applied) {
         if (a.corroborated) report.relate.corroborated++;
