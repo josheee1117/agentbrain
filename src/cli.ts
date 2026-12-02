@@ -21,6 +21,8 @@ import { isRegistryHome, loadRegistry, registryDir, resolveProject, type Registr
 import { chatChain, chatClient, loadChatConfig, type Chat } from "./llm.ts";
 import { GitRefRepoTools, RepoTools, verifyProposition, VERIFY_PROMPT_VERSION } from "./codeverify.ts";
 import { allowedTranscript } from "./transcript-file.ts";
+import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
+import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
 import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, nextVerifyOutcome, piSessionId, runWork, verifyQueuedForProject, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject } from "./changeverify.ts";
 import { loadSpecs, synthesizeProject } from "./synthesize.ts";
@@ -1413,18 +1415,90 @@ function cmdLifecycle(argv: string[]): void {
   }
 }
 
+/** ab relate --backfill：存量关系回填（A3）。只记关系不改状态，写下的事件带运行 id，ab revert 整次撤销。 */
+async function cmdRelateBackfill(values: { project?: string; limit?: string; "dry-run"?: boolean; json?: boolean }): Promise<void> {
+  const limit = values.limit === undefined ? undefined : Number(values.limit);
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
+  const dryRun = values["dry-run"] === true;
+  const store = open();
+  try {
+    const report = await runRelateBackfill(workDeps(store), { project: values.project, limit, dryRun, home: home() });
+    if (values.json) {
+      const { verdicts, ...summary } = report;
+      console.log(JSON.stringify(summary));
+    } else {
+      console.log(formatBackfill(report, dryRun));
+    }
+    if (report.busy) process.exitCode = 1;
+  } catch (e) {
+    die(e instanceof Error ? e.message : String(e));
+  } finally {
+    store.close();
+  }
+}
+
+/** ab revert：整次撤销一个运行 id 写下的事件（追加 revert 事件，fold 跳过那次运行）；--list 列出库里出现过的运行。 */
+function cmdRevert(argv: string[]): void {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      "dry-run": { type: "boolean", default: false },
+      reason: { type: "string" },
+      list: { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    strict: true,
+    allowPositionals: true,
+  });
+  const store = open();
+  try {
+    if (values.list) {
+      if (positionals.length) die("用法: ab revert --list [--json]");
+      const runs = listRuns(store);
+      console.log(values.json ? JSON.stringify(runs) : runs.length ? runs.map(describeRun).join("\n") : "库里没有带运行 id 的事件。");
+      return;
+    }
+    if (positionals.length !== 1) die("用法: ab revert <run> [--dry-run] [--reason <文字>] | ab revert --list [--json]");
+    const run = positionals[0];
+    let summary;
+    try {
+      summary = findRevertable(store, run);
+    } catch (e) {
+      die(e instanceof Error ? e.message : String(e));
+    }
+    console.log(describeRun(summary));
+    if (values["dry-run"]) {
+      console.log("dry-run：没写库。");
+      return;
+    }
+    revertRun(store, run, values.reason?.trim() || "ab revert");
+    console.log(`已撤销 ${run}：fold 之后跳过它写下的 ${summary.events} 条事件。`);
+  } finally {
+    store.close();
+  }
+}
+
 /** ab relate：显式解除关系判定误报冲突（--coexist 共存无关 / --refines 补充细化），走既有 relate L1 事件，SCHEMA_VERSION 不变。 */
-function cmdRelate(argv: string[]): void {
+async function cmdRelate(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
       coexist: { type: "boolean", default: false },
       refines: { type: "boolean", default: false },
       reason: { type: "string" },
+      backfill: { type: "boolean", default: false },
+      project: { type: "string" },
+      limit: { type: "string" },
+      "dry-run": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
     },
     strict: true,
     allowPositionals: true,
   });
+  if (values.backfill) {
+    if (positionals.length || values.coexist || values.refines) die("--backfill 不能和 <id1> <id2>、--coexist、--refines 同用");
+    return await cmdRelateBackfill(values);
+  }
   if (positionals.length !== 2 || (values.coexist === values.refines)) {
     die("用法: ab relate <id1> <id2> (--coexist | --refines) [--reason <说明>]");
   }
@@ -2135,6 +2209,11 @@ const USAGE = `用法:
   ab lifecycle [--dry-run] [--json]   执行四档注入档位流转（红线/常驻/按需/草稿：印证/采纳自动转正、零引用衰减转按需、14天未使用抽取草稿归档）
   ab relate <id1> <id2> (--coexist | --refines) [--reason <说明>]
                                     显式解除误报冲突：--coexist 标记互补共存，--refines 标记 id1 补充细化 id2
+  ab relate --backfill [--project <名>] [--limit N] [--dry-run] [--json]
+                                    存量关系回填：不看覆盖水位，只记关系、不改状态（duplicate 也不并入）；事件带运行 id，逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待判数与预计调用次数，不调模型
+  ab revert <run> [--dry-run] [--reason <文字>]
+                                    整次撤销一次批量运行：先列写了多少条、按种类计数、涉及多少条目，--dry-run 到此为止；否则追加 revert 事件，投影跳过那次运行的事件
+  ab revert --list [--json]           列出库里出现过的运行（运行 id、种类计数、首末时间、是否已撤销）
   ab guidance <id 前缀> [--off]          标成"指导干活方式的偏好"（用户确认的全局偏好在会话首轮注入；带场景标签的不能标）
   ab audit worker-quotes [--apply]       找出只靠 worker 派活提示当"用户原话"的条目；--apply 撤销其自动转正
   ab review [--limit <n>] [--archive <id 前缀…> | --archive --all]
@@ -2337,7 +2416,8 @@ async function main(): Promise<void> {
     if (cmd === "archive") return cmdArchive(rest);
     if (cmd === "tag") return cmdTag(rest);
     if (cmd === "lifecycle") return cmdLifecycle(rest);
-    if (cmd === "relate") return cmdRelate(rest);
+    if (cmd === "relate") return await cmdRelate(rest);
+    if (cmd === "revert") return cmdRevert(rest);
     if (cmd === "guidance") return cmdGuidance(rest);
     if (cmd === "audit") return cmdAudit(rest);
     if (cmd === "status" || cmd === "doctor") return cmdStatus(rest);

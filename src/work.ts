@@ -1317,23 +1317,27 @@ export function ensureRelateWatermark(store: Store): void {
  * 近邻是同范围余弦 ≥ RELATE_SIM 的 active 条目，不限来源和确认状态，用户用 ab relate 裁决过的对不再判。
  * 每对只判一次：新条目不以"同一轮待判或已判过、seq 比自己大"的条目为目标（轮到它们时已经以本条为目标判过了）。
  * 没有水位（从没跑过 ab work）时没有"新"条目，只剩内容变了的。
+ *
+ * 回填（ab relate --backfill，A3）：不看水位，从没判过、或判过但没记内容指纹的都算"新"，"内容变了"不算；
+ * `projectId` 只限制主语所在的项目，近邻规则不变。
  */
-export function relateTodo(store: Store): RelateItem[] {
-  const watermark = Number(intake.meta(store.workDb, RELATE_WATERMARK_KEY) ?? Infinity);
+export function relateTodo(store: Store, backfill?: { projectId?: string }): RelateItem[] {
+  const watermark = backfill ? -Infinity : Number(intake.meta(store.workDb, RELATE_WATERMARK_KEY) ?? Infinity);
   const proj = store.project();
   const userPairs = new Set(proj.relations.filter((r) => r.source === "user").map((r) => pairKey(r.ids[0], r.ids[1])));
   const why = new Map<string, "new" | "changed">();
   // 话题沉淀写的条目不进关系判定：判成重复会给旧条目追加来源并归档本条，这一步整次撤销撤不回（§8.6 第 12 点）；它们和库里高相似时已标"关系未判定"交给用户
   for (const p of proj.props.values()) {
     if (p.state !== "active" || p.topic_run) continue;
-    if (!p.judged) {
+    if (!p.judged || (backfill && p.judged.input === null)) {
       if (p.seq > watermark) why.set(p.id, "new");
-    } else if (p.judged.input !== null && p.judged.input !== relateInput(p)) {
+    } else if (!backfill && p.judged.input !== null && p.judged.input !== relateInput(p)) {
       why.set(p.id, "changed");
     }
   }
   const items: RelateItem[] = [];
   for (const p of [...proj.props.values()].filter((x) => why.has(x.id)).sort((a, b) => a.seq - b.seq)) {
+    if (backfill?.projectId !== undefined && p.project_id !== backfill.projectId) continue;
     const ns = store.neighbors(p.id);
     if (!ns) continue;
     const near = ns.filter((n) => {

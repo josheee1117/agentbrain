@@ -327,6 +327,15 @@ Proposition 必须保留正交 facets：
 
 **边界**：知识层只归纳、去重、合并已有的规则和事实，不生成新的操作流程（保留 2026-10-15 "不提炼可复用做法"的边界）。
 
+**批量运行与撤销**（A3 已实现，`src/runs.ts`、`src/l2.ts`）：数据线 M1～M4 会对正式库批量写几千条事件，而钩子同时还在写，靠恢复备份撤销会丢掉这期间别人的写入，所以每步都要能整次撤销。做法是通用的：
+
+- **运行 id**：批量命令写的事件在 body 里带可选的 `run`（`RunTagged`，A3 先加在 `RelateBody`、`TagBody`，B 组的成员、派生事件同名），格式 `<步骤>-<yyyyMMddHHmmss>-<4 位随机>`，如 `relate-20261201153000-a1b2`。
+- **`revert` 事件**：`RevertBody { run, reason }`，`project_id`、`target_id` 都为 null，只含运行 id 和理由、不含记忆正文，所以清除不需要额外处理它。`ab revert <run>` 追加这一条。
+- **跳过规则**：`fold` 先扫一遍全部未清除的 `revert` 事件得到已撤销运行集合；之后任何事件 body 顶层的 `run` 在集合里就整条跳过，如同没写过，计入诊断计数 `Projection.reverted`。按 body 通用判断、不按事件种类写死，新事件自动适用。关系回到运行前每一对的最新结论（运行前没判过的对消失），`judged`、冲突标记、`fp` 随之恢复。
+- **不支持"撤销的撤销"**：撤销后想重来就重跑一次，得到新运行 id。重复撤销、撤销不存在的运行都报错退出。
+- **旧版本兼容**：旧版本的 `ab` 读到 `revert` 只计入 `unknown`、不生效，带 `run` 的事件照常投影，所以 `revert` 一旦写进正式库，之后所有用这个库的 `ab` 都要升到认识它的版本（单向门）。此前 `ab curate` 的事件已在 body 里带同名 `run`，`ab revert` 对它同样生效。
+- **命令**：`ab revert <run> [--dry-run] [--reason <文字>]` 先列这次运行写了多少条、按种类计数、涉及多少条目，`--dry-run` 到此为止；`ab revert --list [--json]` 列出库里出现过的运行（运行 id、种类计数、首末时间、是否已撤销）。`ab relate --backfill [--project <名>] [--limit N] [--dry-run] [--json]` 是 M2 关系重判用的回填：待判是 active、非话题沉淀、`judged` 为 null 或没记 `input` 的条目，**不看 A2 的覆盖水位**，近邻规则、批大小、提示词同第 2 层；**只记关系、不改状态**（两边都未确认的 duplicate 也只写 relate 事件，不写 evidence / confirm / archive，不并入是有意的：重复由知识层凝练），每条 relate 带 `run` 和 `input`；持 work 租约，`--limit` 控制一次处理多少条主语，中断后重跑接着判；`--dry-run` 不调模型不写库，只报待判条数、批数、预计调用次数；每次真跑把逐条结论、调用次数和 token 写进 `<AB_HOME>/runs/<run>.json`。
+
 **拆单**：A 指纹、多目标关系、关系判定扩覆盖与保护、worker 消费到空；S 场景标签扩到全部种类；B 主题与成员、标脏、原句知识、清除反查、search 先列知识；C 归纳知识与对比；D brief 接入、变更通知、回退；M 存量数据全量梳理（场景回填、关系重判、主题建库、知识建库，先副本后正式库）。验收门槛见需求 `plan.md` 第 10、13 节。
 
 ---
@@ -3305,6 +3314,7 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 - 2026-12-01 用户定稿知识层（pm 需求 `agentbrain/2026-12-01-knowledge-layer`，方案第 3 版经 gpt-6.2-astra 两轮反方评审）。§5.1 改为 L1 证据 / L2 条目 / L3 知识，原"运行索引层 L3"改名检索索引；新增 §5.7 知识层：条目指纹 `fp` 代替 `seq` 作版本、多目标关系、主题与成员事件、确定性标脏、原句优先的 `derive` 知识版本、条件覆盖与忠实度校验、早停与比较后发布、自动生效加变更通知与回退、清除按关系与成员判定反查、search 先列知识、brief 逐要点判资格。§9.4.5 关系判定扩到新增和变更条目、不限来源，模型建议与用户确认分开，已确认条目不被自动归档或替代。§10.3 交付层改名注入档位。§11.10.2 场景标签扩到全部种类。§16 TencentDB 内容抽象层改为派生知识层吸收。A1 已实现（条目指纹 `fp`、关系判定输入指纹 `relateInput` 与 `Proposition.judged`、投影输出全部关系对 `Projection.relations`、删掉 `Proposition.related`）。S1 已实现（场景标签对四种 kind 开放：抽取提示词与解析、`ab work` 入库、`ab synthesize`、`ab remember --scene`、`ab tag --scene`、`ab search --scene [--kind]`；brief 场景段改收规则和坑并改名「场景规则与坑（<场景>）：」，无场景时索引行改名「场景条目：」并按全部种类计数；§10.3 档位名 L0–L3 在代码与输出里改成红线 / 常驻 / 按需 / 草稿。存量未回填，归数据线 M1）；A2 已实现（第 2 层关系判定扩到全部来源和确认状态，覆盖水位 `relate_watermark_seq` 挡住存量，模型判定不归档、不替代已确认条目也不覆盖用户 `ab relate` 的裁决，`Relation.source` 加 `"user"`、`Proposition.supersedes_by_relate`，收件箱新增疑似重复和建议替代；存量判定归数据线 M2 / A3）；其余未写代码。
 - 2026-12-02 A2b 已实现：关系判定第 2 层一题多目标（`relations` 数组、`parseRelate` 返回每题结论数组并兼容旧单值格式、`applyVerdicts` 每目标一条 relate 且只做一次合并），提示词版本 `d3b986c0e00e` → `06bb263e0114`；写法见 §9.4.5 修订段"多目标"。
 - 2026-12-02 A2 审查修复（修 A2 向内重要 1、向外重要 1/2/4 与次要）：详见 §9.4.5 修订段"A2 审查修复"；`recallable` 多了一个参数（模型重复集合）。
+- 2026-12-02 A3 已实现：通用按运行撤销（事件 body 可选 `run`、新 L1 事件 `revert`、`fold` 整批跳过已撤销运行并计 `Projection.reverted`、`ab revert <run> [--dry-run] [--reason]` 与 `ab revert --list [--json]`）和关系回填 `ab relate --backfill`（只记关系不改状态，不看覆盖水位，持租约，逐条结论写 `<AB_HOME>/runs/<run>.json`）；`relateTodo` 加可选回填参数，其余关系判定逻辑未动。`revert` 是新增 L1 事件种类，旧版本只计 unknown、不生效（单向门）。写法见 §5.7"批量运行与撤销"。
 - 2026-11-30 AGY 和 Pi 保留调用方的非系统目录顺序，只将四个系统默认目录移到末尾。这样既能避开 ApacheBench，也不会让 Homebrew 抢在用户原有的 Python 等工具前面。
 
 - 2026-11-30 AGY 和 Pi 的钩子路径优先搜索本地安装目录，避免 macOS 把 `ab` 解析为 ApacheBench。检测到 `~/.local/bin/ab` 时，Pi 扩展加载时也更新 Pi 进程的 `PATH`，让内置 bash 工具从 GUI 启动后仍能找到 agentbrain 和 Homebrew Node。

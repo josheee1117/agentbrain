@@ -7,9 +7,9 @@ import { createHash } from "node:crypto";
 import { sanitize, secretKinds } from "./sanitize.ts";
 
 export type PropKind = "rule" | "decision" | "pitfall" | "note";
-export type EventKind = "remember" | "archive" | "reactivate" | "confirm" | "purge" | "evidence" | "verify" | "relate" | "unconfirm" | "tag" | "stage" | "curate" | "detail";
+export type EventKind = "remember" | "archive" | "reactivate" | "confirm" | "purge" | "evidence" | "verify" | "relate" | "unconfirm" | "tag" | "stage" | "curate" | "detail" | "revert";
 /** 本版本认识的事件种类。不在这里的种类不改任何条目，只计数（§12.6.1）。 */
-const KNOWN_KINDS: ReadonlySet<string> = new Set<EventKind>(["remember", "archive", "reactivate", "confirm", "purge", "evidence", "verify", "relate", "unconfirm", "tag", "stage", "curate", "detail"]);
+const KNOWN_KINDS: ReadonlySet<string> = new Set<EventKind>(["remember", "archive", "reactivate", "confirm", "purge", "evidence", "verify", "relate", "unconfirm", "tag", "stage", "curate", "detail", "revert"]);
 
 /** 谁、在哪台机器上写的（§12.6.2）。不是身份认证：操作系统登录名和主机名。旧事件两项都是 null。 */
 export interface Who {
@@ -216,8 +216,22 @@ export interface UnconfirmBody {
   note?: string;
 }
 
+/**
+ * 批量命令写的事件在 body 里带运行 id（格式 `<步骤>-<yyyyMMddHHmmss>-<4 位随机>`），整次运行可以用 revert 事件撤销（§5.7"批量运行与撤销"）。
+ * 本单先用于 RelateBody、TagBody；成员、派生等后续事件的 body 也带同名字段，fold 按 body 通用判断，不按种类写死。
+ */
+export interface RunTagged {
+  run?: string;
+}
+
+/** revert 事件：整次撤销一个运行 id 写下的全部事件。project_id、target_id 都为 null；只含运行 id 和理由，不含记忆正文。 */
+export interface RevertBody {
+  run: string;
+  reason: string;
+}
+
 /** tag 事件：只改元数据标记，不改正文。scenes / anchors 整组替换，[] 清空；没给这个字段就不动。 */
-export interface TagBody {
+export interface TagBody extends RunTagged {
   guidance?: boolean;
   on_demand?: boolean;
   redline?: boolean;
@@ -227,7 +241,7 @@ export interface TagBody {
 }
 
 /** relate 事件：ab work 关系判定第 2 层的结论（§9.4.4、§21 2026-10-13）。unsure 也写，表示判过、仍未定。 */
-export interface RelateBody extends ModelProvenance {
+export interface RelateBody extends ModelProvenance, RunTagged {
   outcome: "duplicate" | "refines" | "supersedes" | "conflicts" | "unrelated" | "unsure";
   target: string | null;
   reason: string;
@@ -354,6 +368,8 @@ export interface Projection {
   detail_ignored: number;
   /** 本版本不认识的事件种类条数：不改任何条目（§12.6.1）。 */
   unknown: number;
+  /** 被 revert 事件撤销、整条跳过的事件条数（诊断计数，§5.7"批量运行与撤销"）。 */
+  reverted: number;
   ephemeral: number;
   purged: number;
 }
@@ -448,6 +464,24 @@ function fingerprint(p: Proposition): string {
 
 export const pairKey = (a: string, b: string): string => JSON.stringify(a < b ? [a, b] : [b, a]);
 
+/** 未清除的 revert 事件撤销的运行 id 集合。不支持"撤销的撤销"：revert 事件自己带的 run 不会让别的 revert 失效。 */
+function revertedRunsOf(rows: EventRow[]): Set<string> {
+  const runs = new Set<string>();
+  for (const r of rows) {
+    if (r.kind !== "revert" || r.body === null || r.ephemeral) continue;
+    const run = (JSON.parse(r.body) as Partial<RevertBody>).run;
+    if (typeof run === "string") runs.add(run);
+  }
+  return runs;
+}
+
+/** 事件 body 顶层的 run 在撤销集合里就整条跳过；先用子串粗筛，免得为每条事件都解析一遍 JSON。 */
+function isRevertedRun(body: string | null, runs: ReadonlySet<string>): boolean {
+  if (runs.size === 0 || body === null || !body.includes('"run"')) return false;
+  const run = (JSON.parse(body) as RunTagged).run;
+  return typeof run === "string" && runs.has(run);
+}
+
 /** 确定性投影：同一事件序列必然产生同一结果；不调用任何外部状态。 */
 export function fold(rows: EventRow[]): Projection {
   const props = new Map<string, Proposition>();
@@ -463,10 +497,12 @@ export function fold(rows: EventRow[]): Projection {
   let orphans = 0;
   let detail_ignored = 0;
   let unknown = 0;
+  let reverted = 0;
   let ephemeral = 0;
   let purged = 0;
   /** 已清除的记忆：之后再指向它的事件算已清除，不算损坏（§19.1：合法 purge 不当成 unknown parent）。 */
   const purgedIds = new Set<string>();
+  const revertedRuns = revertedRunsOf(rows);
   for (const r of rows) {
     if (r.kind === "purge") continue;
     if (!KNOWN_KINDS.has(r.kind)) {
@@ -483,6 +519,11 @@ export function fold(rows: EventRow[]): Projection {
     if (r.ephemeral) {
       ephemeral++;
       continue; // §9.5：记录但默认不投影
+    }
+    if (r.kind === "revert") continue; // 已汇总成撤销集合，本身不改任何条目
+    if (isRevertedRun(r.body, revertedRuns)) {
+      reverted++;
+      continue;
     }
     if (r.kind === "remember") {
       const b = JSON.parse(r.body) as RememberBody;
@@ -713,7 +754,7 @@ export function fold(rows: EventRow[]): Projection {
   }
   // 指纹最后算：pending_corrections、superseded_by、superseded_draft、conflicts 都是上面几轮才定下来的
   for (const p of props.values()) p.fp = fingerprint(p);
-  return { props, relations, conflict_pairs, orphans, detail_ignored, unknown, ephemeral, purged };
+  return { props, relations, conflict_pairs, orphans, detail_ignored, unknown, reverted, ephemeral, purged };
 }
 
 // ---------- 写入 L1 前的统一检查（§8.11.2：种类、长度、密钥只在入口查一次） ----------
