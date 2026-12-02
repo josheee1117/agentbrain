@@ -4,12 +4,15 @@
  * 区别有三：不看覆盖水位；只记关系、不改状态（duplicate 也只写 relate，不并入、不归档、不转正），所以撤销是精确的；
  * 每条 relate 事件带运行 id，`ab revert <run>` 整次撤销。
  */
+import type { DatabaseSync } from "node:sqlite";
+
 import * as intake from "./intake.ts";
 import { failureDetail, parseJsonLoose } from "./llm.ts";
 import type { RelateBody } from "./l2.ts";
 import { applyVerdicts, buildRelateMessages, modelRelatedAmong, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
+import { resolveConcurrency, runOrdered } from "./ordered-pool.ts";
 import { newRunId, runFile, saveRunReport } from "./runs.ts";
-import { LeaseLostError, RELATE_BATCH, emptyRecheckStats, formatRecheck, recheckCostly, relateTodo, type RecheckStats, type WorkDeps } from "./work.ts";
+import { LEASE_LOST_TEXT, LeaseLostError, RELATE_BATCH, emptyRecheckStats, formatRecheck, holdsLease, recheckCostly, relateTodo, type RecheckStats, type WorkDeps } from "./work.ts";
 
 export interface BackfillOptions {
   /** 项目名；不给就是全库。 */
@@ -17,6 +20,8 @@ export interface BackfillOptions {
   /** 一次最多处理多少条主语；不给就处理完。 */
   limit?: number;
   dryRun: boolean;
+  /** 同时在途的模型请求数（1 到 8，默认 4）；提交仍按批次顺序。 */
+  concurrency?: number;
   /** 逐条结论文件写到 `<home>/runs/<run>.json`。 */
   home: string;
 }
@@ -48,6 +53,9 @@ export interface BackfillReport {
   busy?: boolean;
   file: string | null;
   verdicts: BackfillVerdictLog[];
+  /** 本次的并发数和墙钟耗时（毫秒，按 deps.now 算）；迁移前后对比耗时用。 */
+  concurrency: number;
+  wallMs: number;
 }
 
 const emptyOutcomes = (): Record<RelateOutcome, number> => ({ duplicate: 0, refines: 0, supersedes: 0, conflicts: 0, unrelated: 0, unsure: 0 });
@@ -55,43 +63,53 @@ const emptyOutcomes = (): Record<RelateOutcome, number> => ({ duplicate: 0, refi
 type BackfillChat = Extract<WorkDeps["chat"], { chat: unknown }>;
 type BatchVerdicts = ReturnType<typeof parseRelate>;
 
-/** 问模型并校验一批；失败记进报告并返回 null，调用方停下（已写的批保留，下次接着判）。续租放这里，一批一续。 */
+/** 问模型并校验一批；模型出错记进报告并返回 null，别的批照常。回来后验租：被接管抛 LeaseLostError，旧进程什么都不再写。 */
 async function judgeBackfillBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: RelateItem[], report: BackfillReport): Promise<{ verdicts: BatchVerdicts; model: string } | null> {
   let model = chat.model;
+  let verdicts: BatchVerdicts | null = null;
+  let failure: unknown = null;
   try {
     const r = await chat.chat(buildRelateMessages(batch), { json: true });
     report.calls++;
     report.tokens += r.tokens;
     if (r.model) model = r.model;
     intake.spend(deps.store.workDb, deps.now(), 1, r.tokens);
-    return { verdicts: parseRelate(parseJsonLoose(r.message.content), batch), model };
+    verdicts = parseRelate(parseJsonLoose(r.message.content), batch);
   } catch (e) {
-    report.errors++;
-    report.problems.push(`${batch.length} 条这一批没判（${batch.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${failureDetail(e)}`);
-    return null;
-  } finally {
-    intake.renewLease(deps.store.workDb, holder, deps.now());
+    failure = e;
   }
+  // 失租优先于模型失败：旧进程的任何结论、任何后续写入都不再认
+  if (!intake.renewLease(deps.store.workDb, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
+  if (!verdicts) {
+    report.errors++;
+    report.problems.push(`${batch.length} 条这一批没判（${batch.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${failureDetail(failure)}`);
+    return null;
+  }
+  return { verdicts, model };
 }
 
-/** 批量结论里的 duplicate / supersedes 逐个单对复核；复核的调用和 token 计入本次报告。回来时租约被接管就停下（返回 null），这一批一条都不写。 */
-async function recheckBackfillBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: RelateItem[], verdicts: BatchVerdicts, report: BackfillReport): Promise<BatchVerdicts | null> {
-  const before = { asked: report.recheck.asked, tokens: report.recheck.tokens };
+/**
+ * 一批的"问"：批量判定加 duplicate / supersedes 的单对复核，都在发出时刻起一路问完。
+ * 复核的计数先记在本批自己的 stats 里再并入报告：并发时共用一份会让"前后差值"混进别的批。
+ * 复核期间被接管抛 LeaseLostError，这一批一条都不写。
+ */
+async function askRelateBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: RelateItem[], report: BackfillReport): Promise<{ verdicts: BatchVerdicts; model: string } | null> {
+  const judged = await judgeBackfillBatch(deps, chat, holder, batch, report);
+  if (!judged) return null;
+
+  const mine = emptyRecheckStats();
   try {
-    return await recheckCostly(deps, chat, holder, batch, verdicts, report.recheck, (text) => report.problems.push(text));
-  } catch (e) {
-    if (!(e instanceof LeaseLostError)) throw e;
-    report.errors++;
-    report.problems.push(`${batch.length} 条这一批没写（${batch.map((b) => b.prop.id.slice(0, 8)).join("、")}）: ${e.message}`);
-    return null;
+    const verdicts = await recheckCostly(deps, chat, holder, batch, judged.verdicts, mine, (text) => report.problems.push(text));
+    return { verdicts, model: judged.model };
   } finally {
-    report.calls += report.recheck.asked - before.asked;
-    report.tokens += report.recheck.tokens - before.tokens;
+    report.calls += mine.asked;
+    report.tokens += mine.tokens;
+    for (const k of Object.keys(mine) as (keyof RecheckStats)[]) report.recheck[k] += mine[k];
   }
 }
 
 /** 一条主语的结论落库：只留 relate 追加并带运行 id，改状态的一律丢掉；判的时候主语或目标被归档了就留到下次。 */
-function commitBackfillSubject(store: WorkDeps["store"], item: RelateItem, vs: BatchVerdicts[number], model: string, run: string, report: BackfillReport): void {
+function commitBackfillSubject(store: WorkDeps["store"], fence: (tx: DatabaseSync) => void, item: RelateItem, vs: BatchVerdicts[number], model: string, run: string, report: BackfillReport): void {
   if (!vs) {
     report.errors++;
     report.problems.push(`[${item.prop.id.slice(0, 8)}] 模型的回复里没有这一条的结论`);
@@ -108,7 +126,7 @@ function commitBackfillSubject(store: WorkDeps["store"], item: RelateItem, vs: B
   }, modelRelatedAmong(p, item.neighbors, store.project().relations));
   // 只记关系：并入、证据、转正、归档这些改状态的追加一律丢掉
   const relates = appends.filter((a) => a.kind === "relate").map((a) => ({ ...a, body: { ...(a.body as RelateBody), run } }));
-  store.commit(relates, () => {});
+  store.commit(relates, fence);
   report.judged++;
   for (const a of relates) {
     const b = a.body as RelateBody;
@@ -118,7 +136,7 @@ function commitBackfillSubject(store: WorkDeps["store"], item: RelateItem, vs: B
 }
 
 export function emptyBackfillReport(): BackfillReport {
-  return { run: null, pending: 0, selected: 0, batches: 0, calls: 0, tokens: 0, judged: 0, outcomes: emptyOutcomes(), recheck: emptyRecheckStats(), errors: 0, problems: [], file: null, verdicts: [] };
+  return { run: null, pending: 0, selected: 0, batches: 0, calls: 0, tokens: 0, judged: 0, outcomes: emptyOutcomes(), recheck: emptyRecheckStats(), errors: 0, problems: [], file: null, verdicts: [], concurrency: 0, wallMs: 0 };
 }
 
 /** 项目名换项目 id；不给就是全库，库里没有这个名字就报错。 */
@@ -140,30 +158,29 @@ function planRelate(store: WorkDeps["store"], opts: BackfillOptions, projectId: 
   return { report, items };
 }
 
-/** 一批一批判并落库；每批写完存一次报告。某批模型失败就停下，已写的批保留，下次接着判。 */
-async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: string, items: RelateItem[], home: string, report: BackfillReport): Promise<void> {
+/** 同时发多批、按批次顺序提交；每批写完存一次报告。某批模型出错只记 errors，别的批照常，出错的留到下次；失租抛 LeaseLostError。 */
+async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: string, items: RelateItem[], opts: BackfillOptions, report: BackfillReport, startedAt: number): Promise<void> {
   const run = report.run!;
-  for (let i = 0; i < items.length; i += RELATE_BATCH) {
-    const batch = items.slice(i, i + RELATE_BATCH);
-    const judged = await judgeBackfillBatch(deps, chat, holder, batch, report);
-    if (!judged) {
-      if (report.judged) saveRunReport(home, run, report); // 停下的那批报错也记进报告；一条都没写就不留空报告
-      return;
-    }
-
-    const rechecked = await recheckBackfillBatch(deps, chat, holder, batch, judged.verdicts, report);
-    if (!rechecked) {
-      if (report.judged) saveRunReport(home, run, report);
-      return;
-    }
-
-    batch.forEach((item, k) => commitBackfillSubject(deps.store, item, rechecked[k], judged.model, run, report));
-    saveRunReport(home, run, report);
-  }
+  const batches: RelateItem[][] = [];
+  for (let i = 0; i < items.length; i += RELATE_BATCH) batches.push(items.slice(i, i + RELATE_BATCH));
+  const fence = (tx: DatabaseSync) => holdsLease(tx, holder, deps.now());
+  let sent = 0;
+  const next = () => {
+    const batch = batches[sent++];
+    if (!batch) return null;
+    return async () => ({ batch, answer: await askRelateBatch(deps, chat, holder, batch, report) });
+  };
+  await runOrdered(report.concurrency, next, ({ batch, answer }) => {
+    if (!answer) return;
+    batch.forEach((item, k) => commitBackfillSubject(deps.store, fence, item, answer.verdicts[k], answer.model, run, report));
+    report.wallMs = deps.now().getTime() - startedAt;
+    saveRunReport(opts.home, run, report);
+  });
 }
 
 export async function runRelateBackfill(deps: WorkDeps, opts: BackfillOptions): Promise<BackfillReport> {
   const { store } = deps;
+  const concurrency = resolveConcurrency(opts.concurrency);
   const projectId = resolveProjectId(store, opts.project);
   if (opts.dryRun) {
     const { report } = planRelate(store, opts, projectId);
@@ -185,7 +202,17 @@ export async function runRelateBackfill(deps: WorkDeps, opts: BackfillOptions): 
 
     report.run = newRunId("relate", deps.now());
     report.file = runFile(opts.home, report.run);
-    await judgeAllBatches(deps, chat, holder, items, opts.home, report);
+    report.concurrency = concurrency;
+    const startedAt = deps.now().getTime();
+    try {
+      await judgeAllBatches(deps, chat, holder, items, opts, report, startedAt);
+    } catch (e) {
+      if (!(e instanceof LeaseLostError)) throw e;
+      report.errors++;
+      report.problems.push(e.message);
+    }
+    report.wallMs = deps.now().getTime() - startedAt;
+    if (report.judged) saveRunReport(opts.home, report.run, report); // 出错或失租停下的也把已写的批和问题记进报告；一条都没写就不留空报告
     return report;
   } finally {
     intake.releaseLease(store.workDb, holder);
@@ -199,7 +226,7 @@ export function formatBackfill(r: BackfillReport, dryRun: boolean): string {
   if (!r.run) return "没有待判的条目。";
   const dist = Object.entries(r.outcomes).filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n}`).join("，");
   return [
-    `运行 ${r.run}：待判 ${r.pending} 条，这次处理 ${r.selected} 条，写下 ${r.judged} 条主语的结论（${dist || "无"}），模型调用 ${r.calls} 次，${r.tokens} token，出错 ${r.errors}`,
+    `运行 ${r.run}：待判 ${r.pending} 条，这次处理 ${r.selected} 条，写下 ${r.judged} 条主语的结论（${dist || "无"}），模型调用 ${r.calls} 次，${r.tokens} token，出错 ${r.errors}，并发 ${r.concurrency}，耗时 ${Math.round(r.wallMs / 1000)} 秒`,
     ...(r.recheck.asked ? [`关系复核（duplicate / supersedes 写前单对再问）: ${formatRecheck(r.recheck)}，其中复核调用失败 ${r.recheck.failed} 次，复核花 ${r.recheck.tokens} token（占总数 ${Math.round((r.recheck.tokens / r.tokens) * 100)}%）`] : []),
     ...(r.judged ? [`逐条结论：${r.file}`, `整次撤销：ab revert ${r.run}`] : ["本次没写任何事件，没有可撤销的运行。"]),
     ...r.problems.map((p) => `问题：${p}`),

@@ -46,11 +46,11 @@ export interface Keys {
 }
 
 /** 按配置连上审稿团。少于配置的成员可用时返回 missing，调用方不得写库。 */
-export function connectPanel(cfg: ReviewConfig, keys: Keys = { read: readKey }, cliRunner: Runner = spawnRunner): { panel: Judge[]; arbiter: Judge | null; missing: string[] } {
+export function connectPanel(cfg: ReviewConfig, keys: Keys = { read: readKey }, cliRunner: Runner = spawnRunner, memberConcurrency = MEMBER_CONCURRENCY): { panel: Judge[]; arbiter: Judge | null; missing: string[] } {
   const panel: Judge[] = [];
   const missing: string[] = [];
   const connect = (m: PanelMember): Judge | null => {
-    const gate = limit(MEMBER_CONCURRENCY);
+    const gate = limit(memberConcurrency);
     if (m.type === "cli") {
       // 用宿主自己的登录和额度，不读钥匙串；命令不存在等问题在调用时报，算这一票失败
       const chat = cliChat({ host: m.host!, model: m.model || undefined, effort: m.effort, bin: m.bin, timeoutMs: CLI_REVIEW_TIMEOUT_MS }, cliRunner);

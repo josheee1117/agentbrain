@@ -780,6 +780,68 @@ test("回填被接管租约：模型返回后旧进程一条 member 都不写，
   e.store.close();
 });
 
+/** 邮箱 5 条再加几条互不相干的已判关系条目：待判够多批，才看得出并发。 */
+async function relatedMany() {
+  const { e, chat } = await relatedFive();
+  const first = [...e.store.project().props.keys()][0];
+  for (let i = 0; i < 6; i++) e.judge(e.put(`额外${i}`), first, "unrelated");
+  assert.ok(themeTodo(e.store.project()).length > 2 * THEME_BATCH);
+  return { e, chat };
+}
+
+/** 记下同时在途的主题请求数；每次请求让出一次事件循环，让并发的批真的重叠（不 sleep）。 */
+function overlapping(chat: FakeChat): { chat: FakeChat; state: { peak: number } } {
+  const state = { peak: 0 };
+  let inflight = 0;
+  const wrapped = (async (msgs: ChatMessage[], o: Parameters<Chat>[1]) => {
+    const theme = msgs[0].content!.includes("主题");
+    if (theme) state.peak = Math.max(state.peak, ++inflight);
+    await new Promise<void>((r) => setImmediate(r));
+    try {
+      return await chat(msgs, o);
+    } finally {
+      if (theme) inflight--;
+    }
+  }) as FakeChat;
+  return { chat: Object.assign(wrapped, { relateCalls: 0, themeCalls: 0, themePrompts: [] }), state };
+}
+
+test("themes --backfill --concurrency 2：两批同时在途；报告记并发数、耗时和作废数；跑完没有待判", async () => {
+  const { e, chat } = await relatedMany();
+  const o = overlapping(chat);
+  const start = e.clock.t;
+  const r = await runThemeBackfill(e.deps(o.chat), { dryRun: false, concurrency: 2, home: homeOf(e) });
+  assert.equal(o.state.peak, 2, "两批同时在途");
+  assert.deepEqual([r.errors, r.concurrency, r.wallMs], [0, 2, e.clock.t - start]);
+  assert.ok(r.answered >= r.judged && r.invalidated >= 0 && r.invalidated <= r.answered, `${r.answered}/${r.invalidated}`);
+  const saved = JSON.parse(readFileSync(join(homeOf(e), "runs", `${r.run}.json`), "utf8"));
+  assert.deepEqual([saved.concurrency, saved.invalidated], [2, r.invalidated]);
+  const rest = await runThemeBackfill(e.deps(chat), { dryRun: false, home: homeOf(e) });
+  assert.deepEqual([rest.run, rest.pending], [null, 0], "作废的条目在本次里已经重判完，没有遗留");
+  assert.equal([...e.store.project().themes.values()].filter((t) => t.members.length === 1).length, 0, "没有单成员主题");
+  e.store.close();
+});
+
+test("themes --backfill 不给 --concurrency：默认并发 2（并发 4 实测作废超过 30%）", async () => {
+  const { e, chat } = await relatedMany();
+  const o = overlapping(chat);
+  const r = await runThemeBackfill(e.deps(o.chat), { dryRun: false, home: homeOf(e) });
+  assert.deepEqual([r.concurrency, o.state.peak], [2, 2]);
+  e.store.close();
+});
+
+test("themes --backfill --concurrency 2：两批在途时租约被接管，一条 member 都不写、不再发新请求", async () => {
+  const { e } = await relatedMany();
+  let other: string | null = null;
+  const chat = fakeChat(e.clock, { onTheme: { 1: () => { other = intake.acquireLease(e.store.workDb, new Date(e.clock.t + 11 * MIN)); } }, themeStepMs: 11 * MIN });
+  const r = await runThemeBackfill(e.deps(overlapping(chat).chat), { dryRun: false, concurrency: 2, home: homeOf(e) });
+  assert.ok(other, "另一持有者接管了租约");
+  assert.equal(chat.themeCalls, 2, "两批都已经发出，失租后没有第三批");
+  assert.equal(e.count("member"), 0);
+  assert.ok(r.errors > 0 && r.problems.some((p) => p.includes("接管")), r.problems.join("|"));
+  e.store.close();
+});
+
 test("回复缺字段：回填和后台都整题保留待判，不写孤立记号；新主题数量不设上限", async () => {
   const { e } = await relatedFive();
   for (const reply of [{ themes: [], reason: "缺 new_themes" }, { new_themes: [], reason: "缺 themes" }]) {

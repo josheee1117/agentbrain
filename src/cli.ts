@@ -45,6 +45,7 @@ import { opencodeId, opencodeSession } from "./opencode.ts";
 import { agyLocate, agySessionId } from "./agy.ts";
 import { applyActions, candidateInput, connectPanel, loadReport, planAll, runPanel, saveReport, undoRun, type RunReport } from "./curate.ts";
 import { REVIEWER_ENV } from "./clireviewer.ts";
+import { MAX_CONCURRENCY, resolveConcurrency } from "./ordered-pool.ts";
 import { addTopicMark, listTopicRuns, newTopicRun, saveTopicReport, topicChatFor, topicEnabled, TOPIC_IDLE_MS, topicReportDir, undoTopicRun } from "./topic.ts";
 import { configForHost, loadReviewConfig, QuotaExhausted, type CallStat } from "./review.ts";
 import { runSetup, STEPS, type Step } from "./setup.ts";
@@ -1476,15 +1477,26 @@ function cmdLifecycle(argv: string[]): void {
   }
 }
 
+/** --concurrency 的入口校验：1 到 MAX_CONCURRENCY 的整数；不给返回 undefined，由各命令用自己的默认值。 */
+function concurrencyFlag(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    return resolveConcurrency(/^\d+$/.test(raw) ? Number(raw) : NaN);
+  } catch {
+    return die(`--concurrency 必须是 1 到 ${MAX_CONCURRENCY} 的整数，收到: ${raw}`);
+  }
+}
+
 /** ab relate --backfill：存量关系回填（A3）。只记关系不改状态，写下的事件带运行 id，ab revert 整次撤销。 */
-async function cmdRelateBackfill(values: { project?: string; limit?: string; "dry-run"?: boolean; json?: boolean }): Promise<void> {
+async function cmdRelateBackfill(values: { project?: string; limit?: string; concurrency?: string; "dry-run"?: boolean; json?: boolean }): Promise<void> {
   const limit = values.limit === undefined ? undefined : Number(values.limit);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
+  const concurrency = concurrencyFlag(values.concurrency);
   const dryRun = values["dry-run"] === true;
   const store = open();
   try {
     // 租约在服务里放掉，放掉后补查持租约期间的唤醒；向量服务报错这类异常退出也走同一个出口
-    const report = await runRelateBackfill(workDeps(store, () => kickIfPending(store)), { project: values.project, limit, dryRun, home: home() });
+    const report = await runRelateBackfill(workDeps(store, () => kickIfPending(store)), { project: values.project, limit, concurrency, dryRun, home: home() });
     if (values.json) {
       const { verdicts, ...summary } = report;
       console.log(JSON.stringify(summary));
@@ -1499,10 +1511,10 @@ async function cmdRelateBackfill(values: { project?: string; limit?: string; "dr
   }
 }
 
-const SCENES_USAGE = "用法: ab scenes --backfill [--project <名>] [--kind rule|pitfall|note|decision] [--limit N] [--dry-run] [--json]";
+const SCENES_USAGE = "用法: ab scenes --backfill [--project <名>] [--kind rule|pitfall|note|decision] [--limit N] [--concurrency 1-8] [--dry-run] [--json]";
 
 /** ab scenes 的参数校验：非法输入在这里一次拒掉，之后相信合同。 */
-function parseScenesArgs(argv: string[]): { project?: string; kind?: PropKind; limit?: number; dryRun: boolean; json: boolean } {
+function parseScenesArgs(argv: string[]): { project?: string; kind?: PropKind; limit?: number; concurrency?: number; dryRun: boolean; json: boolean } {
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
@@ -1510,6 +1522,7 @@ function parseScenesArgs(argv: string[]): { project?: string; kind?: PropKind; l
       project: { type: "string" },
       kind: { type: "string" },
       limit: { type: "string" },
+      concurrency: { type: "string" },
       "dry-run": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
@@ -1520,7 +1533,7 @@ function parseScenesArgs(argv: string[]): { project?: string; kind?: PropKind; l
   if (values.kind !== undefined && !KINDS.includes(values.kind as PropKind)) die(`--kind 必须是 ${KINDS.join("|")}，收到: ${values.kind}`);
   const limit = values.limit === undefined ? undefined : Number(values.limit);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
-  return { project: values.project, kind: values.kind as PropKind | undefined, limit, dryRun: values["dry-run"] === true, json: values.json === true };
+  return { project: values.project, kind: values.kind as PropKind | undefined, limit, concurrency: concurrencyFlag(values.concurrency), dryRun: values["dry-run"] === true, json: values.json === true };
 }
 
 /** ab scenes --backfill：存量场景回填（S2）。用抽取模型判场景，每条结论（含空场景）写 tag 事件（带运行 id），ab revert 整次撤销。 */
@@ -1543,7 +1556,7 @@ async function cmdScenes(argv: string[]): Promise<void> {
   }
 }
 
-const THEMES_USAGE = "用法: ab themes --backfill [--project <名>] [--limit N] [--dry-run] [--json]";
+const THEMES_USAGE = "用法: ab themes --backfill [--project <名>] [--limit N] [--concurrency 1-8] [--dry-run] [--json]";
 
 /** ab themes --backfill：存量主题归属回填（B1）。给已判过关系的 active 条目判主题，member 事件带运行 id，ab revert 整次撤销。 */
 async function cmdThemes(argv: string[]): Promise<void> {
@@ -1553,6 +1566,7 @@ async function cmdThemes(argv: string[]): Promise<void> {
       backfill: { type: "boolean", default: false },
       project: { type: "string" },
       limit: { type: "string" },
+      concurrency: { type: "string" },
       "dry-run": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
@@ -1562,12 +1576,13 @@ async function cmdThemes(argv: string[]): Promise<void> {
   if (!values.backfill || positionals.length) die(THEMES_USAGE);
   const limit = values.limit === undefined ? undefined : Number(values.limit);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
+  const concurrency = concurrencyFlag(values.concurrency);
   const dryRun = values["dry-run"] === true;
   // 预演只算计划：读快照，不创建、不迁移真实库，也不初始化模型和向量依赖
   const handle = dryRun ? openReadOnlySnapshot(home(), "ab-themes-ro-") : null;
   const store = handle?.store ?? open();
   try {
-    const opts = { project: values.project, limit, dryRun, home: home() };
+    const opts = { project: values.project, limit, concurrency, dryRun, home: home() };
     const report = handle ? planThemeBackfill(store, opts) : await runThemeBackfill(workDeps(store, () => kickIfPending(store)), opts);
     if (values.json) {
       const { verdicts, ...summary } = report;
@@ -1677,6 +1692,7 @@ async function cmdRelate(argv: string[]): Promise<void> {
       backfill: { type: "boolean", default: false },
       project: { type: "string" },
       limit: { type: "string" },
+      concurrency: { type: "string" },
       "dry-run": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
@@ -2449,11 +2465,12 @@ const USAGE = `用法:
   ab lifecycle [--dry-run] [--json]   执行四档注入档位流转（红线/常驻/按需/草稿：印证/采纳自动转正、零引用衰减转按需、14天未使用抽取草稿归档）
   ab relate <id1> <id2> (--coexist | --refines) [--reason <说明>]
                                     显式解除误报冲突：--coexist 标记互补共存，--refines 标记 id1 补充细化 id2
-  ab relate --backfill [--project <名>] [--limit N] [--dry-run] [--json]
+  ab relate --backfill [--project <名>] [--limit N] [--concurrency 1-8] [--dry-run] [--json]
                                     存量关系回填：不看覆盖水位，只记关系、不改状态（duplicate 也不并入）；事件带运行 id，逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待判数与预计调用次数，不调模型
-  ab scenes --backfill [--project <名>] [--kind rule|pitfall|note|decision] [--limit N] [--dry-run] [--json]
+                                    --concurrency N：最多 N 批模型请求同时在途（默认 4，主题回填默认 2，上限 8），提交仍按批次顺序在租约内逐批写，结果和串行一致；runs/<run>.json 记并发数和耗时（scenes、themes 同）
+  ab scenes --backfill [--project <名>] [--kind rule|pitfall|note|decision] [--limit N] [--concurrency 1-8] [--dry-run] [--json]
                                     存量场景回填：抽取模型给 active、场景为空、非偏好的条目判场景，非空才写 tag 事件（带运行 id）；用户确认过的条目也加，报告单独计数；空场景也算判过，撤销前不重判；逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 不调模型
-  ab themes --backfill [--project <名>] [--limit N] [--dry-run] [--json]
+  ab themes --backfill [--project <名>] [--limit N] [--concurrency 1-8] [--dry-run] [--json]
                                     存量主题归属回填：给已判过关系的 active 条目判属于哪些主题（一条可属多个；没有讲同一件事的邻居就不入主题）；join / leave 事件带运行 id，逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待判数与预计调用次数，不调模型；有一批模型没判成退出码为 1
   ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json]
                                     存量主题的原句知识批量生成：给脏主题（没有知识、成员或成员内容变了）用成员原句生成要点（引用、适用条件、场景、冲突），不调模型；内容没变只写核对事件；derive 事件带运行 id，逐主题结果写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待处理主题数；有主题没过校验退出码为 1。后台排空自己维护新增主题的知识，存量主题（批量运行建立、从没有过知识）留给本命令
@@ -2485,10 +2502,11 @@ const USAGE = `用法:
   ab setup --notes [--dry-run] [--adopt]  安装/更新宿主指令文件里的 agentbrain 托管块（写前备份，先打印 diff）
   ab setup --remove-notes [--dry-run]     只删托管块
                                     上手向导：快模型、按宿主的审稿人（默认 Claude Haiku max）、主审稿配置、key 进钥匙串、接哪些宿主、连通测试；可重复运行
-  ab curate [--apply] [--host claude|codex|pi|opencode|agy] [--limit N] | ab curate --undo <run>
+  ab curate [--apply] [--host claude|codex|pi|opencode|agy] [--limit N] [--concurrency 1-8] | ab curate --undo <run>
                                     审稿（review.json：primary 一位主审 / panel 投票+仲裁；成员可以是 API，也可以是宿主命令行 claude -p / codex exec / pi -p）按《好记忆的标准》审已生效的未确认条目，给出归档建议
                                     只手动跑；自动抽取和 agent 自记的条目直接生效（未确认），不靠它转正
                                     默认 dry-run 只写报告（~/.agentbrain/curate/）；--apply 才写库，只动未确认条目，用户确认过的不动；--undo 整次撤销
+                                    --concurrency N：同时审 N 批、每家审稿人同时 N 个请求（上限 8；不给保持同时 2 批、每家 1 个）；--apply 的写入仍按批次顺序
                                     --host：只审该宿主会话抽出的未确认条目，用 review.json hostReviewers 里给它配的审稿人（用该宿主自己的额度）
   ab work [--session <host>:<id> [--redo]] [--sweep] [--drain] [--dry-run]
                                     处理已静置或已结束会话的新内容，自动沉淀为未确认记忆
@@ -2504,7 +2522,7 @@ const USAGE = `用法:
 async function cmdCurate(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
-    options: { apply: { type: "boolean", default: false }, host: { type: "string" }, limit: { type: "string" }, undo: { type: "string" } },
+    options: { apply: { type: "boolean", default: false }, host: { type: "string" }, limit: { type: "string" }, concurrency: { type: "string" }, undo: { type: "string" } },
     strict: true,
   });
   const root = home();
@@ -2528,6 +2546,7 @@ async function cmdCurate(argv: string[]): Promise<void> {
     ? { cfg: loaded, onlyHost: "opencode" as const }
     : configForHost(loaded, (values.host as "claude" | "codex" | "pi" | undefined) ?? null);
   const wantApply = values.apply;
+  const concurrency = concurrencyFlag(values.concurrency);
   const store = open();
   const run = `curate-${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`;
   try {
@@ -2540,7 +2559,8 @@ async function cmdCurate(argv: string[]): Promise<void> {
       console.log("没有未确认的有效条目，没有要审的。");
       return;
     }
-    const { panel, arbiter, missing } = connectPanel(cfg);
+    // 不给 --concurrency 保持原样（同时 2 批、每家同时 1 个请求）；给了就批数和每家同时在途的请求数都跟着走
+    const { panel, arbiter, missing } = connectPanel(cfg, undefined, undefined, concurrency);
     if (!arbiter || panel.length === 0) die(`审稿团连不上：${missing.join("；") || "仲裁不可用"}`);
     // panel 模式要 3 家都在；primary 模式要主审和配置里的参考成员都在（缺参考意见也不写库，避免悄悄退化）
     const full = missing.length === 0 && (cfg.mode === "primary" ? true : panel.length >= 3);
@@ -2549,7 +2569,7 @@ async function cmdCurate(argv: string[]): Promise<void> {
     const inputs = cands.map((p) => candidateInput(store, p, props, names));
     let results: Awaited<ReturnType<typeof runPanel>>;
     try {
-      results = await runPanel(inputs, panel, arbiter, cfg.batchSize, stats, 2, cfg.mode === "primary" ? cfg.primary : null);
+      results = await runPanel(inputs, panel, arbiter, cfg.batchSize, stats, concurrency ?? 2, cfg.mode === "primary" ? cfg.primary : null);
     } catch (e) {
       if (e instanceof QuotaExhausted) die(`审稿团停下了，什么都没写：${e.message}`);
       throw e;

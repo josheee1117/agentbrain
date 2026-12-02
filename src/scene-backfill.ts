@@ -12,8 +12,9 @@ import { isBatchRunId, SCENES, type PropKind, type Proposition, type Scene } fro
 import { failureDetail, parseJsonLoose, promptVersion, type ChatMessage } from "./llm.ts";
 import { resolveProjectId } from "./relate-backfill.ts";
 import { sanitize } from "./sanitize.ts";
+import { resolveConcurrency, runOrdered } from "./ordered-pool.ts";
 import { newRunId, runFile, saveRunReport } from "./runs.ts";
-import type { WorkDeps } from "./work.ts";
+import { LEASE_LOST_TEXT, LeaseLostError, holdsLease, type WorkDeps } from "./work.ts";
 
 export const SCENE_BATCH = 10;
 /** 详情正文进判定输入的字数：场景看标题和理由就够，正文只补语境。 */
@@ -41,6 +42,8 @@ export interface SceneBackfillOptions {
   /** 一次最多判多少条；不给就判完。 */
   limit?: number;
   dryRun: boolean;
+  /** 同时在途的模型请求数（1 到 8，默认 4）；提交仍按批次顺序。 */
+  concurrency?: number;
   /** 逐条结论报告写到 `<home>/runs/<run>.json`（只供抽查）。 */
   home: string;
 }
@@ -87,6 +90,9 @@ export interface SceneBackfillReport {
   busy?: boolean;
   file: string | null;
   verdicts: SceneVerdictLog[];
+  /** 本次的并发数和墙钟耗时（毫秒，按 deps.now 算）；迁移前后对比耗时用。 */
+  concurrency: number;
+  wallMs: number;
 }
 
 const kindMap = <T>(make: () => T): Record<PropKind, T> => ({ rule: make(), pitfall: make(), note: make(), decision: make() });
@@ -143,33 +149,42 @@ function parseScenes(raw: unknown, count: number): (Scene[] | null)[] {
 
 type BackfillChat = Extract<WorkDeps["chat"], { chat: unknown }>;
 
-/** 问模型并校验一批；失败记进报告并返回 null，调用方停下（已写的批保留，下次接着判）。续租放这里，一批一续。 */
+/** 问模型并校验一批；模型出错记进报告并返回 null，别的批照常。回来后验租：被接管抛 LeaseLostError，旧进程什么都不再写。 */
 async function judgeSceneBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: Proposition[], report: SceneBackfillReport): Promise<(Scene[] | null)[] | null> {
+  let scenes: (Scene[] | null)[] | null = null;
+  let failure: unknown = null;
   try {
     const r = await chat.chat(buildMessages(batch), { json: true });
     report.calls++;
     report.tokens += r.tokens;
     if (r.model) report.model = r.model;
     intake.spend(deps.store.workDb, deps.now(), 1, r.tokens);
-    return parseScenes(parseJsonLoose(r.message.content), batch.length);
+    scenes = parseScenes(parseJsonLoose(r.message.content), batch.length);
   } catch (e) {
-    report.errors++;
-    report.problems.push(`${batch.length} 条这一批没判（${batch.map((b) => b.id.slice(0, 8)).join("、")}）: ${failureDetail(e)}`);
-    return null;
-  } finally {
-    intake.renewLease(deps.store.workDb, holder, deps.now());
+    failure = e;
   }
+  // 失租优先于模型失败：旧进程的任何结论、任何后续写入都不再认
+  if (!intake.renewLease(deps.store.workDb, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
+  if (!scenes) {
+    report.errors++;
+    report.problems.push(`${batch.length} 条这一批没判（${batch.map((b) => b.id.slice(0, 8)).join("、")}）: ${failureDetail(failure)}`);
+  }
+  return scenes;
 }
 
 /** 一条结论落库并记进报告；空场景也写 tag 事件（`scenes: []`）记下判过。判的时候条目被归档、被打了场景或标成偏好就不覆盖、不记判过。 */
-function commitSceneVerdict(store: WorkDeps["store"], live: ReadonlyMap<string, Proposition>, p: Proposition, given: Scene[] | null, run: string, report: SceneBackfillReport): void {
+function commitSceneVerdict(store: WorkDeps["store"], fence: () => void, live: ReadonlyMap<string, Proposition>, p: Proposition, given: Scene[] | null, run: string, report: SceneBackfillReport): void {
   if (!given) {
     report.errors++;
     report.problems.push(`[${p.id.slice(0, 8)}] 模型的回复里没有这一条的场景`);
     return;
   }
   if (!eligible(live.get(p.id))) return;
-  const wrote = store.lifecycleIf("tag", p.id, null, { scenes: given, run }, (cur) => (eligible(cur) ? null : "条目在判的当中变了"));
+  // 事务里先验租再查条目：失租抛 LeaseLostError，整条回滚
+  const wrote = store.lifecycleIf("tag", p.id, null, { scenes: given, run }, (cur) => {
+    fence();
+    return eligible(cur) ? null : "条目在判的当中变了";
+  });
   if ("skipped" in wrote) return;
 
   const confirmed = p.confirmed && p.confirmed_by === "user";
@@ -191,7 +206,7 @@ function commitSceneVerdict(store: WorkDeps["store"], live: ReadonlyMap<string, 
 function emptySceneReport(): SceneBackfillReport {
   return {
     run: null, prompt_version: SCENE_PROMPT_VERSION, model: null, pending: 0, pendingByKind: kindMap(() => 0), selected: 0, batches: 0, calls: 0, tokens: 0,
-    judged: 0, tagged: 0, empty: 0, taggedConfirmed: 0, byKind: kindMap(emptyStats), errors: 0, problems: [], file: null, verdicts: [],
+    judged: 0, tagged: 0, empty: 0, taggedConfirmed: 0, byKind: kindMap(emptyStats), errors: 0, problems: [], file: null, verdicts: [], concurrency: 0, wallMs: 0,
   };
 }
 
@@ -207,25 +222,30 @@ function planScenes(store: WorkDeps["store"], opts: SceneBackfillOptions, projec
   return { report, items };
 }
 
-/** 一批一批判并落库；每批写完存一次报告。某批模型失败就停下，已写的批保留，下次接着判。 */
-async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: string, items: Proposition[], home: string, report: SceneBackfillReport): Promise<void> {
+/** 同时发多批、按批次顺序提交；每批写完存一次报告。某批模型出错只记 errors，别的批照常，出错的留到下次；失租抛 LeaseLostError。 */
+async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: string, items: Proposition[], opts: SceneBackfillOptions, report: SceneBackfillReport, startedAt: number): Promise<void> {
   const run = report.run!;
-  for (let i = 0; i < items.length; i += SCENE_BATCH) {
-    const batch = items.slice(i, i + SCENE_BATCH);
-    const scenes = await judgeSceneBatch(deps, chat, holder, batch, report);
-    if (!scenes) {
-      if (report.judged) saveRunReport(home, run, report); // 停下的那批报错也记进报告；一条都没写就不留空报告
-      return;
-    }
-
+  const batches: Proposition[][] = [];
+  for (let i = 0; i < items.length; i += SCENE_BATCH) batches.push(items.slice(i, i + SCENE_BATCH));
+  const fence = () => holdsLease(deps.store.workDb, holder, deps.now());
+  let sent = 0;
+  const next = () => {
+    const batch = batches[sent++];
+    if (!batch) return null;
+    return async () => ({ batch, scenes: await judgeSceneBatch(deps, chat, holder, batch, report) });
+  };
+  await runOrdered(report.concurrency, next, ({ batch, scenes }) => {
+    if (!scenes) return;
     const live = deps.store.project().props; // 一批一份投影；写 tag 时 lifecycleIf 在事务里再查一次
-    batch.forEach((p, k) => commitSceneVerdict(deps.store, live, p, scenes[k], run, report));
-    saveRunReport(home, run, report);
-  }
+    batch.forEach((p, k) => commitSceneVerdict(deps.store, fence, live, p, scenes[k], run, report));
+    report.wallMs = deps.now().getTime() - startedAt;
+    saveRunReport(opts.home, run, report);
+  });
 }
 
 export async function runSceneBackfill(deps: WorkDeps, opts: SceneBackfillOptions): Promise<SceneBackfillReport> {
   const { store } = deps;
+  const concurrency = resolveConcurrency(opts.concurrency);
   const projectId = resolveProjectId(store, opts.project);
   if (opts.dryRun) {
     const { report } = planScenes(store, opts, projectId);
@@ -246,7 +266,17 @@ export async function runSceneBackfill(deps: WorkDeps, opts: SceneBackfillOption
     report.run = newRunId("scenes", deps.now());
     report.file = runFile(opts.home, report.run);
     report.model = chat.model;
-    await judgeAllBatches(deps, chat, holder, items, opts.home, report);
+    report.concurrency = concurrency;
+    const startedAt = deps.now().getTime();
+    try {
+      await judgeAllBatches(deps, chat, holder, items, opts, report, startedAt);
+    } catch (e) {
+      if (!(e instanceof LeaseLostError)) throw e;
+      report.errors++;
+      report.problems.push(e.message);
+    }
+    report.wallMs = deps.now().getTime() - startedAt;
+    if (report.judged) saveRunReport(opts.home, report.run, report); // 出错或失租停下的也把已写的批和问题记进报告；一条都没写就不留空报告
     return report;
   } finally {
     intake.releaseLease(store.workDb, holder);
@@ -263,7 +293,7 @@ export function formatSceneBackfill(r: SceneBackfillReport, dryRun: boolean): st
     .map((k) => `${k} 判 ${r.byKind[k].judged}、给场景 ${r.byKind[k].tagged}（${SCENES.map((s) => `${s} ${r.byKind[k].scenes[s]}`).join(" ")}）`)
     .join("；");
   return [
-    `运行 ${r.run}：待判 ${r.pending} 条，这次处理 ${r.selected} 条，判了 ${r.judged} 条（写场景 ${r.tagged}，其中用户确认的 ${r.taggedConfirmed}；空场景 ${r.empty}），模型调用 ${r.calls} 次，${r.tokens} token，出错 ${r.errors}`,
+    `运行 ${r.run}：待判 ${r.pending} 条，这次处理 ${r.selected} 条，判了 ${r.judged} 条（写场景 ${r.tagged}，其中用户确认的 ${r.taggedConfirmed}；空场景 ${r.empty}），模型调用 ${r.calls} 次，${r.tokens} token，出错 ${r.errors}，并发 ${r.concurrency}，耗时 ${Math.round(r.wallMs / 1000)} 秒`,
     ...(kinds ? [`按种类：${kinds}`] : []),
     ...(r.judged ? [`逐条结论：${r.file}`, `整次撤销：ab revert ${r.run}`] : ["本次没写任何事件，没有可撤销的运行。"]),
     ...r.problems.map((p) => `问题：${p}`),
