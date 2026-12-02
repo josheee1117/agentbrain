@@ -13,7 +13,7 @@ import type { RememberBody } from "./l2.ts";
 import * as intake from "./intake.ts";
 import { runRelateBackfill } from "./relate-backfill.ts";
 import { runSceneBackfill } from "./scene-backfill.ts";
-import { DRAIN_MAX_MS, ensureRelateWatermark, kickWork, requestWork, runWork, runWorkDrain, workPending, type WorkDeps } from "./work.ts";
+import { ensureRelateWatermark, kickWork, requestWork, runWork, runWorkDrain, workPending, type WorkDeps } from "./work.ts";
 import { modelDuplicatesOfConfirmed, recallable } from "./visibility.ts";
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-recheck25-")));
@@ -211,6 +211,42 @@ test("重要 3：向量续租发现被接管：排空不推水位、不判，--s
   assert.deepEqual(e.events().slice(before.length), []);
   assert.equal(intake.meta(e.store.workDb, "work_done_seq"), null, "水位没推");
   assert.equal(intake.meta(e.store.workDb, "last_run"), null);
-  assert.ok(DRAIN_MAX_MS > 0);
+  e.store.close();
+});
+
+test("重要 3：向量请求报错且期间被接管：旧进程不写任何 L1、不写 last_run（失租优先于向量失败）", async () => {
+  const e = workEnv();
+  e.put("base");
+  ensureRelateWatermark(e.store);
+  e.put("n0");
+  requestWork(e.store);
+  const before = e.events();
+  let other: string | null = null;
+  const brokenTakeover: Embedder = Object.assign(async () => {
+    e.clock.t += 11 * MIN;
+    other ??= intake.acquireLease(e.store.workDb, new Date(e.clock.t));
+    throw new Error("HTTP 503");
+  }, { model: "fake-embed" });
+  const r = await runWorkDrain(e.deps(fakeChat(e.clock), { embedder: brokenTakeover }), { sweep: true, dryRun: false });
+  assert.ok(other, "另一持有者接管了租约");
+  assert.ok(r.problems.some((p) => p.includes("接管")), r.problems.join("|"));
+  assert.deepEqual(e.events().slice(before.length).map((x) => x.kind), [], "接管后旧进程不写任何事件");
+  assert.equal(intake.meta(e.store.workDb, "last_run"), null, "last_run 不能由旧进程更新");
+  assert.equal(intake.leaseHeld(e.store.workDb, new Date(e.clock.t)), true, "接管者的租约还在");
+  e.store.close();
+});
+
+test("重要 3 对照：仍持租时向量报错，只是这一轮不判，巡检照常写 last_run", async () => {
+  const e = workEnv();
+  e.put("base");
+  ensureRelateWatermark(e.store);
+  e.put("n0");
+  requestWork(e.store);
+  const broken: Embedder = Object.assign(async () => { throw new Error("HTTP 503"); }, { model: "fake-embed" });
+  const r = await runWorkDrain(e.deps(fakeChat(e.clock), { embedder: broken }), { sweep: true, dryRun: false });
+  assert.ok(r.problems.some((p) => p.includes("向量没更新")), r.problems.join("|"));
+  assert.ok(!r.problems.some((p) => p.includes("接管")), r.problems.join("|"));
+  assert.notEqual(intake.meta(e.store.workDb, "last_run"), null, "仍持租的巡检照常收尾");
+  assert.equal(intake.meta(e.store.workDb, "work_done_seq"), null, "向量没算完不推水位");
   e.store.close();
 });

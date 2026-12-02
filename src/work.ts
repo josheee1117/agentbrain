@@ -1382,14 +1382,19 @@ const LEASE_LOST_TEXT = "工作租约已被别的进程接管，这一轮停止�
 async function syncVectorsToEnd(deps: WorkDeps, embedder: Embedder, report: WorkReport, holder: string, deadline?: Date): Promise<"ready" | "capped" | "errored"> {
   for (;;) {
     let sync;
+    let failure: unknown = null;
     try {
       sync = await deps.store.syncVectors(embedder, embedder.model!);
     } catch (e) {
+      failure = e;
+    }
+    // 失租优先于向量失败：向量请求期间被接管，旧进程不能带着普通错误继续去做巡检维护
+    if (!intake.renewLease(deps.store.workDb, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
+    if (!sync) {
       report.relate.errors++;
-      problem(report, "关系判定", `向量没更新，这一轮没判: ${failureDetail(e)}`);
+      problem(report, "关系判定", `向量没更新，这一轮没判: ${failureDetail(failure)}`);
       return "errored";
     }
-    if (!intake.renewLease(deps.store.workDb, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
     if (sync.pending === 0) return "ready";
     if (sync.embedded === 0) {
       report.relate.errors++;
