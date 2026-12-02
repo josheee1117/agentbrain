@@ -244,11 +244,11 @@ test("关系判定演进（R2）：输入附带时间与触发条件，supersede
       },
       items,
     );
-    assert.equal(verdicts[0]?.outcome, "supersedes");
-    assert.equal(verdicts[1]?.outcome, "supersedes");
+    assert.equal(verdicts[0]?.[0].outcome, "supersedes");
+    assert.equal(verdicts[1]?.[0].outcome, "supersedes");
 
     for (const [i, v] of verdicts.entries()) {
-      const applied = applyVerdict(items[i].prop, v!.target, v!, "m-r2", { mode: "absorb-new", corroborate: () => null });
+      const applied = applyVerdict(items[i].prop, v![0].target, v![0], "m-r2", { mode: "absorb-new", corroborate: () => null });
       s.commit(applied.appends, () => {});
     }
 

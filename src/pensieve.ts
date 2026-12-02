@@ -9,7 +9,7 @@ import type { ImportRef, PropKind, Proposition, RememberBody } from "./l2.ts";
 import { checkBodyField } from "./l2.ts";
 import type { Store, Embedder } from "./store.ts";
 import { parseJsonLoose, type Chat } from "./llm.ts";
-import { applyVerdict, buildRelateMessages, parseRelate, type RelateItem } from "./relate.ts";
+import { applyVerdicts, buildRelateMessages, parseRelate, type RelateItem } from "./relate.ts";
 import { sanitize, hasSecret } from "./sanitize.ts";
 
 export const IMPORT_TEXT_MAX = 400;
@@ -342,20 +342,24 @@ async function relateImports(deps: ImportDeps, ids: string[], report: ImportRepo
       continue;
     }
     batch.forEach((b, k) => {
-      const v = verdicts[k];
-      if (!v) {
+      const vs = verdicts[k];
+      if (!vs) {
         report.relate.errors++;
         return;
       }
       const props = deps.store.project().props;
       const p = props.get(b.prop.id);
-      const t = v.target ? props.get(v.target.id) : null;
-      if (!p || p.state !== "active" || (v.target && t?.state !== "active")) return;
-      const { appends, merge, outcome } = applyVerdict(p, t ?? null, v, deps.chat!.model, { mode: "user-confirmed-wins" });
-      if (merge === "new-into-target") report.relate.mergedIntoExisting++;
-      else if (merge === "target-into-new") report.relate.mergedExisting++;
-      else if (outcome === "conflicts") report.relate.conflicts.push(`${p.id.slice(0, 8)}↔${t?.id.slice(0, 8)}`);
-      else if (outcome !== "duplicate") report.relate[outcome]++; // duplicate 必有目标（parseRelate 保证），走不到这里
+      if (!p || p.state !== "active") return;
+      const live = vs.filter((v) => !v.target || props.get(v.target.id)?.state === "active").map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null }));
+      if (!live.length) return;
+      const { appends, applied } = applyVerdicts(p, live, deps.chat!.model, { mode: "user-confirmed-wins" });
+      applied.forEach((a, i) => {
+        const t = live[i].target;
+        if (a.merge === "new-into-target") report.relate.mergedIntoExisting++;
+        else if (a.merge === "target-into-new") report.relate.mergedExisting++;
+        else if (a.outcome === "conflicts") report.relate.conflicts.push(`${p.id.slice(0, 8)}↔${t?.id.slice(0, 8)}`);
+        else if (a.outcome !== "duplicate") report.relate[a.outcome]++; // duplicate 必有目标（parseRelate 保证），走不到这里
+      });
       deps.store.commit(appends, () => {});
     });
   }

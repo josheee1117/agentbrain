@@ -13,7 +13,7 @@ import { join, resolve, sep } from "node:path";
 import { checkAlternatives, checkBodyField, checkRememberBody, pairKey, parseAnchor, relateInput, sameAlternatives, sameBody } from "./l2.ts";
 import { VEC_MIN_SIM, vectorTextOf, type Store, type Embedder, type PendingAppend } from "./store.ts";
 import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody, SourcePointer, TopicProvenance, VerifyBody } from "./l2.ts";
-import { applyVerdict, buildRelateMessages, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
+import { applyVerdicts, buildRelateMessages, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
 import { addHits, sanitize, secretKinds } from "./sanitize.ts";
 import { lexTokens } from "./lexical.ts";
@@ -1376,25 +1376,28 @@ async function relatePass(deps: WorkDeps, report: WorkReport, holder: string): P
       intake.renewLease(db, holder, deps.now());
     }
     for (let k = 0; k < batch.length; k++) {
-      const v = verdicts[k];
-      if (!v) {
+      const vs = verdicts[k];
+      if (!vs) {
         report.relate.errors++;
         problem(report, "关系判定", `[${batch[k].prop.id.slice(0, 8)}] 模型的回复里没有这一条的结论`);
         continue;
       }
-      // 同一批里前面的结论可能已经归档了本条或目标：以当前投影为准，目标不在了就留到下次
+      // 同一批里前面的结论可能已经归档了本条或目标：以当前投影为准，目标不在了的那条留到下次
       const props = deps.store.project().props;
       const p = props.get(batch[k].prop.id);
-      const target = v.target ? props.get(v.target.id) : null;
-      // 已确认的条目也判，但模型的建议到不了它：applyVerdict 和 fold 保证只记关系、不归档不替代（§9.4.5 2026-12-01 修订）
-      if (!p || p.state !== "active" || (v.target && target?.state !== "active")) continue;
-      const { appends, corroborated, outcome } = applyVerdict(p, target ?? null, v, model, {
+      if (!p || p.state !== "active") continue;
+      const live = vs.filter((v) => !v.target || props.get(v.target.id)?.state === "active");
+      if (!live.length) continue;
+      // 已确认的条目也判，但模型的建议到不了它：applyVerdicts 和 fold 保证只记关系、不归档不替代（§9.4.5 2026-12-01 修订）
+      const { appends, applied } = applyVerdicts(p, live.map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null })), model, {
         mode: "absorb-new",
         corroborate: (np, t, basis) => corroborationConfirm(t, { source: np.source, basis, evidence: np.evidence }),
       });
-      if (corroborated) report.relate.corroborated++;
       deps.store.commit(appends, () => {});
-      report.relate[outcome]++;
+      for (const a of applied) {
+        if (a.corroborated) report.relate.corroborated++;
+        report.relate[a.outcome]++;
+      }
     }
   }
 }

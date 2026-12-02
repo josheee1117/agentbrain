@@ -1567,6 +1567,7 @@ Unreconciled 的解除必须由 Human 明确确认“无需替代”或“与哪
 
 - **覆盖**：第 2 层不再只判"未确认、未判过的抽取条目"（原 `src/work.ts` relateTodo 过滤）。新增条目和 `fp` 变了的条目都要判，候选取同范围全部有效条目（向量、字面、同锚点、同主题成员），不限来源和确认状态；不然新依据挂不进旧关系，上层知识不会更新。
 - **多目标**：一条可判出多个关系目标，投影按"两条一对"保存（方向、类型、判定来源、判定会话），取代单值 `Proposition.related`；`ab get` 的关系列表、`links.ts` 读多目标。
+  - **A2b 落地写法**：提示词每题返回 `relations` 数组（`{relation, target, reason}`，同一 target 只一条；无关返回一条 `unrelated`，拿不准一条 `unsure`），输出 `{"results":[{"id","relations":[…]}]}`。`parseRelate` 每题返回结论数组：逐条做确定性校验，同 target 只留第一条，有带 target 的结论就丢掉 `unrelated` / `unsure`，整题没有合法结论按"没判"；旧单值格式（题上直接 `relation` / `target`）当一条结论读。落地走 `applyVerdicts`：每个目标各写一条带 `input` 的 relate 事件，全部 relate 写完后再做一次合并；多个目标都是可合并 duplicate 时只并进第一个，其余只记关系。`report.relate` 按结论条数计。
 - **模型建议与用户确认分开**：模型判定只写关系建议。关系两端有用户确认的条目时，`duplicate` / `supersedes` 不自动归档或替代它（原 `relate.ts` 判重即归档本条的路径对已确认条目关闭），只标"疑似重复"或"待确认纠正"进 `ab inbox`；两端都未确认时保留现有自动处理。
 - **会话血缘**：每个关系判定事件记下作出判定的会话，供清除反查（§5.7"清除"）。
 
@@ -3301,6 +3302,7 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 ## 21. 修订记录
 
 - 2026-12-01 用户定稿知识层（pm 需求 `agentbrain/2026-12-01-knowledge-layer`，方案第 3 版经 gpt-6.2-astra 两轮反方评审）。§5.1 改为 L1 证据 / L2 条目 / L3 知识，原"运行索引层 L3"改名检索索引；新增 §5.7 知识层：条目指纹 `fp` 代替 `seq` 作版本、多目标关系、主题与成员事件、确定性标脏、原句优先的 `derive` 知识版本、条件覆盖与忠实度校验、早停与比较后发布、自动生效加变更通知与回退、清除按关系与成员判定反查、search 先列知识、brief 逐要点判资格。§9.4.5 关系判定扩到新增和变更条目、不限来源，模型建议与用户确认分开，已确认条目不被自动归档或替代。§10.3 交付层改名注入档位。§11.10.2 场景标签扩到全部种类。§16 TencentDB 内容抽象层改为派生知识层吸收。A1 已实现（条目指纹 `fp`、关系判定输入指纹 `relateInput` 与 `Proposition.judged`、投影输出全部关系对 `Projection.relations`、删掉 `Proposition.related`）。S1 已实现（场景标签对四种 kind 开放：抽取提示词与解析、`ab work` 入库、`ab synthesize`、`ab remember --scene`、`ab tag --scene`、`ab search --scene [--kind]`；brief 场景段改收规则和坑并改名「场景规则与坑（<场景>）：」，无场景时索引行改名「场景条目：」并按全部种类计数；§10.3 档位名 L0–L3 在代码与输出里改成红线 / 常驻 / 按需 / 草稿。存量未回填，归数据线 M1）；A2 已实现（第 2 层关系判定扩到全部来源和确认状态，覆盖水位 `relate_watermark_seq` 挡住存量，模型判定不归档、不替代已确认条目也不覆盖用户 `ab relate` 的裁决，`Relation.source` 加 `"user"`、`Proposition.supersedes_by_relate`，收件箱新增疑似重复和建议替代；存量判定归数据线 M2 / A3）；其余未写代码。
+- 2026-12-02 A2b 已实现：关系判定第 2 层一题多目标（`relations` 数组、`parseRelate` 返回每题结论数组并兼容旧单值格式、`applyVerdicts` 每目标一条 relate 且只做一次合并），提示词版本 `d3b986c0e00e` → `06bb263e0114`；写法见 §9.4.5 修订段"多目标"。
 - 2026-11-30 AGY 和 Pi 保留调用方的非系统目录顺序，只将四个系统默认目录移到末尾。这样既能避开 ApacheBench，也不会让 Homebrew 抢在用户原有的 Python 等工具前面。
 
 - 2026-11-30 AGY 和 Pi 的钩子路径优先搜索本地安装目录，避免 macOS 把 `ab` 解析为 ApacheBench。检测到 `~/.local/bin/ab` 时，Pi 扩展加载时也更新 Pi 进程的 `PATH`，让内置 bash 工具从 GUI 启动后仍能找到 agentbrain 和 Homebrew Node。

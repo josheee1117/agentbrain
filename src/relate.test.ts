@@ -37,7 +37,7 @@ test("校验：越界编号、缺 target、未知关系、重复题号都作废�
     { id: "q1", relation: "refines", target: "m2", reason: "更具体" },
     { id: "q2", relation: "unrelated", target: "m1" },
   ] }, items);
-  assert.deepEqual(v.map((x) => x && [x.outcome, x.target?.id ?? null]), [["refines", "o2"], ["unrelated", null]]);
+  assert.deepEqual(v.map((x) => x && x.map((y) => [y.outcome, y.target?.id ?? null])), [[["refines", "o2"]], [["unrelated", null]]]);
   assert.deepEqual(parseRelate({ results: [{ id: "q1", relation: "conflicts", target: null }, { id: "q2", relation: "maybe" }] }, items), [null, null]);
   assert.deepEqual(parseRelate("x", items), [null, null]);
 });
