@@ -1443,8 +1443,10 @@ async function cmdRelateBackfill(values: { project?: string; limit?: string; "dr
   }
 }
 
-/** ab scenes --backfill：存量场景回填（S2）。用抽取模型判场景，结果非空才写 tag 事件（带运行 id），ab revert 整次撤销。 */
-async function cmdScenes(argv: string[]): Promise<void> {
+const SCENES_USAGE = "用法: ab scenes --backfill [--project <名>] [--kind rule|pitfall|note|decision] [--limit N] [--dry-run] [--json]";
+
+/** ab scenes 的参数校验：非法输入在这里一次拒掉，之后相信合同。 */
+function parseScenesArgs(argv: string[]): { project?: string; kind?: PropKind; limit?: number; dryRun: boolean; json: boolean } {
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
@@ -1458,19 +1460,24 @@ async function cmdScenes(argv: string[]): Promise<void> {
     strict: true,
     allowPositionals: true,
   });
-  if (!values.backfill || positionals.length) die("用法: ab scenes --backfill [--project <名>] [--kind rule|pitfall|note|decision] [--limit N] [--dry-run] [--json]");
+  if (!values.backfill || positionals.length) die(SCENES_USAGE);
   if (values.kind !== undefined && !KINDS.includes(values.kind as PropKind)) die(`--kind 必须是 ${KINDS.join("|")}，收到: ${values.kind}`);
   const limit = values.limit === undefined ? undefined : Number(values.limit);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
-  const dryRun = values["dry-run"] === true;
+  return { project: values.project, kind: values.kind as PropKind | undefined, limit, dryRun: values["dry-run"] === true, json: values.json === true };
+}
+
+/** ab scenes --backfill：存量场景回填（S2）。用抽取模型判场景，每条结论（含空场景）写 tag 事件（带运行 id），ab revert 整次撤销。 */
+async function cmdScenes(argv: string[]): Promise<void> {
+  const { json, ...opts } = parseScenesArgs(argv);
   const store = open();
   try {
-    const report = await runSceneBackfill(workDeps(store), { project: values.project, kind: values.kind as PropKind | undefined, limit, dryRun, home: home() });
-    if (values.json) {
+    const report = await runSceneBackfill(workDeps(store), { ...opts, home: home() });
+    if (json) {
       const { verdicts, ...summary } = report;
       console.log(JSON.stringify(summary));
     } else {
-      console.log(formatSceneBackfill(report, dryRun));
+      console.log(formatSceneBackfill(report, opts.dryRun));
     }
     if (report.busy || report.errors > 0) process.exitCode = 1; // 驱动脚本靠退出码判断有没有批没判成
   } catch (e) {

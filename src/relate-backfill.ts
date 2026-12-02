@@ -4,14 +4,11 @@
  * 区别有三：不看覆盖水位；只记关系、不改状态（duplicate 也只写 relate，不并入、不归档、不转正），所以撤销是精确的；
  * 每条 relate 事件带运行 id，`ab revert <run>` 整次撤销。
  */
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-
 import * as intake from "./intake.ts";
 import { failureDetail, parseJsonLoose } from "./llm.ts";
 import type { RelateBody } from "./l2.ts";
 import { applyVerdicts, buildRelateMessages, modelRelatedAmong, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
-import { newRunId } from "./runs.ts";
+import { newRunId, runFile, saveRunReport } from "./runs.ts";
 import { RELATE_BATCH, relateTodo, type WorkDeps } from "./work.ts";
 
 export interface BackfillOptions {
@@ -52,15 +49,6 @@ export interface BackfillReport {
 }
 
 const emptyOutcomes = (): Record<RelateOutcome, number> => ({ duplicate: 0, refines: 0, supersedes: 0, conflicts: 0, unrelated: 0, unsure: 0 });
-
-export function runFile(home: string, run: string): string {
-  return join(home, "runs", `${run}.json`);
-}
-
-function saveRun(home: string, report: BackfillReport): void {
-  mkdirSync(join(home, "runs"), { recursive: true });
-  writeFileSync(runFile(home, report.run!), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
-}
 
 type BackfillChat = Extract<WorkDeps["chat"], { chat: unknown }>;
 type BatchVerdicts = ReturnType<typeof parseRelate>;
@@ -111,48 +99,72 @@ function commitBackfillSubject(store: WorkDeps["store"], item: RelateItem, vs: B
   }
 }
 
+export function emptyBackfillReport(): BackfillReport {
+  return { run: null, pending: 0, selected: 0, batches: 0, calls: 0, tokens: 0, judged: 0, outcomes: emptyOutcomes(), errors: 0, problems: [], file: null, verdicts: [] };
+}
+
+/** 项目名换项目 id；不给就是全库，库里没有这个名字就报错。 */
+export function resolveProjectId(store: WorkDeps["store"], name: string | undefined): string | undefined {
+  if (name === undefined) return undefined;
+  const found = store.listProjects().find((p) => p.name === name);
+  if (!found) throw new Error(`库里没有项目 ${name}`);
+  return found.id;
+}
+
+/** 算待判和这次要处理的主语；不调模型、不写库。 */
+function planRelate(store: WorkDeps["store"], opts: BackfillOptions, projectId: string | undefined): { report: BackfillReport; items: RelateItem[] } {
+  const todo = relateTodo(store, { projectId });
+  const items = opts.limit === undefined ? todo : todo.slice(0, opts.limit);
+  const report = emptyBackfillReport();
+  report.pending = todo.length;
+  report.selected = items.length;
+  report.batches = Math.ceil(items.length / RELATE_BATCH);
+  return { report, items };
+}
+
+/** 一批一批判并落库；每批写完存一次报告。某批模型失败就停下，已写的批保留，下次接着判。 */
+async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: string, items: RelateItem[], home: string, report: BackfillReport): Promise<void> {
+  const run = report.run!;
+  for (let i = 0; i < items.length; i += RELATE_BATCH) {
+    const batch = items.slice(i, i + RELATE_BATCH);
+    const judged = await judgeBackfillBatch(deps, chat, holder, batch, report);
+    if (!judged) {
+      if (report.judged) saveRunReport(home, run, report); // 停下的那批报错也记进报告；一条都没写就不留空报告
+      return;
+    }
+
+    batch.forEach((item, k) => commitBackfillSubject(deps.store, item, judged.verdicts[k], judged.model, run, report));
+    saveRunReport(home, run, report);
+  }
+}
+
 export async function runRelateBackfill(deps: WorkDeps, opts: BackfillOptions): Promise<BackfillReport> {
   const { store } = deps;
-  const report: BackfillReport = { run: null, pending: 0, selected: 0, batches: 0, calls: 0, tokens: 0, judged: 0, outcomes: emptyOutcomes(), errors: 0, problems: [], file: null, verdicts: [] };
-  const projectId = opts.project === undefined ? undefined : store.listProjects().find((p) => p.name === opts.project)?.id;
-  if (opts.project !== undefined && projectId === undefined) throw new Error(`库里没有项目 ${opts.project}`);
+  const projectId = resolveProjectId(store, opts.project);
+  if (opts.dryRun) {
+    const { report } = planRelate(store, opts, projectId);
+    report.calls = report.batches;
+    return report;
+  }
 
   // 先拿租约再算待判：和后台 ab work 互斥，避免同时判同一批
-  const holder = opts.dryRun ? "dry-run" : intake.acquireLease(store.workDb, deps.now());
-  if (!holder) return { ...report, busy: true };
+  const holder = intake.acquireLease(store.workDb, deps.now());
+  if (!holder) return { ...emptyBackfillReport(), busy: true };
   try {
     const chat = deps.chat;
-    if (!opts.dryRun) {
-      if ("error" in chat) throw new Error(`模型不可用：${chat.message}`);
-      if (!deps.embedder) throw new Error("向量服务不可用，没法找近邻");
-      await store.syncVectors(deps.embedder, deps.embedder.model!);
-    }
-    const todo = relateTodo(store, { projectId });
-    const items = opts.limit === undefined ? todo : todo.slice(0, opts.limit);
-    report.pending = todo.length;
-    report.selected = items.length;
-    report.batches = Math.ceil(items.length / RELATE_BATCH);
-    if (opts.dryRun) {
-      report.calls = report.batches;
-      return report;
-    }
-    if (!items.length || "error" in chat) return report;
+    if ("error" in chat) throw new Error(`模型不可用：${chat.message}`);
+    if (!deps.embedder) throw new Error("向量服务不可用，没法找近邻");
+    await store.syncVectors(deps.embedder, deps.embedder.model!);
 
-    const run = newRunId("relate", deps.now());
-    report.run = run;
-    report.file = runFile(opts.home, run);
-    for (let i = 0; i < items.length; i += RELATE_BATCH) {
-      const batch = items.slice(i, i + RELATE_BATCH);
-      const judged = await judgeBackfillBatch(deps, chat, holder, batch, report);
-      if (!judged) break;
+    const { report, items } = planRelate(store, opts, projectId);
+    if (!items.length) return report;
 
-      batch.forEach((item, k) => commitBackfillSubject(store, item, judged.verdicts[k], judged.model, run, report));
-      saveRun(opts.home, report);
-    }
-    saveRun(opts.home, report);
+    report.run = newRunId("relate", deps.now());
+    report.file = runFile(opts.home, report.run);
+    await judgeAllBatches(deps, chat, holder, items, opts.home, report);
     return report;
   } finally {
-    if (!opts.dryRun) intake.releaseLease(store.workDb, holder);
+    intake.releaseLease(store.workDb, holder);
   }
 }
 
@@ -163,8 +175,7 @@ export function formatBackfill(r: BackfillReport, dryRun: boolean): string {
   const dist = Object.entries(r.outcomes).filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n}`).join("，");
   return [
     `运行 ${r.run}：待判 ${r.pending} 条，这次处理 ${r.selected} 条，写下 ${r.judged} 条主语的结论（${dist || "无"}），模型调用 ${r.calls} 次，${r.tokens} token，出错 ${r.errors}`,
-    `逐条结论：${r.file}`,
-    `整次撤销：ab revert ${r.run}`,
+    ...(r.judged ? [`逐条结论：${r.file}`, `整次撤销：ab revert ${r.run}`] : ["本次没写任何事件，没有可撤销的运行。"]),
     ...r.problems.map((p) => `问题：${p}`),
   ].join("\n");
 }

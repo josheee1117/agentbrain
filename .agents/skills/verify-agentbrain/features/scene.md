@@ -24,6 +24,7 @@
 - `env AB_HOME="$AB_HOME" ... node src/cli.ts remember --confirmed --kind decision --scene test ...` + `brief --scene test`（决定不进 brief）
 - `env AB_HOME="$AB_HOME" ... node src/cli.ts search --scene code`、`search --scene test --kind pitfall`
 - `env AB_HOME="$AB_HOME" ... node src/cli.ts scenes --backfill --dry-run --json`（S2：只报待判数，零写库、不建 `runs/`）；`scenes` 不带 `--backfill` 退出 1。真实模型回填不在隔离环境跑，用正式库副本的 `AB_HOME`（见 `src/scene-backfill.test.ts` 的假模型单测与设计 §11.10.2）
+- 修复 22（`src/fix-s2-review.test.ts`，随 `npm test` 跑）：空场景条目也写 `tag { scenes: [], run }`；待判只认库里未撤销的 `scenes-*` 运行写的 tag 事件，`ab backup` → 回填 → `ab restore`、删 `runs/`、报告截断都不影响待判数；全空场景运行 `ab revert` 撤得掉。真实 CLI 复现用正式库副本加本地假模型服务：`--dry-run` 待判数 → `backup` → 回填 → `restore` → `--dry-run`，数字必须回到回填前。
 - Proof: 四场景合法校验（未知值报 `必须是 design|code|test|review`，未知 `--kind` 退出 1）；`≤8` 条专属性优先截断与触发器；`--on-demand` 不进 `brief` 但进 `search`；坑和规则同段、决定和事实只进索引行与 `search`；`ab relate --coexist|--refines` 消除冲突对；`inbox --noise` 零写库
 
 ## Gotchas

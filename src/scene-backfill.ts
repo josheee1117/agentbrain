@@ -1,21 +1,18 @@
 /**
  * 场景回填（`ab scenes --backfill`，知识层 S2，设计 §11.10.2 2026-12-02 补充）：
- * 数据线 M1 用它给存量条目判一次场景。用 ab 自己配置的抽取模型批量判，结果非空才写 tag 事件（只带 scenes 和 run），
- * 所以 `ab revert <run>` 整次撤销，场景回到空。不改正文、确认状态和其他标签。
+ * 数据线 M1 用它给存量条目判一次场景。用 ab 自己配置的抽取模型批量判，每条结论都写一条 tag 事件（只带 scenes 和 run，
+ * 模型给空场景就是 `scenes: []`），所以 `ab revert <run>` 整次撤销，场景回到空。不改正文、确认状态和其他标签。
  *
- * "判过"的记法：每次真跑把逐条结论写进 `<AB_HOME>/runs/<run>.json`。待判要排除"被未撤销的 scenes 运行判过"的条目，
- * 空场景也算判过（否则每次重跑都会再判）；运行被 `ab revert` 撤销后，它判过的条目全部回到待判。
- * 只给出空场景的运行不写事件，`ab revert` 撤不了它（库里没有这个运行 id）；想让这些条目重判，删掉对应的 runs 文件。
+ * "判过"只认库里的事件：待判要排除"有未撤销的 scenes 运行写过 tag 事件"的条目。运行被 `ab revert` 撤销后，
+ * 它判过的条目（含空场景）全部回到待判；`ab backup`/`ab restore`、清除会话和 runs 目录丢失都和库一致。
+ * `<AB_HOME>/runs/<run>.json` 只是抽查报告，不参与判断。
  */
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-
 import * as intake from "./intake.ts";
-import { SCENES, type PropKind, type Proposition, type Scene } from "./l2.ts";
+import { isBatchRunId, SCENES, type PropKind, type Proposition, type Scene } from "./l2.ts";
 import { failureDetail, parseJsonLoose, promptVersion, type ChatMessage } from "./llm.ts";
-import { runFile } from "./relate-backfill.ts";
+import { resolveProjectId } from "./relate-backfill.ts";
 import { sanitize } from "./sanitize.ts";
-import { listRuns, newRunId } from "./runs.ts";
+import { newRunId, runFile, saveRunReport } from "./runs.ts";
 import type { WorkDeps } from "./work.ts";
 
 export const SCENE_BATCH = 10;
@@ -44,7 +41,7 @@ export interface SceneBackfillOptions {
   /** 一次最多判多少条；不给就判完。 */
   limit?: number;
   dryRun: boolean;
-  /** 逐条结论文件写到 `<home>/runs/<run>.json`。 */
+  /** 逐条结论报告写到 `<home>/runs/<run>.json`（只供抽查）。 */
   home: string;
 }
 
@@ -76,11 +73,11 @@ export interface SceneBackfillReport {
   /** dry-run 是预计的模型调用次数；真跑是实际次数 */
   calls: number;
   tokens: number;
-  /** 已写下结论的条数（含空场景） */
+  /** 已写下结论（tag 事件）的条数，含空场景 */
   judged: number;
-  /** 写了 tag 事件的条数 */
+  /** 给了非空场景的条数 */
   tagged: number;
-  /** 模型给了空场景、没写事件的条数 */
+  /** 模型给了空场景的条数（也写了 `scenes: []` 的 tag 事件，记下"判过"） */
   empty: number;
   /** tagged 里用户确认过的条数 */
   taggedConfirmed: number;
@@ -95,41 +92,22 @@ export interface SceneBackfillReport {
 const kindMap = <T>(make: () => T): Record<PropKind, T> => ({ rule: make(), pitfall: make(), note: make(), decision: make() });
 const emptyStats = (): KindStats => ({ judged: 0, tagged: 0, empty: 0, scenes: { design: 0, code: 0, test: 0, review: 0 } });
 
-function saveRun(home: string, report: SceneBackfillReport): void {
-  mkdirSync(join(home, "runs"), { recursive: true });
-  writeFileSync(runFile(home, report.run!), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
-}
-
-/** 被未撤销的场景回填运行判过的条目（含空场景）。 */
-function judgedEntries(store: WorkDeps["store"], home: string): Set<string> {
-  const dir = join(home, "runs");
-  let files: string[];
-  try {
-    files = readdirSync(dir).filter((f) => /^scenes-.*\.json$/.test(f));
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return new Set();
-    throw e;
-  }
-  const reverted = new Set(listRuns(store).filter((r) => r.reverted).map((r) => r.run));
-  const judged = new Set<string>();
-  for (const f of files) {
-    if (reverted.has(f.slice(0, -".json".length))) continue;
-    let verdicts: { entry: string }[];
-    try {
-      verdicts = (JSON.parse(readFileSync(join(dir, f), "utf8")) as { verdicts: { entry: string }[] }).verdicts;
-    } catch (e) {
-      throw new Error(`读不了回填运行文件 ${join(dir, f)}：${failureDetail(e)}`);
-    }
-    for (const v of verdicts) judged.add(v.entry);
-  }
-  return judged;
+/** 被未撤销的场景回填运行判过的条目（含空场景）：直接查库里带运行 id 的 tag 事件；已撤销的运行、已清除（body 为 null）的事件不算。 */
+function judgedEntries(store: WorkDeps["store"]): Set<string> {
+  const reverted = new Set(
+    (store.workDb.prepare("SELECT json_extract(body,'$.run') AS run FROM events WHERE kind='revert' AND body IS NOT NULL AND ephemeral=0").all() as { run: string }[]).map((r) => r.run),
+  );
+  const rows = store.workDb
+    .prepare("SELECT target_id, json_extract(body,'$.run') AS run FROM events WHERE kind='tag' AND body IS NOT NULL AND ephemeral=0 AND json_type(body,'$.run')='text'")
+    .all() as { target_id: string; run: string }[];
+  return new Set(rows.filter((r) => r.run.startsWith("scenes-") && isBatchRunId(r.run) && !reverted.has(r.run)).map((r) => r.target_id));
 }
 
 /** 值得判的条目：active、场景为空、不是偏好（偏好和场景互斥）。 */
 const eligible = (p: Proposition | undefined): p is Proposition => !!p && p.state === "active" && p.scenes.length === 0 && !p.guidance;
 
-function todo(store: WorkDeps["store"], home: string, projectId: string | undefined, kind: PropKind | undefined): Proposition[] {
-  const judged = judgedEntries(store, home);
+function todo(store: WorkDeps["store"], projectId: string | undefined, kind: PropKind | undefined): Proposition[] {
+  const judged = judgedEntries(store);
   return [...store.project().props.values()]
     .filter((p) => eligible(p) && (projectId === undefined || p.project_id === projectId) && (kind === undefined || p.kind === kind) && !judged.has(p.id))
     .sort((a, b) => a.seq - b.seq);
@@ -183,7 +161,7 @@ async function judgeSceneBatch(deps: WorkDeps, chat: BackfillChat, holder: strin
   }
 }
 
-/** 一条结论落库并记进报告；非空才写 tag 事件。判的时候条目被归档、被打了场景或标成偏好就不覆盖、不记判过。 */
+/** 一条结论落库并记进报告；空场景也写 tag 事件（`scenes: []`）记下判过。判的时候条目被归档、被打了场景或标成偏好就不覆盖、不记判过。 */
 function commitSceneVerdict(store: WorkDeps["store"], live: ReadonlyMap<string, Proposition>, p: Proposition, given: Scene[] | null, run: string, report: SceneBackfillReport): void {
   if (!given) {
     report.errors++;
@@ -191,10 +169,9 @@ function commitSceneVerdict(store: WorkDeps["store"], live: ReadonlyMap<string, 
     return;
   }
   if (!eligible(live.get(p.id))) return;
-  if (given.length) {
-    const wrote = store.lifecycleIf("tag", p.id, null, { scenes: given, run }, (cur) => (eligible(cur) ? null : "条目在判的当中变了"));
-    if ("skipped" in wrote) return;
-  }
+  const wrote = store.lifecycleIf("tag", p.id, null, { scenes: given, run }, (cur) => (eligible(cur) ? null : "条目在判的当中变了"));
+  if ("skipped" in wrote) return;
+
   const confirmed = p.confirmed && p.confirmed_by === "user";
   const stats = report.byKind[p.kind];
   report.judged++;
@@ -211,51 +188,68 @@ function commitSceneVerdict(store: WorkDeps["store"], live: ReadonlyMap<string, 
   report.verdicts.push({ entry: p.id, kind: p.kind, scenes: given, confirmed });
 }
 
-export async function runSceneBackfill(deps: WorkDeps, opts: SceneBackfillOptions): Promise<SceneBackfillReport> {
-  const { store } = deps;
-  const report: SceneBackfillReport = {
+function emptySceneReport(): SceneBackfillReport {
+  return {
     run: null, prompt_version: SCENE_PROMPT_VERSION, model: null, pending: 0, pendingByKind: kindMap(() => 0), selected: 0, batches: 0, calls: 0, tokens: 0,
     judged: 0, tagged: 0, empty: 0, taggedConfirmed: 0, byKind: kindMap(emptyStats), errors: 0, problems: [], file: null, verdicts: [],
   };
-  const projectId = opts.project === undefined ? undefined : store.listProjects().find((p) => p.name === opts.project)?.id;
-  if (opts.project !== undefined && projectId === undefined) throw new Error(`库里没有项目 ${opts.project}`);
+}
+
+/** 算待判和这次要判的条目；不调模型、不写库。 */
+function planScenes(store: WorkDeps["store"], opts: SceneBackfillOptions, projectId: string | undefined): { report: SceneBackfillReport; items: Proposition[] } {
+  const pending = todo(store, projectId, opts.kind);
+  const items = opts.limit === undefined ? pending : pending.slice(0, opts.limit);
+  const report = emptySceneReport();
+  report.pending = pending.length;
+  for (const p of pending) report.pendingByKind[p.kind]++;
+  report.selected = items.length;
+  report.batches = Math.ceil(items.length / SCENE_BATCH);
+  return { report, items };
+}
+
+/** 一批一批判并落库；每批写完存一次报告。某批模型失败就停下，已写的批保留，下次接着判。 */
+async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: string, items: Proposition[], home: string, report: SceneBackfillReport): Promise<void> {
+  const run = report.run!;
+  for (let i = 0; i < items.length; i += SCENE_BATCH) {
+    const batch = items.slice(i, i + SCENE_BATCH);
+    const scenes = await judgeSceneBatch(deps, chat, holder, batch, report);
+    if (!scenes) {
+      if (report.judged) saveRunReport(home, run, report); // 停下的那批报错也记进报告；一条都没写就不留空报告
+      return;
+    }
+
+    const live = deps.store.project().props; // 一批一份投影；写 tag 时 lifecycleIf 在事务里再查一次
+    batch.forEach((p, k) => commitSceneVerdict(deps.store, live, p, scenes[k], run, report));
+    saveRunReport(home, run, report);
+  }
+}
+
+export async function runSceneBackfill(deps: WorkDeps, opts: SceneBackfillOptions): Promise<SceneBackfillReport> {
+  const { store } = deps;
+  const projectId = resolveProjectId(store, opts.project);
+  if (opts.dryRun) {
+    const { report } = planScenes(store, opts, projectId);
+    report.calls = report.batches;
+    return report;
+  }
 
   // 先拿租约再算待判：和后台 ab work 互斥，避免同时判同一批
-  const holder = opts.dryRun ? "dry-run" : intake.acquireLease(store.workDb, deps.now());
-  if (!holder) return { ...report, busy: true };
+  const holder = intake.acquireLease(store.workDb, deps.now());
+  if (!holder) return { ...emptySceneReport(), busy: true };
   try {
     const chat = deps.chat;
-    if (!opts.dryRun && "error" in chat) throw new Error(`模型不可用：${chat.message}`);
+    if ("error" in chat) throw new Error(`模型不可用：${chat.message}`);
 
-    const pending = todo(store, opts.home, projectId, opts.kind);
-    const items = opts.limit === undefined ? pending : pending.slice(0, opts.limit);
-    report.pending = pending.length;
-    for (const p of pending) report.pendingByKind[p.kind]++;
-    report.selected = items.length;
-    report.batches = Math.ceil(items.length / SCENE_BATCH);
-    if (opts.dryRun) {
-      report.calls = report.batches;
-      return report;
-    }
-    if (!items.length || "error" in chat) return report;
+    const { report, items } = planScenes(store, opts, projectId);
+    if (!items.length) return report;
 
-    const run = newRunId("scenes", deps.now());
-    report.run = run;
-    report.file = runFile(opts.home, run);
+    report.run = newRunId("scenes", deps.now());
+    report.file = runFile(opts.home, report.run);
     report.model = chat.model;
-    for (let i = 0; i < items.length; i += SCENE_BATCH) {
-      const batch = items.slice(i, i + SCENE_BATCH);
-      const scenes = await judgeSceneBatch(deps, chat, holder, batch, report);
-      if (!scenes) break;
-
-      const live = store.project().props; // 一批一份投影；写 tag 时 lifecycleIf 在事务里再查一次
-      batch.forEach((p, k) => commitSceneVerdict(store, live, p, scenes[k], run, report));
-      saveRun(opts.home, report);
-    }
-    saveRun(opts.home, report);
+    await judgeAllBatches(deps, chat, holder, items, opts.home, report);
     return report;
   } finally {
-    if (!opts.dryRun) intake.releaseLease(store.workDb, holder);
+    intake.releaseLease(store.workDb, holder);
   }
 }
 
@@ -270,8 +264,7 @@ export function formatSceneBackfill(r: SceneBackfillReport, dryRun: boolean): st
   return [
     `运行 ${r.run}：待判 ${r.pending} 条，这次处理 ${r.selected} 条，判了 ${r.judged} 条（写场景 ${r.tagged}，其中用户确认的 ${r.taggedConfirmed}；空场景 ${r.empty}），模型调用 ${r.calls} 次，${r.tokens} token，出错 ${r.errors}`,
     ...(kinds ? [`按种类：${kinds}`] : []),
-    `逐条结论：${r.file}`,
-    `整次撤销：ab revert ${r.run}`,
+    ...(r.judged ? [`逐条结论：${r.file}`, `整次撤销：ab revert ${r.run}`] : ["本次没写任何事件，没有可撤销的运行。"]),
     ...r.problems.map((p) => `问题：${p}`),
   ].join("\n");
 }

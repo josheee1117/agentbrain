@@ -748,6 +748,19 @@ export function fold(rows: EventRow[]): Projection {
     p.supersedes = undefined;
     p.supersedes_by_relate = false;
   }
+  // 两端都还在库里才算一对（清除掉的目标不留残骸）；按 ids 排序，不吃 Map 的遍历顺序。
+  const relations = [...pairs.values()]
+    .filter((rel) => props.has(rel.ids[0]) && props.has(rel.ids[1]))
+    .sort((a, b) => (a.ids[0] === b.ids[0] ? (a.ids[1] < b.ids[1] ? -1 : 1) : a.ids[0] < b.ids[0] ? -1 : 1));
+  // 有争议的代码确认在 supersedes 推导之前撤回：下面的待确认纠正、草稿退场都读撤回后的 confirmed。
+  // 代码核验刚转正的条目作主语时按未确认算，有争议就撤回转正（核验事实 code_evidence 照常留着）。
+  for (const id of modelDuplicateIds(props, relations, new Set(codeConfirmed.keys()))) {
+    const p = props.get(id)!;
+    if (p.confirmed_by !== "code" || !codeConfirmed.has(id)) continue;
+    p.confirmed = false;
+    p.confirmed_by = null;
+    p.confirmed_event = null;
+  }
   // 同一题建议替代多个目标：p.supersedes 只能存一个，其余的从 pairs 逐对推导，每个目标都进待确认纠正（只是建议，不改目标状态）
   for (const rel of pairs.values()) {
     if (rel.outcome !== "supersedes" || rel.source !== "relate") continue;
@@ -777,20 +790,8 @@ export function fold(rows: EventRow[]): Projection {
     target.state = "superseded";
     target.superseded_by = p.id;
   }
-  // 两端都还在库里才算一对（清除掉的目标不留残骸）；按 ids 排序，不吃 Map 的遍历顺序。
-  const relations = [...pairs.values()]
-    .filter((rel) => props.has(rel.ids[0]) && props.has(rel.ids[1]))
-    .sort((a, b) => (a.ids[0] === b.ids[0] ? (a.ids[1] < b.ids[1] ? -1 : 1) : a.ids[0] < b.ids[0] ? -1 : 1));
-  // 争议查在关系定下来之后、草稿退场之前：撤回的代码确认不能再让主语按已确认条目去退场旧草稿；代码核验刚转正的条目作主语时按未确认算，有争议就撤回转正（核验事实 code_evidence 照常留着）
-  const duplicated = modelDuplicateIds(props, relations, new Set(codeConfirmed.keys()));
-  for (const id of codeConfirmed.keys()) {
-    const p = props.get(id)!;
-    if (p.confirmed_by !== "code" || !duplicated.has(id)) continue;
-    p.confirmed = false;
-    p.confirmed_by = null;
-    p.confirmed_event = null;
-  }
-  for (const id of duplicated) props.get(id)!.disputed_by_duplicate = true;
+  // 争议标记用最终的状态和确认再算一遍，和 visibility.modelDuplicatesOfConfirmed 同口径
+  for (const id of modelDuplicateIds(props, relations)) props.get(id)!.disputed_by_duplicate = true;
   // 草稿退场只看最终替代状态，不能让已被替代的草稿继续隐藏旧条目。
   for (const p of props.values()) {
     if (p.state !== "active" || p.confirmed || !p.supersedes) continue;

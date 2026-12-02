@@ -81,6 +81,7 @@ test("只判 active、场景为空、非 guidance 的条目；给了场景的只
   assert.deepEqual(e.tagEvents(), [
     { id: a, body: { scenes: ["code"], run: r.run } },
     { id: own, body: { scenes: ["design", "review"], run: r.run } },
+    { id: dec, body: { scenes: [], run: r.run } }, // 空场景也写事件，记下判过
   ]);
   assert.deepEqual([e.scenes(a), e.scenes(own), e.scenes(tagged), e.scenes(pref), e.scenes(dec)], [["code"], ["design", "review"], ["test"], [], []]);
   assert.equal(e.store.project().props.get(own)!.confirmed, true, "不改确认状态");
@@ -103,13 +104,13 @@ test("提示词给模型种类、正文、理由、触发条件和详情正文�
   e.store.close();
 });
 
-test("模型给空场景：不写事件，但下次不再判；撤销后恢复待判", async () => {
+test("模型给空场景：也写 scenes 为空的 tag 事件，下次不再判；撤销后恢复待判", async () => {
   const e = env();
   const a = e.put("L01");
   e.put("L02");
   const chat = fakeChat({ L01: ["code"] });
   const first = await run(e, chat);
-  assert.deepEqual([first.tagged, first.empty, e.tagEvents().length], [1, 1, 1]);
+  assert.deepEqual([first.tagged, first.empty, e.tagEvents().length], [1, 1, 2]);
 
   const again = await run(e, chat);
   assert.deepEqual([again.pending, again.run, chat.calls], [0, null, 1], "判过的空场景不再重判");

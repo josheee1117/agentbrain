@@ -4,6 +4,8 @@
  * 这里管运行 id 的生成、按运行统计库里的事件、以及追加 revert。
  */
 import { createHash } from "node:crypto";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { isBatchRunId, type RevertBody } from "./l2.ts";
 import type { Store } from "./store.ts";
@@ -26,6 +28,20 @@ export function newRunId(step: string, now: Date): string {
   const stamp = `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;
   const rand = createHash("sha256").update(`${process.pid}|${Math.random()}`).digest("hex").slice(0, 4);
   return `${step}-${stamp}-${rand}`;
+}
+
+/** 回填运行的逐条结论文件，只是抽查用的报告；"判过"以库里的事件为准。 */
+export function runFile(home: string, run: string): string {
+  return join(home, "runs", `${run}.json`);
+}
+
+/** 先写同目录临时文件再 rename：中途崩溃不会留下截断的报告。 */
+export function saveRunReport(home: string, run: string, report: object): void {
+  mkdirSync(join(home, "runs"), { recursive: true });
+  const file = runFile(home, run);
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+  renameSync(tmp, file);
 }
 
 interface RunRow {
