@@ -12,8 +12,9 @@ import { join } from "node:path";
 
 import { Store } from "./store.ts";
 import { backup, purge, restore } from "./admin.ts";
-import { relateInput, type DeriveBody, type MemberBody, type RememberBody } from "./l2.ts";
+import { relateInput, type DeriveBody, type MemberBody, type RelateBody, type RememberBody } from "./l2.ts";
 import { backgroundKnowledgeTodo, publishKnowledge } from "./knowledge.ts";
+import { PURGED_THEME_TITLE } from "./purge-scope.ts";
 import { revertRun } from "./runs.ts";
 
 const CLI = join(import.meta.dirname, "cli.ts");
@@ -39,9 +40,9 @@ function env() {
     const body: MemberBody = { theme, op: "join", project_id: pid, reason: REASON, model: "fixture", prompt_version: "v0", input: relateInput(p), ...extra };
     store.commit([{ kind: "member", project_id: pid, session_id: session, target_id: entry, body }], () => {});
   };
-  const relate = (from: string, to: string, session: string | null, reason = REASON) => {
+  const relate = (from: string, to: string, session: string | null, reason = REASON, extra: Partial<RelateBody> = {}) => {
     const p = store.project().props.get(from)!;
-    store.commit([{ kind: "relate", project_id: pid, session_id: session, target_id: from, body: { outcome: "refines", target: to, reason, model: "fixture", input: relateInput(p) } }], () => {});
+    store.commit([{ kind: "relate", project_id: pid, session_id: session, target_id: from, body: { outcome: "refines", target: to, reason, model: "fixture", input: relateInput(p), ...extra } }], () => {});
   };
   const publish = (theme: string, run?: string) => publishKnowledge(store, theme, { fence: () => {}, ...(run ? { run } : {}) });
   /** 事件表里某个字节串还出现在几条事件里；kind 限定事件种类（没清的会话自己记下的条目当然还在，查知识层要限定）。 */
@@ -88,7 +89,7 @@ test("清除 C：relate 理由两端都空，主题标题被抹，知识正文�
   assert.equal(e.residue("乙原句", "derive"), 0, "引用 b 的要点也在这个知识版本里，整版抹掉");
   const p = e.store.project();
   const t = p.themes.get("th000001")!;
-  assert.equal(t.title, "SENT_甲原句 取邮箱要读 biz_mail".slice(0, 30), "标题换成剩余成员里最早一条的前 30 字，确定性");
+  assert.equal(t.title, PURGED_THEME_TITLE, "标题换成固定的临时标题，不借剩余成员的原句");
   assert.deepEqual(t.members.sort(), [e.a, e.b].sort(), "归属骨架留着，不破坏回放");
   assert.equal(t.knowledge!.points.length, 0, "被抹的版本留空骨架，不能再被读出原句");
   assert.equal(t.dirty, true);
@@ -107,8 +108,8 @@ test("清除 A：a 的正文、知识里 a 的原句、runs 报告里 a 的内�
   const a = e.put("sess-A", A_TEXT);
   const b = e.put("sess-B", B_TEXT);
   mkdirSync(join(e.dir, "runs"));
-  e.relate(a, b, null);
-  e.relate(b, a, null);
+  e.relate(a, b, null, REASON, { run: "relate-20261202000000-abcd" });
+  e.relate(b, a, null, REASON, { run: "relate-20261202000000-abcd" });
   e.member(b, "th000001", null, { title: TITLE }); // 主题由 b 创建，a 是后来的邻居
   e.member(a, "th000001", null, { peer: true });
   e.publish("th000001", "knowledge-20261202000000-abcd");
@@ -124,7 +125,7 @@ test("清除 A：a 的正文、知识里 a 的原句、runs 报告里 a 的内�
   assert.equal(e.residue(TITLE), 0, "b 创建主题的那条 join 理由同源，标题一并抹");
   const t = e.store.project().themes.get("th000001")!;
   assert.deepEqual(t.members, [b], "主题还在，成员只剩 b");
-  assert.equal(t.title, B_TEXT.slice(0, 30));
+  assert.equal(t.title, PURGED_THEME_TITLE);
   assert.equal(t.dirty, true);
   assert.equal(e.store.project().relations.length, 0);
   e.publish("th000001");
@@ -182,7 +183,7 @@ test("备份、清除、恢复：清除前的备份恢复回来后重放清除�
   const r1 = restore(e.store, e.dir, before, new Date("2026-12-02T03:00:00Z"));
   assert.deepEqual(r1.repurged, ["sess-C"], "备份里带着正文，恢复后重放了清除");
   for (const needle of ["SENT_甲原句", REASON, TITLE]) assert.equal(e.residue(needle, needle === "SENT_甲原句" ? "derive" : "%"), 0, `恢复旧备份后事件表里没有 ${needle}`);
-  assert.equal(e.store.project().themes.get("th000001")!.title, A_TEXT.slice(0, 30));
+  assert.equal(e.store.project().themes.get("th000001")!.title, PURGED_THEME_TITLE);
   assert.equal(e.store.project().themes.get("th000001")!.knowledge!.points.length, 0);
 
   const r2 = restore(e.store, e.dir, after, new Date("2026-12-02T04:00:00Z"));
@@ -199,7 +200,7 @@ test("清除 A 后 b 一端另有的无关判定、别的会话的主题与知�
   const a = e.put("sess-A", A_TEXT);
   const b = e.put("sess-B", B_TEXT);
   const c = e.put("sess-B", "丙原句 与甲无关");
-  e.relate(b, c, null, "UNRELATED_理由_乙丙");
+  e.relate(b, c, null, "UNRELATED_理由_乙丙", { shown: [c] }); // 新格式事件：展示候选里没有被清条目
   e.member(b, "th000002", null, { title: "无关主题", reason: "UNRELATED_理由_归属" });
   e.member(c, "th000002", null, { peer: true, reason: "UNRELATED_理由_归属" });
   e.member(c, "th000003", null, { title: "同理由的另一个主题", reason: REASON }); // 理由字符串相同，但不是同一次判定写的（中间隔着别的事件），不牵连

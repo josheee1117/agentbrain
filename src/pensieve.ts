@@ -9,7 +9,7 @@ import type { ImportRef, PropKind, Proposition, RememberBody } from "./l2.ts";
 import { checkBodyField } from "./l2.ts";
 import type { Store, Embedder } from "./store.ts";
 import { parseJsonLoose, type Chat } from "./llm.ts";
-import { applyVerdicts, buildRelateMessages, parseRelate, type RelateItem } from "./relate.ts";
+import { applyVerdicts, buildRelateMessages, parseRelate, shownIds, type RelateItem } from "./relate.ts";
 import { sanitize, hasSecret } from "./sanitize.ts";
 
 export const IMPORT_TEXT_MAX = 400;
@@ -352,7 +352,7 @@ async function relateImports(deps: ImportDeps, ids: string[], report: ImportRepo
       if (!p || p.state !== "active") return;
       const live = vs.filter((v) => !v.target || props.get(v.target.id)?.state === "active").map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null }));
       if (!live.length) return;
-      const { appends, applied } = applyVerdicts(p, live, deps.chat!.model, { mode: "user-confirmed-wins" });
+      const { appends, applied } = applyVerdicts(p, live, deps.chat!.model, { mode: "user-confirmed-wins" }, [], shownIds(b));
       applied.forEach((a, i) => {
         const t = live[i].target;
         if (a.merge === "new-into-target") report.relate.mergedIntoExisting++;

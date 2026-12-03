@@ -64,6 +64,11 @@ function line(p: Proposition): string {
   return sanitize(`[${p.kind}${p.confirmed ? "，已确认" : "，未确认"}${meta ? `，${meta}` : ""}] ${p.text}${why}${body}${alts}`).text;
 }
 
+/** 这一题展示给模型的候选 id（按展示顺序）：写进 relate 事件的 shown。 */
+export function shownIds(item: RelateItem): string[] {
+  return item.neighbors.map((n) => n.id);
+}
+
 export function buildRelateMessages(items: RelateItem[]): ChatMessage[] {
   const qs = items.map((it, i) => [`## q${i + 1}`, `N: ${line(it.prop)}`, ...it.neighbors.map((n, j) => `m${j + 1}: ${line(n)}`)].join("\n"));
   return [
@@ -227,6 +232,11 @@ function recheckMark(v: RelateVerdict): { confirmed_by_recheck?: boolean } {
   return v.confirmed_by_recheck === undefined ? {} : { confirmed_by_recheck: v.confirmed_by_recheck };
 }
 
+/** relate 事件 body 里记展示给模型的候选 id：理由是模型对着它们写的，清除反查按它命中（RelateBody.shown）。没有候选（旧调用方）就不写这个字段。 */
+function shownMark(shown: readonly string[]): { shown?: string[] } {
+  return shown.length ? { shown: [...shown] } : {};
+}
+
 /** duplicate 时会被归档的那条：absorb-new 归档新条；user-confirmed-wins 在目标未用户确认时归档目标。 */
 function archivedBy(p: Proposition, target: Proposition, policy: MergePolicy): Proposition {
   if (policy.mode === "absorb-new") return p;
@@ -237,7 +247,7 @@ function archivedBy(p: Proposition, target: Proposition, policy: MergePolicy): P
  * 把一条判定变成要写进 L1 的追加（纯函数，不读不写库）。
  * 前置条件由调用方检查：p 和 target 都还在、都 active，以及各自的跳过规则。
  */
-export function applyVerdict(p: Proposition, target: Proposition | null, verdict: RelateVerdict, batchModel: string, policy: MergePolicy): AppliedVerdict {
+export function applyVerdict(p: Proposition, target: Proposition | null, verdict: RelateVerdict, batchModel: string, policy: MergePolicy, shown: readonly string[] = []): AppliedVerdict {
   // 走过单对复核的结论记复核实际用的模型和提示词版本（备用渠道时模型和批量的不同）；没复核的照旧记批量的
   const model = verdict.model ?? batchModel;
   const version = verdict.prompt_version ?? RELATE_PROMPT_VERSION;
@@ -245,7 +255,7 @@ export function applyVerdict(p: Proposition, target: Proposition | null, verdict
   // 必须排在下面"改记成补充"之前：详情不同也要保持 duplicate，否则收件箱和 ab get 看不到疑似重复。
   // 只有 absorb-new（work 自动判定）受限；user-confirmed-wins 是用户主动导入，导入条本身就是用户确认的
   if (policy.mode === "absorb-new" && target && verdict.outcome === "duplicate" && (p.confirmed || target.confirmed)) {
-    const rel: RelateBody = { outcome: "duplicate", target: target.id, reason: verdict.reason, model, prompt_version: version, input: relateInput(p), ...recheckMark(verdict) };
+    const rel: RelateBody = { outcome: "duplicate", target: target.id, reason: verdict.reason, model, prompt_version: version, input: relateInput(p), ...recheckMark(verdict), ...shownMark(shown) };
     return { appends: [{ kind: "relate", project_id: p.project_id, session_id: null, target_id: p.id, body: rel }], merge: null, corroborated: false, outcome: "duplicate" };
   }
   // duplicate 但会被归档的那条带详情、且两边详情不一样：并进去会丢掉一份正文或否掉的方案（§8.11.3），
@@ -255,7 +265,7 @@ export function applyVerdict(p: Proposition, target: Proposition | null, verdict
   // 降成补充后不再是"复核确认了 duplicate"：confirmed_by_recheck 记 false，统计才不会把它读成确认过的重复
   const v = lossy ? { ...verdict, outcome: "refines" as const, ...(verdict.confirmed_by_recheck === undefined ? {} : { confirmed_by_recheck: false }) } : verdict;
   // input 记下判定时主语读到的内容指纹（§5.7）：下一轮据此判断内容变了没有、要不要重判
-  const rel: RelateBody = { outcome: v.outcome, target: target?.id ?? null, reason: v.reason, model, prompt_version: version, input: relateInput(p), ...recheckMark(v) };
+  const rel: RelateBody = { outcome: v.outcome, target: target?.id ?? null, reason: v.reason, model, prompt_version: version, input: relateInput(p), ...recheckMark(v), ...shownMark(shown) };
   const appends: PendingAppend[] = [{ kind: "relate", project_id: p.project_id, session_id: null, target_id: p.id, body: rel }];
   // 补充不并：links.ts 从本条这一条 relate 就能算出双向关联（refines / refined_by）
   if (v.outcome !== "duplicate" || !target) return { appends, merge: null, corroborated: false, outcome: v.outcome };
@@ -276,7 +286,7 @@ export function applyVerdict(p: Proposition, target: Proposition | null, verdict
     appends.push({ kind: "archive", project_id: p.project_id, session_id: null, target_id: p.id, body: ar });
     return { appends, merge: "new-into-target", corroborated: false, outcome: v.outcome };
   }
-  const back: RelateBody = { outcome: "duplicate", target: p.id, reason: v.reason, model, prompt_version: version, input: relateInput(target) };
+  const back: RelateBody = { outcome: "duplicate", target: p.id, reason: v.reason, model, prompt_version: version, input: relateInput(target), shown: [p.id, ...shown.filter((id) => id !== p.id && id !== target.id)] };
   const ev: EvidenceBody = { source: target.source, basis: target.basis ?? "agent_inference", evidence: target.evidence, window_id: `import:${target.id}`, model, prompt_version: version };
   const ar: ArchiveBody = { reason: "duplicate", into: p.id };
   appends.push({ kind: "evidence", project_id: p.project_id, session_id: target.source.session_id, target_id: p.id, body: ev });
@@ -308,8 +318,8 @@ export function modelRelatedAmong(p: Proposition, neighbors: readonly Propositio
  * 整题只有一个没有目标的 unrelated 时，对 `previouslyRelated`（本题展示过、已有模型关系的目标）逐对再写一条 unrelated，把旧关系清掉；
  * 整题 unsure 不清。
  */
-export function applyVerdicts(p: Proposition, verdicts: RelateVerdict[], model: string, policy: MergePolicy, previouslyRelated: readonly Proposition[] = []): AppliedVerdicts {
-  const raw = verdicts.map((v) => applyVerdict(p, v.target, v, model, policy));
+export function applyVerdicts(p: Proposition, verdicts: RelateVerdict[], model: string, policy: MergePolicy, previouslyRelated: readonly Proposition[] = [], shown: readonly string[] = []): AppliedVerdicts {
+  const raw = verdicts.map((v) => applyVerdict(p, v.target, v, model, policy, shown));
   const mergeAt = raw.findIndex((a) => a.merge !== null);
   const applied = raw.map((a, i) => (a.merge !== null && i !== mergeAt ? { ...a, appends: a.appends.slice(0, 1), merge: null, corroborated: false } : a));
   // unsure 排在确定关系前面：fold 里"有未解的 unsure 就不因同题的确定关系解除 unreconciled"按事件顺序判断
@@ -319,7 +329,7 @@ export function applyVerdicts(p: Proposition, verdicts: RelateVerdict[], model: 
   const wholeUnrelated = verdicts.length === 1 && verdicts[0].outcome === "unrelated" && verdicts[0].target === null;
   const clears: PendingAppend[] = wholeUnrelated
     ? previouslyRelated.map((t) => {
-        const body: RelateBody = { outcome: "unrelated", target: t.id, reason: verdicts[0].reason, model, prompt_version: RELATE_PROMPT_VERSION, input: relateInput(p) };
+        const body: RelateBody = { outcome: "unrelated", target: t.id, reason: verdicts[0].reason, model, prompt_version: RELATE_PROMPT_VERSION, input: relateInput(p), ...shownMark(shown) };
         return { kind: "relate", project_id: p.project_id, session_id: null, target_id: p.id, body };
       })
     : [];

@@ -125,7 +125,10 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     # ab get、search、回退查不到残留，库文件里没有明文；备份 → 清除 → 恢复重放后仍干净；理由字符串相同但不是同一次判定的归属事件不受牵连
     # 单 44 复审采纳：回填复核遇整体故障（403）停发并保留待判、反向裁决解开两端未判定、413 只失败当前批、批数不为负、无待判也记耗时
     step fix-review44b node --test src/fix-review44b.test.ts
-    step purge-knowledge node --test src/purge-knowledge.test.ts src/admin.test.ts
+    # 单 49（修 B3 向外审查）：关系理由按展示候选反查（答"全部无关"也抹）、旧事件按近邻推断并报数、固定临时标题、连续清除两个会话后 ab get 不含第二个会话原句、
+    # 同题分组按写入顺序、旧版清除后补清、建题成员被清后双主题成员回 M3、按命中判定清运行报告、空主题 id、回填复核 413；
+    # purge-chain-e2e 真跑 ab 子进程：relate --backfill → themes --backfill → knowledge --build → 伪终端连续 ab purge 两个会话 → ab get / search / 事件 / 报告无残留 → 恢复备份重放再查
+    step purge-knowledge node --test src/purge-knowledge.test.ts src/fix-review49.test.ts src/purge-chain-e2e.test.ts src/admin.test.ts
     step review37-fixes node --test src/fix-review37.test.ts src/fix-review37-knowledge.test.ts
     step change-prescreen node --test src/changeverify.test.ts src/registry.test.ts
     step cli-stale-guard env AB1_EVIDENCE="$EV/stale-guard" node --test --test-name-pattern="^ab-1" src/stale-cli.test.ts

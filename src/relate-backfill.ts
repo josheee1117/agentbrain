@@ -9,7 +9,7 @@ import type { DatabaseSync } from "node:sqlite";
 import * as intake from "./intake.ts";
 import { failureDetail, parseJsonLoose } from "./llm.ts";
 import type { RelateBody } from "./l2.ts";
-import { applyVerdicts, buildRelateMessages, modelRelatedAmong, parseRelate, type RelateItem, type RelateOutcome } from "./relate.ts";
+import { applyVerdicts, buildRelateMessages, modelRelatedAmong, parseRelate, shownIds, type RelateItem, type RelateOutcome } from "./relate.ts";
 import { FailureGate } from "./backfill-guard.ts";
 import { resolveConcurrency, runOrdered } from "./ordered-pool.ts";
 import { newRunId, runFile, saveRunReport } from "./runs.ts";
@@ -115,8 +115,11 @@ async function askRelateBatch(deps: WorkDeps, chat: BackfillChat, holder: string
 
   const mine = emptyRecheckStats();
   try {
-    const verdicts = await recheckCostly(deps, chat, holder, batch, judged.verdicts, mine, (text) => report.problems.push(text), gate);
-    return verdicts ? { verdicts, model: judged.model } : null;
+    const outcome = await recheckCostly(deps, chat, holder, batch, judged.verdicts, mine, (text) => report.problems.push(text), gate);
+    if (outcome.decision === "continue") return { verdicts: outcome.verdicts, model: judged.model };
+    // 放弃本批：问题已记，计一次本批错误，后批照常；停止后批：错误由批池收尾时按停发原因记，这里不重复计
+    if (outcome.decision === "abandon-batch") report.errors++;
+    return null;
   } finally {
     report.calls += mine.asked;
     report.tokens += mine.tokens;
@@ -139,7 +142,7 @@ function commitBackfillSubject(store: WorkDeps["store"], fence: (tx: DatabaseSyn
   const { appends } = applyVerdicts(p, live.map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null })), model, {
     mode: "absorb-new",
     corroborate: () => null,
-  }, modelRelatedAmong(p, item.neighbors, store.project().relations));
+  }, modelRelatedAmong(p, item.neighbors, store.project().relations), shownIds(item));
   // 只记关系：并入、证据、转正、归档这些改状态的追加一律丢掉
   const relates = appends.filter((a) => a.kind === "relate").map((a) => ({ ...a, body: { ...(a.body as RelateBody), run } }));
   store.commit(relates, fence);

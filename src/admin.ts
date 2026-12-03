@@ -5,7 +5,7 @@
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { purgeScope } from "./purge-scope.ts";
+import { PURGED_THEME_TITLE, purgeScope, type RelateHit } from "./purge-scope.ts";
 import { SCHEMA_VERSION, tighten, type PurgeResult, type Store } from "./store.ts";
 
 /** 自己命名的备份留最近几份；手工复制的文件不动。 */
@@ -17,30 +17,52 @@ const BACKUP_PREFIX = "ab-backup-";
 const SCAN_MAX_BYTES = 32 * 1024 * 1024;
 const SCAN_DEPTH = 4;
 
+/** 清除后要在运行报告里改的地方：按命中的判定定位，不按"对象里出现了哪个 id"。 */
+export interface ReportTargets {
+  /** 被抹的关系判定：报告的 run 等于它的运行号，且 verdicts 行的主语、目标、结论都对得上才抹理由。 */
+  relateHits: readonly RelateHit[];
+  /** 标题被动过的主题：id 对得上的标题行换成固定标题。 */
+  titleThemes: ReadonlySet<string>;
+  /** 问题清单里提到这些 id（取前 8 位）的整句换成固定说明。 */
+  problemIds: ReadonlySet<string>;
+}
+
 /**
- * 批量运行报告（runs/<run>.json）里抹掉清除涉及的内容：对象里任何一个字符串是被清条目或受影响主题的 id，
- * 它和它下面所有层的 reason、title 字段置空；问题清单里提到这些 id（取前 8 位）的整句换成固定说明。返回抹掉的字段数。
+ * 批量运行报告（runs/<run>.json）里抹掉清除涉及的内容，返回改掉的字段数：
+ * - 关系判定行（subject、target、outcome、reason）：和被抹的 relate 事件按运行号、主语、目标、结论对上，理由置空；
+ * - 主题标题行（id 或 theme 加 title）：主题是标题被动过的那些，换成固定标题；
+ * - problems：提到被清条目或这些主题的整句换成固定说明。
  */
-export function scrubRunReport(node: unknown, ids: ReadonlySet<string>, inside = false): number {
-  if (Array.isArray(node)) return node.reduce((n: number, x) => n + scrubRunReport(x, ids, inside), 0);
-  if (node === null || typeof node !== "object") return 0;
-  const o = node as Record<string, unknown>;
-  const touched = inside || Object.values(o).some((v) => (typeof v === "string" && ids.has(v)) || (Array.isArray(v) && v.some((x) => typeof x === "string" && ids.has(x))));
-  let n = 0;
-  for (const [k, v] of Object.entries(o)) {
-    if (touched && (k === "reason" || k === "title") && typeof v === "string" && v !== "") {
-      o[k] = "";
+export function scrubRunReport(report: unknown, t: ReportTargets): number {
+  const run = report !== null && typeof report === "object" && typeof (report as { run?: unknown }).run === "string" ? (report as { run: string }).run : null;
+  const hits = new Set(run === null ? [] : t.relateHits.filter((h) => h.run === run).map((h) => `${h.subject}|${h.target}|${h.outcome}`));
+  const walk = (node: unknown): number => {
+    if (Array.isArray(node)) return node.reduce((n: number, x) => n + walk(x), 0);
+    if (node === null || typeof node !== "object") return 0;
+    const o = node as Record<string, unknown>;
+    let n = 0;
+    if (typeof o.reason === "string" && o.reason !== "" && typeof o.subject === "string" && hits.has(`${o.subject}|${o.target ?? null}|${o.outcome}`)) {
+      o.reason = "";
       n++;
-    } else if (k === "problems" && Array.isArray(v)) {
-      v.forEach((line, i) => {
-        if (typeof line === "string" && line !== PROBLEM_PURGED && [...ids].some((id) => line.includes(id.slice(0, 8)))) {
-          v[i] = PROBLEM_PURGED;
-          n++;
-        }
-      });
-    } else n += scrubRunReport(v, ids, touched);
-  }
-  return n;
+    }
+    const themeId = typeof o.id === "string" ? o.id : typeof o.theme === "string" ? o.theme : null;
+    if (typeof o.title === "string" && o.title !== PURGED_THEME_TITLE && themeId !== null && t.titleThemes.has(themeId)) {
+      o.title = PURGED_THEME_TITLE;
+      n++;
+    }
+    for (const [k, v] of Object.entries(o)) {
+      if (k === "problems" && Array.isArray(v)) {
+        v.forEach((line, i) => {
+          if (typeof line === "string" && line !== PROBLEM_PURGED && [...t.problemIds].some((id) => line.includes(id.slice(0, 8)))) {
+            v[i] = PROBLEM_PURGED;
+            n++;
+          }
+        });
+      } else n += walk(v);
+    }
+    return n;
+  };
+  return walk(report);
 }
 
 const PROBLEM_PURGED = "（涉及已清除的内容，原文已抹）";
@@ -256,6 +278,44 @@ export function purgePlan(store: Store, sessionId: string): { events: number; pr
   };
 }
 
+/** 报告文件原子写回：同目录写临时文件再改名，读的人要么看到旧的要么看到新的。 */
+function writeJsonAtomic(path: string, value: unknown): void {
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
+/** 批量运行报告是回填、知识生成时的逐条结论：理由、主题标题是模型对着被清内容写的，按命中的判定抹，条目结构留着供抽查。 */
+function scrubRunReports(files: string[], home: string, targets: ReportTargets): Omit<PurgeFace, "name"> {
+  const runsDir = join(home, "runs") + "/";
+  const unreadable: string[] = [];
+  let scrubbed = 0;
+  for (const f of files) {
+    if (!f.startsWith(runsDir) || !f.endsWith(".json")) continue;
+    try {
+      const report = JSON.parse(readFileSync(f, "utf8")) as unknown;
+      if (scrubRunReport(report, targets) === 0) continue;
+      writeJsonAtomic(f, report);
+      scrubbed++;
+    } catch {
+      unreadable.push(f);
+    }
+  }
+  if (!unreadable.length) return { status: "成功", detail: scrubbed ? `抹了 ${scrubbed} 份报告里的理由和主题标题` : "没有报告涉及被清除的内容" };
+  return { status: "部分", detail: `${unreadable.length} 份报告读不了或写不回，没法确认`, paths: unreadable };
+}
+
+/** 关系理由和归属判定的反查结果：旧事件按近邻推断的条数；旧版清除后划不清的范围列出来，不当成都清干净了。 */
+function relateFace(result: PurgeResult): Omit<PurgeFace, "name"> {
+  const inferred = result.inferred ? `旧的关系事件没有记展示候选，其中按近邻推断 ${result.inferred} 条抹掉（宁可多抹）` : "关系理由都按展示候选反查，没有按近邻推断的";
+  if (!result.unconfirmed.length) return { status: "成功", detail: inferred };
+  return {
+    status: "部分",
+    detail: `${inferred}；${result.unconfirmed.length} 条归属事件在旧版清除之后划不清是不是同一次判定，范围未确认、没有处理，请人工核对这些事件`,
+    paths: result.unconfirmed,
+  };
+}
+
 /** 执行清除并逐面报告（§10.2.3 第 4 条）。调用方负责确认是人在终端里发起的。 */
 export function purge(store: Store, home: string, sessionId: string, opts: { dropBackups: boolean }): PurgeReport {
   const transcripts = store.sessionTranscripts(sessionId);
@@ -302,29 +362,13 @@ export function purge(store: Store, home: string, sessionId: string, opts: { dro
     };
   });
 
-  add("批量运行报告 runs/", () => {
-    // 报告是回填、知识生成时的逐条结论：理由、主题标题是模型对着被清内容写的，按字段抹，条目结构留着供抽查
-    const ids = new Set([...result.items, ...result.themes]);
-    const runsDir = join(home, "runs") + "/";
-    const unreadable: string[] = [];
-    let scrubbed = 0;
-    for (const f of files) {
-      if (!f.startsWith(runsDir) || !f.endsWith(".json")) continue;
-      try {
-        const report = JSON.parse(readFileSync(f, "utf8")) as unknown;
-        const n = scrubRunReport(report, ids);
-        if (n === 0) continue;
-        const tmp = `${f}.tmp-${process.pid}`;
-        writeFileSync(tmp, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
-        renameSync(tmp, f);
-        scrubbed++;
-      } catch {
-        unreadable.push(f);
-      }
-    }
-    if (!unreadable.length) return { status: "成功", detail: scrubbed ? `抹了 ${scrubbed} 份报告里的理由和主题标题` : "没有报告涉及被清除的内容" };
-    return { status: "部分", detail: `${unreadable.length} 份报告读不了或写不回，没法确认`, paths: unreadable };
-  });
+  add("批量运行报告 runs/", () => scrubRunReports(files, home, {
+    relateHits: result.relateHits,
+    titleThemes: new Set(result.titleThemes),
+    problemIds: new Set([...result.props, ...result.titleThemes]),
+  }));
+
+  add("关系与归属判定", () => relateFace(result));
 
   add("报告与调试文件", () => {
     // 被清除的记忆 id、会话 id 和受影响的主题 id 是找残留的唯一线索：正文已经不在库里了

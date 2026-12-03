@@ -248,6 +248,11 @@ export interface RelateBody extends ModelProvenance, RunTagged {
   model: string;
   /** 判定时主语条目的 relateInput 指纹；本单起写入，旧事件没有。 */
   input?: string;
+  /**
+   * 判定时展示给模型的候选条目 id（不含主语），按展示顺序。理由是模型对着这些候选写的自由文本，
+   * 清除反查（purge-scope.ts）按它命中理由，不靠最后选中的目标或理由文字推断。单 49 起写入，旧事件没有。
+   */
+  shown?: string[];
   /** 只有批量结论是 duplicate / supersedes、写前单对复核过的才有：true = 复核维持，false = 复核改判（含复核失败降为 unsure）。 */
   confirmed_by_recheck?: boolean;
 }
@@ -642,6 +647,8 @@ interface MemberState {
   revertedThemes: Map<string, number>;
   /** 条目 → 它在这个 seq 之前的"判过归属"作废：本条的判定引用了已撤销的主题，那次判定对着的主题不在了。 */
   staleBefore: Map<string, number>;
+  /** 条目 → 最近一条引用了不存在主题的自己的事件（seq、input）：紧随其后的同次判定事件也要标过期。 */
+  staleVerdict: Map<string, { seq: number; input: string }>;
 }
 
 /**
@@ -650,12 +657,24 @@ interface MemberState {
  */
 function applyMemberEvent(state: MemberState, target: Proposition, seq: number, sessionId: string | null, b: MemberBody): void {
   const known = state.themeMeta.has(b.theme);
+  // 同一次判定的事件在一个事务里连续追加：紧跟在失效事件后面、同一主语同一指纹的事件属于同一次判定
+  const stale = state.staleVerdict.get(target.id);
+  const continuesStale = stale !== undefined && b.peer !== true && stale.seq + 1 === seq && stale.input === b.input;
   if (b.theme !== "" && !known && !(b.op === "join" && b.title)) {
-    // 本条自己的判定引用了已被撤销的主题：同一次判定里指向别的主题的 join / leave 仍会生效，
-    // 但整次判定是对着被撤主题答的，撤销之前的"判过归属"一律作废，条目回到待判（撤销之后的新判定 seq 更大，不受影响）
-    const revertedAt = state.revertedThemes.get(b.theme);
-    if (revertedAt !== undefined && b.peer !== true) state.staleBefore.set(target.id, Math.max(state.staleBefore.get(target.id) ?? -1, revertedAt));
+    // 本条自己的判定引用了不存在的主题（它的创建 join 被 ab revert 撤销，或创建者被清除、创建事件已抹空）：
+    // 同一次判定里指向别的主题的 join / leave 仍会生效，但整次判定是对着那个主题答的，之前的"判过归属"一律作废，条目回到待判。
+    // 撤销：以 revert 事件的 seq 为界（之后的新判定 seq 更大，不受影响）；清除：以本次判定最后一条事件为界，后面还有同次判定的事件就顺延
+    if (b.peer !== true) {
+      const revertedAt = state.revertedThemes.get(b.theme);
+      const before = revertedAt !== undefined ? revertedAt : seq + 1;
+      state.staleBefore.set(target.id, Math.max(state.staleBefore.get(target.id) ?? -1, before));
+      if (revertedAt === undefined && typeof b.input === "string") state.staleVerdict.set(target.id, { seq, input: b.input });
+    }
     return;
+  }
+  if (continuesStale) {
+    state.staleBefore.set(target.id, Math.max(state.staleBefore.get(target.id) ?? -1, seq + 1));
+    state.staleVerdict.set(target.id, { seq, input: stale.input });
   }
   // peer（邻居跟着入主题）不代表本条自己判过归属，只有本条作主语的判定才更新 themed
   if (b.peer !== true && typeof b.input === "string" && (target.themed?.seq ?? -1) < seq) target.themed = { input: b.input, seq };
@@ -750,6 +769,14 @@ function isDirty(t: Theme, props: ReadonlyMap<string, Proposition>, duplicates: 
   return groups.length !== k.groups.length || groups.some((g, i) => g !== k.groups[i]);
 }
 
+/** 一对关系有了确定的裁决：原先在 `other` 一端挂着这一对的 unsure 解开；那是它最后一条未解关系，就解除它的"关系未判定"。 */
+function releaseOtherEnd(openUnsure: Map<string, Set<string>>, props: ReadonlyMap<string, Proposition>, other: string, decidedFrom: string): void {
+  const open = openUnsure.get(other);
+  if (!open?.delete(decidedFrom) || open.size) return;
+  const p = props.get(other);
+  if (p) p.unreconciled = false;
+}
+
 /** 确定性投影：同一事件序列必然产生同一结果；不调用任何外部状态。 */
 export function fold(rows: EventRow[]): Projection {
   const props = new Map<string, Proposition>();
@@ -773,7 +800,7 @@ export function fold(rows: EventRow[]): Projection {
   /** 代码核验自动转正的条目：关系定下来之后再查争议，有争议的撤回转正（核验事实 code_evidence 照常留着）。 */
   const codeConfirmed = new Map<string, true>();
   const revertedRuns = revertedRunsOf(rows);
-  const members: MemberState = { joined: new Map(), themeMeta: new Map(), sessions: new Map(), revertedThemes: new Map(), staleBefore: new Map() };
+  const members: MemberState = { joined: new Map(), themeMeta: new Map(), sessions: new Map(), revertedThemes: new Map(), staleBefore: new Map(), staleVerdict: new Map() };
   /** 本条模型判过、还没定下来的 unsure 对：只要还有，同题的确定关系就不能解除"关系未判定"。 */
   const openUnsure = new Map<string, Set<string>>();
   const derives = new Map<string, DeriveRow[]>();
@@ -984,8 +1011,9 @@ export function fold(rows: EventRow[]): Projection {
           if (pairs.get(pairKey(target.id, b.target))?.source !== "user") open.add(b.target);
         } else {
           open.delete(b.target);
-          // 一对只有一个生效的关系：从另一端裁决（或模型改判）时，另一端挂着的这一对也解开
-          openUnsure.get(b.target)?.delete(target.id);
+          // 一对只有一个生效的关系：从另一端裁决（或模型改判）时，另一端挂着的这一对也解开；
+          // 那是它最后一条未解关系时，同一步解除它的"关系未判定"（只发这一次反向裁决就够，用户显式确认的语义不变）
+          releaseOtherEnd(openUnsure, props, b.target, target.id);
         }
         openUnsure.set(target.id, open);
       }

@@ -18,7 +18,7 @@
 ## Driving it with verify.sh
 - `verify.sh run` 的 `cli-backup*`、`cli-restore*`、`cli-purge-refused`、`cli-admin-status`、`cli-admin-perms`、`cli-usage-scoped`
 - `node --test src/admin.test.ts`：清除后两个库文件里搜不到明文、重跑不重复声明、恢复后已清除的内容不回来、库比代码新时拒绝写入
-- `node --test src/purge-knowledge.test.ts`：知识层清除反查（关系两端理由、归属理由与标题、知识原句、运行报告、`ab get` / search / 回退、备份恢复重放）
+- `node --test src/purge-knowledge.test.ts src/fix-review49.test.ts`：知识层清除反查（关系理由按展示候选、旧事件按近邻推断、归属理由与固定标题、连续清除两个会话后 `ab get` 不含第二个会话原句、旧版清除后补清、知识原句、按命中判定清运行报告、空主题 id、`ab get` / search / 回退、备份恢复重放）
 - Proof: 备份日志有「已核对完整性」；恢复后搜不到备份之后写的条目；非终端下 purge 打印「没有执行：清除只能由人在终端里发起」且内容还在
 
 ## Gotchas
