@@ -2,7 +2,7 @@
 // agy 从 stdin 给驼峰 JSON（hookEventName、conversationId、cwd、lastUserInput …），从 stdout 读
 // {"injectSteps":[{"systemMessage":{"systemMessage":"…"}}]}。任何失败都回答 {}，不挡 agy。
 import { execFileSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
@@ -12,6 +12,11 @@ const AB = process.env.AGENTBRAIN_AB || join(homedir(), ".local/bin/ab");
 const deadline = performance.now() + 8000;
 const logError = (hook, reason, detail) => recordHookError({ host: "agy", event: hook.hookEventName, session_id: hook.conversationId }, reason, detail);
 
+// IDE 没开工作区时 agy 给的 cwd 可能不存在：召回子进程改起在家目录（stdin 仍给原 cwd，只出全局记忆），登记跳过。
+function runDir(cwd) {
+  try { return !cwd || statSync(cwd).isDirectory() ? cwd : homedir(); } catch { return homedir(); }
+}
+
 function ab(args, hook, env, input = "") {
   const timeout = Math.min(5000, Math.floor(deadline - performance.now()));
   if (timeout <= 0) {
@@ -19,7 +24,7 @@ function ab(args, hook, env, input = "") {
     return "";
   }
   try {
-    return execFileSync(process.execPath, [AB, ...args], { cwd: hook.cwd, env, input, encoding: "utf8", timeout, stdio: ["pipe", "pipe", "ignore"] }).trim();
+    return execFileSync(process.execPath, [AB, ...args], { cwd: runDir(hook.cwd), env, input, encoding: "utf8", timeout, stdio: ["pipe", "pipe", "ignore"] }).trim();
   } catch (e) {
     const { reason, detail } = execFailure(e);
     logError(hook, reason, `${args[0]}：${detail}`);
@@ -81,7 +86,7 @@ function recall(hook, root, env) {
 
 // Stop 且不再继续时按 SessionEnd 登记，ab 会拉起分离的 ab work --session。
 function capture(hook, event, env) {
-  if (!hook.conversationId) return;
+  if (!hook.conversationId || runDir(hook.cwd) !== hook.cwd) return;  // 目录不存在判不出项目，交给 sweep 扫描
   ab(["capture", "--hook", "--host", "agy"], hook, env, JSON.stringify({ session_id: hook.conversationId, transcript_path: hook.transcriptPath, cwd: hook.cwd, hook_event_name: event }));
 }
 

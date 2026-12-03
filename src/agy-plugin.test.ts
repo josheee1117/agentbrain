@@ -210,6 +210,20 @@ test("agy Stop：继续中不登记，结束补坐标，审稿子进程不登记
   assert.equal(f.calls().length, 1);
 });
 
+test("agy 工作目录已不存在：不登记（判不出项目），召回照常起在家目录、stdin 保留原 cwd，不记错误", (t) => {
+  const f = fake(t), gone = join(f.dir, "gone");
+  f.hook({ hookEventName: "Stop", conversationId: "c1", cwd: gone, continuationActive: false });
+  f.hook({ ...f.turn, cwd: gone });
+  const calls = f.calls();
+  assert.equal(calls.some((c) => c.args[0] === "capture"), false);
+  assert.equal(calls[0].args[0], "recall");
+  for (const c of calls) {
+    assert.equal(c.cwd, f.dir);
+    if (c.input) assert.equal(JSON.parse(c.input).cwd, gone);
+  }
+  assert.equal(existsSync(join(f.env.AB_HOME, "hook-errors.jsonl")), false);
+});
+
 test("agy 钩子：缺少输入、其他事件、坏 JSON 不挡宿主", (t) => {
   const f = fake(t);
   assert.deepEqual(f.hook({ ...f.turn, lastUserInput: "" }), {});
