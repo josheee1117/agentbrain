@@ -1,6 +1,6 @@
 /**
  * 单 56：代码变更核验只在 30 分钟一次的巡检（ab work --sweep）和手动 ab verify --changed --run / ab verify <id> 里做，后台排空不碰核验队列。
- * 时延目标：代码变更入队后，下一次巡检内核验并重算受影响主题的知识（一个巡检周期加运行时间）。
+ * 时延目标：代码变更入队后，下一次巡检开始处理，每轮最多核验 10 条，积压按巡检轮次消化。
  * 函数级用确定的假模型回复和可控时钟；CLI 级起本机假模型服务，真跑 `ab verify`、`ab work --sweep`。
  * 运行：node --test src/verify-sweep.test.ts
  */
@@ -393,7 +393,7 @@ function cliEnv() {
   return { home, repo, ab, peek, seeded, changeCode, requestedWork, settled, git };
 }
 
-test("ab verify --changed 只入队：提示下一次巡检核验，不登记有活、不拉 ab work；巡检（ab work --sweep）才核验并在同一次里重算主题", async () => {
+test("ab verify --changed 只入队：提示下一次巡检开始处理，不登记有活、不拉 ab work；巡检（ab work --sweep）才核验并在同一次里重算主题", async () => {
   verdictOf = () => CONTRADICTED_CLI;
   const c = cliEnv();
   const { a } = c.seeded();
@@ -401,7 +401,7 @@ test("ab verify --changed 只入队：提示下一次巡检核验，不登记有
   const r = await c.ab(["verify", "--changed", "sample"]);
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /入队 1/);
-  assert.match(r.out, /下一次巡检（约 30 分钟内）核验/);
+  assert.match(r.out, /下一次巡检（约 30 分钟内）开始处理，每轮最多核验 10 条；积压或失败项留待后续巡检/);
   await sleep(600);
   assert.equal(existsSync(join(c.home, "work.log")), false, "没拉 ab work");
   assert.equal(c.peek((s) => intake.meta(s.workDb, "verify_requested_gen")), null, "不登记核验请求");
@@ -446,6 +446,7 @@ test("ab verify --changed --ref <非主干> 不带 --run：报错退出、不入
   const r = await c.ab(["verify", "--changed", "sample", "--ref", "feat", "--json"]);
   assert.notEqual(r.code, 0);
   assert.match(r.err, /非主干 ref 请加 --run 当场核验/);
+  assert.match(r.err, /最多当场核 3 条，余项不会按此 ref 自动续核，需逐条 ab verify <id> --ref feat/);
   assert.equal(c.peek((s) => intake.queuedReverify(s.workDb).size), 0, "没入队");
   const dry = await c.ab(["verify", "--changed", "sample", "--ref", "feat", "--dry-run"]);
   assert.notEqual(dry.code, 0, "预演也不能给出“预计入队”的假象");
@@ -453,6 +454,30 @@ test("ab verify --changed --ref <非主干> 不带 --run：报错退出、不入
   const ok = await c.ab(["verify", "--changed", "sample", "--ref", "main", "--json"]);
   assert.equal(ok.code, 0, ok.err);
   assert.equal(JSON.parse(ok.out).enqueued, 1, "--ref 等于主干时照常入队");
+});
+
+test("ab verify --changed --ref <非主干> --run：只当场核 3 条，列出余项逐条用法 ab verify <id> --ref <ref>", async () => {
+  verdictOf = () => CONTRADICTED_CLI;
+  const c = cliEnv();
+  c.seeded();
+  const baseHead = c.git("rev-parse", "HEAD");
+  const extra = c.peek((s) => {
+    const pid = s.ensureProject("sample");
+    const ids = Array.from({ length: 4 }, (_, i) => s.remember(pid, null, false, { kind: "note", text: `缓存常量 CACHE_LIMIT 额外条目 ${i}`, confirmed: true, origin: "manual", basis: "agent_inference", evidence: [], source }));
+    for (const id of ids) s.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: id, body: { outcome: "verified", head: baseHead, refs: [{ path: "中文.ts", line_start: 20, line_end: 20, quote: "CACHE_LIMIT = 42" }] } }], () => {});
+    return ids;
+  });
+  c.git("checkout", "-qb", "feat");
+  c.changeCode();
+  c.git("checkout", "-q", "main");
+  const r = await c.ab(["verify", "--changed", "sample", "--ref", "feat", "--run"]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /--run 最多当场核 3 条，余项不会按 ref feat 自动续核；逐条用法 ab verify <id> --ref feat，余项：/);
+  const left = c.peek((s) => [...intake.queuedReverify(s.workDb)]);
+  console.log(`# 非主干 --run 输出：\n${r.out}`);
+  assert.equal(left.length, 2, "入队 5 条、当场核 3 条，余 2 条");
+  assert.ok(left.every((id) => extra.includes(id)));
+  for (const id of left) assert.ok(r.out.includes(id.slice(0, 8)), `列出余项 ${id.slice(0, 8)}`);
 });
 
 test("ab verify <id> 写下结论后 work_requested_seq 前进；没写事件（证据不足）不登记", async () => {

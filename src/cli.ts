@@ -28,7 +28,7 @@ import { formatKnowledgeBuild, planKnowledgeBuild, runKnowledgeBuild } from "./k
 import { pinPreviousKnowledge } from "./knowledge.ts";
 import { formatKnowledgeUpdates, themeLine as themeRow, themesOfHits, themesOfScenes } from "./knowledge-read.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
-import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, formatRecheck, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
+import { BACKLOG_WINDOWS_PER_SWEEP, MAX_MANUAL_VERIFY_PER_RUN, RELATE_BATCH, RELATE_SIM, RELATE_TOP, formatRecheck, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject, type ChangeScanResult } from "./changeverify.ts";
 import { loadSpecs, synthesizeProject } from "./synthesize.ts";
 import * as intake from "./intake.ts";
@@ -1184,16 +1184,28 @@ function rejectNonTrunkRef(entry: RegistryEntry, ref: string): void {
     target = resolveTrunkRef(entry.path!, entry.trunk, ref);
     trunk = resolveTrunkRef(entry.path!, entry.trunk);
   } catch (e) { die((e instanceof Error ? e.message : String(e)).split("\n")[0]); }
-  if (target && target.sha !== trunk?.sha) die(`--ref ${ref} 不是主干（${trunk?.ref ?? "无主干"}）：队列只按主干核验，非主干 ref 请加 --run 当场核验`);
+  if (target && target.sha !== trunk?.sha) die(`--ref ${ref} 不是主干（${trunk?.ref ?? "无主干"}）：队列只按主干核验，非主干 ref 请加 --run 当场核验（最多当场核 ${MAX_MANUAL_VERIFY_PER_RUN} 条，余项不会按此 ref 自动续核，需逐条 ab verify <id> --ref ${ref}）`);
 }
 
-function printChangeScan(result: ChangeScanResult, values: VerifyFlags): void {
+/** --ref 是否解析到非主干提交（解析失败当作否，由后面的扫描报错）。 */
+function isNonTrunkRef(entry: RegistryEntry, ref: string): boolean {
+  try {
+    const target = resolveTrunkRef(entry.path!, entry.trunk, ref);
+    return !!target && target.sha !== resolveTrunkRef(entry.path!, entry.trunk)?.sha;
+  } catch { return false; }
+}
+
+function printChangeScan(result: ChangeScanResult, values: VerifyFlags, leftover: string[] = []): void {
   if (values.json) return void console.log(JSON.stringify(result));
   console.log(`${values["dry-run"] ? "预演，未写入。" : ""}项目 ${result.project}，trunk-ref ${result.trunkRef ?? "无"} @${result.head?.slice(0, 7) ?? "无提交"}`);
   console.log(`检查 ${result.checked}，命中 ${result.hits}，基线平移 ${result.shifted}，预筛跳过 ${result.prescreened}，${values["dry-run"] ? "预计" : ""}入队 ${result.enqueued}，截掉 ${result.truncated}`);
   console.log(`跳过：${Object.entries(result.skipped).map(([reason, count]) => `${reason} ${count}`).join("，")}`);
   if (result.run) console.log(`核验：${Object.entries(result.run).filter(([key]) => key !== "problems").map(([verdict, count]) => `${verdict} ${count}`).join("，")}${result.run.problems.length ? `\n${result.run.problems.join("\n")}` : ""}`);
-  if (!values.run && !values["dry-run"] && result.enqueued > 0) console.log("已入队，下一次巡检（约 30 分钟内）核验并重算受影响主题；要当场核验加 --run。");
+  if (values.run && values.ref !== undefined && leftover.length > 0) {
+    const shown = leftover.slice(0, 10).map(short).join("、");
+    console.log(`--run 最多当场核 ${MAX_MANUAL_VERIFY_PER_RUN} 条，余项不会按 ref ${values.ref} 自动续核；逐条用法 ab verify <id> --ref ${values.ref}，余项：${shown}${leftover.length > 10 ? `，等 ${leftover.length} 条` : ""}`);
+  }
+  if (!values.run && !values["dry-run"] && result.enqueued > 0) console.log("已入队，下一次巡检（约 30 分钟内）开始处理，每轮最多核验 10 条；积压或失败项留待后续巡检；要当场核验加 --run。");
 }
 
 /** ab verify --changed：扫描入队，只入队不唤醒后台，由 30 分钟一次的巡检核验；--run 当场核验本项目队列（最多 3 条），写了核验事件就登记有活让排空重算知识。 */
@@ -1225,7 +1237,13 @@ async function runVerifyChanged(store: Store, project: string, values: VerifyFla
     }
   }
   if (failure !== null || !result) die(failure ?? "核验失败"); // die 直接退出进程，要等租约放掉、补查完再调
-  printChangeScan(result, values);
+  let leftover: string[] = [];
+  if (values.run && values.ref !== undefined && isNonTrunkRef(entry, values.ref)) {
+    const queued = intake.queuedReverify(store.workDb);
+    const pid = store.listProjects().find(p => p.name === entry.name)?.id;
+    leftover = [...store.project().props.values()].filter(p => queued.has(p.id) && (p.project_id === pid || p.anchors.some(a => parseAnchor(a).repo === entry.name))).sort((a, b) => a.seq - b.seq).map(p => p.id);
+  }
+  printChangeScan(result, values, leftover);
   if (!values.run) return;
   if (result.run && result.run.verified + result.run.contradicted > 0) kickAfterWrite(store); // 持租期间别人的请求，放租后补查
   else kickIfPending(store);
