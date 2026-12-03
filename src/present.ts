@@ -62,32 +62,6 @@ export function active(store: Store): Proposition[] {
   return [...store.project().props.values()].filter((p) => p.state === "active");
 }
 
-/** "为什么"在搜索结果里最多显示多少字（§11.5 (ii)）。 */
-export const SEARCH_WHY_MAX_CHARS = 200;
-/** 搜索结果里带详情正文的条目显示前多少字（§8.11.4）。 */
-export const SEARCH_BODY_MAX_CHARS = 300;
-
-/**
- * 搜索结果显示全文（§11.5 (ii)，2026-10-16 用户批准）：正文全部打印（多行时后续行缩进），
- * 有"为什么"打一行（最多 200 字，超出加"…"），有场景（value.scenario 或 trigger）打一行。
- * 带详情正文的显示正文前 300 字，再提示用 ab get 看全文（§8.11.4）。来源和近邻仍用 ab get。
- */
-export function searchDetail(text: string, p: Partial<Pick<Proposition, "id" | "why" | "body" | "trigger" | "value">> | undefined): string {
-  const [first, ...rest] = text.split("\n");
-  const out = [first, ...rest.map((l) => `  ${l}`)];
-  const why = p?.why?.replace(/\s+/g, " ").trim();
-  if (why) out.push(`  为什么: ${why.length > SEARCH_WHY_MAX_CHARS ? why.slice(0, SEARCH_WHY_MAX_CHARS) + "…" : why}`);
-  const scene = (p?.value?.scenario ?? p?.trigger)?.replace(/\s+/g, " ").trim();
-  if (scene) out.push(`  场景: ${scene}`);
-  const body = p?.body?.trim();
-  if (body && p?.id) {
-    const chars = [...body];
-    out.push(`  正文: ${chars.length > SEARCH_BODY_MAX_CHARS ? chars.slice(0, SEARCH_BODY_MAX_CHARS).join("") + "…" : body}`);
-    out.push(`  ab get ${short(p.id)} 看全文`);
-  }
-  return out.join("\n");
-}
-
 /**
  * ab get 的原话块（§8.11.4）：主来源和追加来源的全部引文，带角色和时间，没时间写"时间未知"。
  * 追加来源的引文末尾标上它来自哪次会话。

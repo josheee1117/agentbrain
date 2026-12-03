@@ -5,7 +5,7 @@
 - 否掉的方案 (`ab remember/correct ... --alternative "<方案>::<否掉的原因>"`，可重复)，只有决定能带，≤5 项
 - `ab get` 显示顺序：text → why → 否掉的方案（每项附它引用的原话）→ 正文 → 全部原话（带角色和时间，没时间写"时间未知"）→ 归属/来源 → 关联与近邻
 - `ab get --expand` 原对话不在时，先列库里存的原话，再说明原对话不可用
-- `ab search` 前 8 条里带正文的条目显示正文前 300 字和 `ab get <id> 看全文`
+- `ab search` 每条一行（search-compact，§8.11.4），不展开正文；结尾提示背景用 `ab get <id>`、原话加 `--expand`
 - 写入口统一脱敏：text / why / body / alternatives 命中密钥时 CLI 报错退出 1，导入不写该字段并在报告里列出
 - Pensieve 导入把 md 正文存成 body（不截断）；重导时旧条目缺 body 的追加 `detail` 事件补上，不换 id、不动确认状态/场景/关联
 
@@ -15,7 +15,7 @@
 - 只看库里的内容还原背景：`ab get <id 前缀> [--expand]`
 
 ## Driving it with verify.sh
-- `verify.sh run` 的 `cli-detail-*` 步骤：`--body-file`/`--alternative` 写入 → `ab get` 显示正文和否掉的方案 → `ab search` 正文提示 → 规则带正文被拒 → `correct` 不继承详情
+- `verify.sh run` 的 `cli-detail-*` 步骤：`--body-file`/`--alternative` 写入 → `ab get` 显示正文和否掉的方案 → `ab search` 一行输出与展开提示 → 规则带正文被拒 → `correct` 不继承详情
 - Proof: `cli-detail-get-body` / `cli-detail-get-alt` / `cli-detail-search-hint` / `cli-detail-rule-body` / `cli-detail-correct-nocopy-text` 全 pass
 
 ## 单测

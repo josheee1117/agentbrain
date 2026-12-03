@@ -12,7 +12,7 @@
 
 ## How to get to it (user POV)
 - 用户明确要求记录某条结论时执行 `ab remember --confirmed ...`
-- 检索相关知识执行 `ab search <关键词>`
+- 检索相关知识执行 `ab search <关键词>`（单 41 起先列命中条目所在的主题，每条一行：主题 id、标题、要点数，标脏时“更新中”；`--scene` 按要点场景列主题。主题详情 `ab get <主题 id>`）
 - 查看某条记忆的来源背景与邻近关联执行 `ab get <id 前缀>`
 - 纠正已被推翻的旧记忆执行 `ab correct <id> ...`
 

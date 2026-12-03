@@ -13,7 +13,7 @@ import { relateInput, type Proposition, type RememberBody } from "./l2.ts";
 import { applyVerdict, applyVerdicts, type MergePolicy } from "./relate.ts";
 import { isConfirmedCorrection, modelDuplicatesOfConfirmed, recallable } from "./visibility.ts";
 import { briefInboxBlock, collectInbox } from "./inbox.ts";
-import { linkIndex, linkSummary } from "./links.ts";
+import { linkIndex } from "./links.ts";
 import { recall } from "./recall.ts";
 import { runLifecyclePass } from "./lifecycle.ts";
 import { workerQuoteAudit } from "./audit.ts";
@@ -104,10 +104,10 @@ test("替代：关联列表不把未生效的建议标成『纠正了』/『被�
   const { s, N, O } = modelSupersede();
   const { props, relations } = s.project();
   const links = linkIndex(props, relations);
-  const text = linkSummary(links.get(N) ?? [], props, short);
-  assert.doesNotMatch(text, /纠正了/);
-  assert.match(text, /未生效/);
-  assert.doesNotMatch(linkSummary(links.get(O) ?? [], props, short), /被 .* 纠正/);
+  const types = (id: string) => (links.get(id) ?? []).map((l) => l.type);
+  assert.ok(!types(N).includes("supersedes"));
+  assert.ok(types(N).includes("supersedes_pending"), "ab get 里标『提议替代（未生效）』");
+  assert.ok(!types(O).includes("corrected_by"));
 });
 
 test("替代：用户自己的纠正（ab correct）照旧标『纠正了』", () => {
@@ -116,7 +116,7 @@ test("替代：用户自己的纠正（ab correct）照旧标『纠正了』", (
   const O = s.remember(pid, "s", false, { kind: "rule", text: "旧说法", confirmed: true, source: SRC });
   const N = s.remember(pid, "s", false, { kind: "rule", text: "新说法", confirmed: true, supersedes: O, source: SRC });
   const { props, relations } = s.project();
-  assert.match(linkSummary(linkIndex(props, relations).get(N) ?? [], props, short), /纠正了/);
+  assert.ok((linkIndex(props, relations).get(N) ?? []).some((l) => l.type === "supersedes"));
   assert.equal(isConfirmedCorrection(props.get(N)!), true);
 });
 

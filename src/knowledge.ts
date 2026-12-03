@@ -188,6 +188,44 @@ export function publishKnowledge(store: Store, themeId: string, opts: { fence: (
   return result;
 }
 
+// ---------- 回退（单 41） ----------
+
+/** ab knowledge revert 的结果：钉回的是哪一版、几个要点、和现在成员对不上的缺项（只提示，不拦：这是用户明确要的）。 */
+export interface PinResult {
+  event_id: string;
+  points: number;
+  missing: string[];
+}
+
+/**
+ * 按主题回退：写一个 derive 事件，把上一版（Theme.previous）的要点原样钉回来，basis / groups 取当前现状。
+ * 所以它和普通版本一样：成员或成员 fp 下次变化时标脏、后台自动重算，不做永久钉住。不新增事件种类。
+ * 上一版引用了已经不是成员的条目（归档、退出、被清除）时拒绝：那样钉回来的要点指向不该再出现的条目。
+ * 新成员没被上一版覆盖不拦，缺项写进 check 并返回给调用方说一声。
+ */
+export function pinPreviousKnowledge(store: Store, themeId: string, opts: { fence?: (tx: DatabaseSync) => void; run?: string } = {}): PinResult {
+  let result: PinResult | null = null;
+  store.commitFrom((proj) => {
+    const theme = proj.themes.get(themeId);
+    if (!theme) throw new Error(`找不到主题: ${themeId}`);
+    if (!theme.previous) throw new Error(`主题 ${themeId} 没有可回退的上一版（只有一版，或各版要点都一样）`);
+    const members = theme.members.map((id) => proj.props.get(id)!);
+    const memberIds = new Set(theme.members);
+    const gone = [...new Set(theme.previous.points.flatMap((pt) => pt.cites))].filter((id) => !memberIds.has(id));
+    if (gone.length) throw new Error(`上一版引用了已经不是成员的条目 ${gone.map(short).join("、")}，不能钉回；等后台按现在的成员重算`);
+    const check = checkCoverage(theme.previous.points, members);
+    const draft = deriveVerbatim(theme, proj);
+    const body: DeriveBody = {
+      theme: themeId, mode: "verbatim", points: theme.previous.points, basis: draft.basis, groups: draft.groups, sessions: draft.sessions, check,
+      pinned: theme.previous.event_id,
+      ...(opts.run ? { run: opts.run } : {}),
+    };
+    result = { event_id: theme.previous.event_id, points: theme.previous.points.length, missing: check.missing };
+    return [{ kind: "derive", project_id: theme.project_id, session_id: null, target_id: null, body }];
+  }, (tx) => opts.fence?.(tx));
+  return result!;
+}
+
 // ---------- 待重算 ----------
 
 /** 全部脏主题，按 id 排序；`projectId` 只限本项目的主题（全局主题只在不限项目时出现）。 */

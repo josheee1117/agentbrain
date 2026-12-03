@@ -14,7 +14,7 @@ import { createInterface } from "node:readline/promises";
 import { checkAnchors, parseAnchor, type Alternative, type Host, type PropKind, type Proposition, type Scene, type SourcePointer, type TagBody, type Theme, SCENES } from "./l2.ts";
 import { embed, loadEmbedConfig, readKey } from "./embed.ts";
 import { expandImport, expandSource, latestAnchor } from "./source.ts";
-import { firstLine, LINK_LABEL, linkIndex, linkSummary, stateMark as linkState } from "./links.ts";
+import { firstLine, type Link, LINK_LABEL, linkIndex, stateMark as linkState } from "./links.ts";
 import { ancestors, detectHost, locateTranscript, pickHost } from "./host.ts";
 import type { Detection } from "./host.ts";
 import { isRegistryHome, loadRegistry, registryDir, resolveProject, type RegistryEntry } from "./registry.ts";
@@ -25,6 +25,8 @@ import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
 import { formatSceneBackfill, runSceneBackfill } from "./scene-backfill.ts";
 import { formatThemeBackfill, planThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
 import { formatKnowledgeBuild, planKnowledgeBuild, runKnowledgeBuild } from "./knowledge-build.ts";
+import { pinPreviousKnowledge } from "./knowledge.ts";
+import { formatKnowledgeUpdates, themeLine as themeRow, themesOfHits, themesOfScenes } from "./knowledge-read.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
 import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, formatRecheck, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject } from "./changeverify.ts";
@@ -51,21 +53,19 @@ import { configForHost, loadReviewConfig, QuotaExhausted, type CallStat } from "
 import { runSetup, STEPS, type Step } from "./setup.ts";
 import { reviewList, sourceClock } from "./expiry.ts";
 import { fmtCounts, statusLine, statusReport } from "./status.ts";
-import { confirmedLine, disputed, KIND_LABEL, quoteLines, searchDetail, short, trustMark, writtenLine } from "./present.ts";
+import { confirmedLine, disputed, KIND_LABEL, quoteLines, short, trustMark, writtenLine } from "./present.ts";
 import { execFileSync } from "node:child_process";
 import { displayPath, importPensieve, planImport, type PlanInput } from "./pensieve.ts";
 import { agentbrainHome as home, recordHookError, type HookReason, type HookSite } from "../integrations/agy/hook-errors.ts";
 
 const RECALL_EMBED_TIMEOUT_MS = 3000;
 const GET_MAX_NEIGHBORS = 3;
-/** ab search 前几条显示全文（§11.5 (ii)）。 */
+/** ab search 前几条显示一整行正文（§8.11.4，2026-12-01 起只给一行，背景走 ab get）。 */
 const SEARCH_FULL_ROWS = 8;
 /** ab search 一共取多少条：第 SEARCH_FULL_ROWS+1 名到这里每条一行（§11.6 (i)，代码常量，§2.2）。 */
 const SEARCH_MAX_HITS = 16;
 /** 第 9–16 名那一行正文最多显示的字数。 */
 const SEARCH_BRIEF_CHARS = 60;
-/** 前 8 条全文里带 body 的条目显示正文前多少字（§8.11.4）。 */
-const SEARCH_BODY_CHARS = 300;
 const KINDS: PropKind[] = ["rule", "decision", "pitfall", "note"];
 const SCOPE_LABEL = (p: Proposition, names: Map<string, string>) =>
   p.project_id === null ? "全局" : (names.get(p.project_id) ?? "未知项目");
@@ -588,7 +588,12 @@ function cmdInbox(argv: string[]): void {
       return;
     }
     if (values.json) process.stdout.write(JSON.stringify(res) + "\n");
-    else console.log(formatInboxText(res, { kind }));
+    else {
+      console.log(formatInboxText(res, { kind }));
+      // 知识更新只通知，不是待确认项：不算进上面的条数，--kind 筛特定待确认类型时不插
+      const updates = kind ? "" : formatKnowledgeUpdates(res.knowledge_updates);
+      if (updates) console.log(updates);
+    }
   } finally {
     handle.cleanup();
   }
@@ -715,6 +720,18 @@ async function cmdRemember(argv: string[]): Promise<void> {
   }
 }
 
+/**
+ * 搜索结果逐级展开（§8.11.4，2026-12-01 用户定）：search 每条只给一行，背景走 ab get，原话走 ab get --expand。
+ * 冲突和待确认纠正仍在行内（disputed），不能藏到 ab get 里（§11.3）。
+ */
+const SEARCH_THEME_HINT = "主题的要点、引用和成员用 ab get <主题 id>；下面是命中的条目";
+const SEARCH_EXPAND_HINT = "背景（为什么、正文、关联）用 ab get <id>；当时的原话加 --expand";
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+const linkCount = (links: Map<string, Link[]>, id: string) => {
+  const n = links.get(id)?.length ?? 0;
+  return n ? `（关联 ${n}，ab get 看）` : "";
+};
+
 async function cmdSearch(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -767,13 +784,19 @@ async function cmdSearch(argv: string[]): Promise<void> {
       const rows = [...props.values()]
         .filter((p) => p.state === "active" && (!onlyKind || p.kind === onlyKind) && p.scenes.some((s) => scenes.includes(s)) && inScope(p))
         .sort((a, b) => b.seq - a.seq);
+      // 先列知识（单 41）：范围内有匹配该场景要点的主题；--kind 只筛条目，不筛主题
+      const themeRows = themesOfScenes(projection, scenes, (id) => projects === "all" || (id === null ? includeGlobal : projects.includes(id)));
+      if (themeRows.length) {
+        console.log("知识（主题）:");
+        for (const t of themeRows) console.log(`  ${themeRow(t.theme, t.points)}`);
+        console.log(SEARCH_THEME_HINT);
+      }
       if (!rows.length) console.log(`没有该场景的${onlyKind ? KIND_LABEL[onlyKind] : "条目"}。`);
       const links = linkIndex(props, projection.relations);
       for (const p of rows) {
-        console.log(`[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${searchDetail(p.text, p)}`);
-        const rel = linkSummary(links.get(p.id) ?? [], props, short);
-        if (rel) console.log(`  关联: ${rel}`);
+        console.log(`[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${oneLine(p.text)}${linkCount(links, p.id)}`);
       }
+      if (rows.length) console.log(SEARCH_EXPAND_HINT);
       telemetry(() => {
         const ctx = detectCtx(store, process.cwd());
         const now = new Date();
@@ -794,24 +817,30 @@ async function cmdSearch(argv: string[]): Promise<void> {
     if (!hits.length) {
       console.log("没有匹配的记忆。");
     }
+    // 先列知识（单 41）：命中条目所在的主题，每条一行；标脏的照常列，标"更新中"
+    const hitThemes = themesOfHits(projection, hits.map((h) => h.id), (id) => projects === "all" || (id === null ? includeGlobal : projects.includes(id)));
+    if (hitThemes.length) {
+      console.log("知识（主题）:");
+      for (const t of hitThemes) console.log(`  ${themeRow(t)}`);
+      console.log(SEARCH_THEME_HINT);
+    }
     const links = linkIndex(props, projection.relations);
     hits.slice(0, SEARCH_FULL_ROWS).forEach((h) => {
       const p = props.get(h.id);
       const scope = p ? SCOPE_LABEL(p, names) : "未知";
       const mark = p ? marks(p) : "";
-      // 正文用投影里的 p.text：命中里的 text 是索引文本（正文 + why），用它会把 why 打两遍
-      console.log(`[${short(h.id)}] ${scope} ${KIND_LABEL[h.kind]}${mark}${hitMark(h)}${p ? linkState(p) : ""}${p ? disputed(p) : ""}: ${searchDetail(p ? p.text : h.text, p)}`);
-      const rel = p ? linkSummary(links.get(p.id) ?? [], props, short) : "";
-      if (rel) console.log(`  关联: ${rel}`);
+      // 正文用投影里的 p.text：命中里的 text 是索引文本（正文 + why + body）
+      console.log(`[${short(h.id)}] ${scope} ${KIND_LABEL[h.kind]}${mark}${hitMark(h)}${p ? linkState(p) : ""}${p ? disputed(p) : ""}: ${oneLine(p ? p.text : h.text)}${p ? linkCount(links, p.id) : ""}`);
     });
     const more = hits.slice(SEARCH_FULL_ROWS);
     if (more.length) {
-      console.log(`更多（第 ${SEARCH_FULL_ROWS + 1}–${SEARCH_FULL_ROWS + more.length} 名，看全文用 ab get）:`);
+      console.log(`更多（第 ${SEARCH_FULL_ROWS + 1}–${SEARCH_FULL_ROWS + more.length} 名）:`);
       for (const h of more) {
         const p = props.get(h.id);
         console.log(`  [${short(h.id)}] ${p ? SCOPE_LABEL(p, names) : "未知"} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}${hitMark(h)}${p ? linkState(p) : ""}: ${firstLine(p ? p.text : h.text, SEARCH_BRIEF_CHARS)}`);
       }
     }
+    if (hits.length) console.log(SEARCH_EXPAND_HINT);
     if (degraded) console.log(`（仅全文检索：${reason ?? degraded}${crossProject && !cross ? "；跨项目段也要算查询向量，这次没查" : ""}）`);
     let crossIds: string[] = [];
     if (cross && (cross.hits.length || cross.pending > 0)) {
@@ -869,6 +898,7 @@ function knowledgeLines(theme: Theme): string[] {
   const k = theme.knowledge;
   if (!k) return [!theme.dirty ? "知识: 没有" : theme.run !== undefined ? "知识: 尚未生成（存量主题，用 ab knowledge --build 生成）" : "知识: 更新中（后台生成）"];
   const stale = theme.dirty ? "，更新中（下面是上一版）" : "";
+  const pinned = k.pinned ? "，已按 ab knowledge revert 钉回上一版（依据变化后自动重算）" : "";
   const rows = k.points.map((pt, i) => [
     `  ${i + 1}. ${firstLine(pt.text, KNOWLEDGE_TEXT_CHARS)}`,
     `引用 ${pt.cites.map(short).join("、")}`,
@@ -877,7 +907,7 @@ function knowledgeLines(theme: Theme): string[] {
     pt.conflict ? `冲突 ${pt.conflict.map(short).join("、")}` : "",
     pt.confirmed ? "全部已确认" : "含未确认",
   ].filter(Boolean).join(" | "));
-  return [`知识（${k.points.length} 个要点，原句生成${stale}）:`, ...rows];
+  return [`知识（${k.points.length} 个要点，原句生成${pinned}${stale}）:`, ...rows];
 }
 
 function cmdGet(argv: string[]): void {
@@ -1613,7 +1643,7 @@ async function cmdThemes(argv: string[]): Promise<void> {
   }
 }
 
-const KNOWLEDGE_USAGE = "用法: ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json]";
+const KNOWLEDGE_USAGE = "用法: ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json] | ab knowledge revert <主题 id 前缀>";
 
 /** ab knowledge 的参数校验：非法输入在这里一次拒掉，之后相信合同。 */
 function parseKnowledgeArgs(argv: string[]): { project?: string; limit?: number; dryRun: boolean; json: boolean } {
@@ -1637,6 +1667,7 @@ function parseKnowledgeArgs(argv: string[]): { project?: string; limit?: number;
 
 /** ab knowledge --build：存量主题的原句知识批量生成（B2）。零模型，derive 事件带运行 id，ab revert 整次撤销。 */
 function cmdKnowledge(argv: string[]): void {
+  if (argv[0] === "revert") return cmdKnowledgeRevert(argv.slice(1));
   const { json, ...parsed } = parseKnowledgeArgs(argv);
   const opts = { ...parsed, home: home() };
   // 预演只算计划：读快照，不创建、不迁移真实库
@@ -1659,6 +1690,27 @@ function cmdKnowledge(argv: string[]): void {
   } finally {
     if (handle) handle.cleanup();
     else store.close();
+  }
+}
+
+/** ab knowledge revert <主题 id>：把该主题钉回上一版知识，直到它的依据（成员或成员内容）下次变化时后台自动重算（单 41）。 */
+function cmdKnowledgeRevert(argv: string[]): void {
+  const { positionals } = parseArgs({ args: argv, options: {}, strict: true, allowPositionals: true });
+  if (positionals.length !== 1) die(KNOWLEDGE_USAGE);
+  const store = open();
+  try {
+    const hits = [...store.project().themes.values()].filter((t) => t.id.startsWith(positionals[0]));
+    if (hits.length !== 1) die(hits.length === 0 ? `找不到主题: ${positionals[0]}` : `前缀不唯一，匹配了 ${hits.length} 个主题: ${positionals[0]}`);
+    let pinned;
+    try {
+      pinned = pinPreviousKnowledge(store, hits[0].id);
+    } catch (e) {
+      die(e instanceof Error ? e.message : String(e));
+    }
+    console.log(`已把主题 [${hits[0].id}] 钉回上一版（${pinned.points} 个要点）；成员或成员内容下次变化时后台自动重算，不是永久钉住。`);
+    if (pinned.missing.length) console.log(`注意：上一版和现在的成员对不上：${pinned.missing.slice(0, 3).join("；")}${pinned.missing.length > 3 ? `…共 ${pinned.missing.length} 处` : ""}`);
+  } finally {
+    store.close();
   }
 }
 
@@ -2465,7 +2517,7 @@ const USAGE = `用法:
   ab recall [--hook] [文本…]            按文本检索相关记忆，或用 --hook 在会话首轮注入偏好
                                     --hook 从 stdin 读 JSON；第 2 轮起仅在条件命中时注入记忆线索
   ab search <关键词…> [--kind <种类>] [--project <项目名> | --all] [--archived]
-                                    前 8 条全文并列出关联（带详情正文的显示前 300 字和 ab get 提示），第 9–16 名每条一行
+                                    每条一行：前 8 条完整正文，第 9–16 名截断；背景用 ab get <id>，原话加 --expand
                                     在已登记项目目录里还会多出一段「其他项目里相近的」（相似度 ≥0.65 的前 3 条）
   ab search --scene <design,code,test,review> [--kind <种类>]
                                     只列出该场景的全部条目（含未确认；--kind 再按种类筛；不和关键词、--archived 同用）
@@ -2495,6 +2547,8 @@ const USAGE = `用法:
                                     存量场景回填：抽取模型给 active、场景为空、非偏好的条目判场景，非空才写 tag 事件（带运行 id）；用户确认过的条目也加，报告单独计数；空场景也算判过，撤销前不重判；逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 不调模型
   ab themes --backfill [--project <名>] [--limit N] [--concurrency 1-8] [--dry-run] [--json]
                                     存量主题归属回填：给已判过关系的 active 条目判属于哪些主题（一条可属多个；没有讲同一件事的邻居就不入主题）；join / leave 事件带运行 id，逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待判数与预计调用次数，不调模型；有一批模型没判成退出码为 1
+  ab knowledge revert <主题 id 前缀>
+                                    把该主题钉回上一版知识（写一个 derive 事件），直到它的依据（成员或成员内容）下次变化时后台自动重算；不是永久钉住；上一版引用了已退出的条目时拒绝
   ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json]
                                     存量主题的原句知识批量生成：给脏主题（没有知识、成员或成员内容变了）用成员原句生成要点（引用、适用条件、场景、冲突），不调模型；内容没变只写核对事件；derive 事件带运行 id，逐主题结果写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待处理主题数；有主题没过校验退出码为 1。后台排空自己维护新增主题的知识，存量主题（批量运行建立、从没有过知识）留给本命令
   ab revert <run> [--dry-run] [--reason <文字>]

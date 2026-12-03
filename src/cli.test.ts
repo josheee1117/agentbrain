@@ -702,12 +702,10 @@ test("关联双向显示：被补充、合并自（对方已归档，标状态�
   assert.equal(s.code, 0, s.err);
   const rowA = s.out.split("\n").findIndex((l) => l.startsWith(`[${id8(a)}]`));
   assert.ok(rowA >= 0, s.out);
-  const relA = s.out.split("\n").slice(rowA + 1).find((l) => l.startsWith("  关联: "));
-  assert.ok(relA, `a 后面应有关联行：\n${s.out}`);
-  assert.match(relA!, new RegExp(`被 \\[${id8(b)}\\] 补充`), "反向：a 能看到补充它的 b");
-  assert.match(relA!, new RegExp(`合并自 \\[${id8(c)}\\]（已归档）`), "反向：a 能看到并入它的已归档 c，并标状态");
+  const rowLine = s.out.split("\n")[rowA];
+  assert.match(rowLine, /（关联 2，ab get 看）$/, `a 的结果行只带关联数（被 b 补充、合并自 c），细节走 ab get：\n${s.out}`);
+  assert.doesNotMatch(s.out, /^  关联: /m, "search 不再展开关联行（§8.11.4 2026-12-01）");
   assert.doesNotMatch(s.out, new RegExp(`^\\s*\\[${id8(c)}\\]`, "m"), "已归档的 c 不变成结果行（全文行和第 9–16 名一行版都不算）");
-  assert.match(s.out, new RegExp(`补充了 \\[${id8(a)}\\]`), "正向：b 的行显示补充了 a");
 
   const g = ab(["get", id8(a)], alpha, own);
   assert.equal(g.code, 0, g.err);
@@ -721,7 +719,7 @@ test("关联双向显示：被补充、合并自（对方已归档，标状态�
   assert.match(gc.out, new RegExp(`撤销用 ab archive --reactivate ${id8(c)}`));
 });
 
-test("搜索结果的关联行最多列 3 个，多的提示用 ab get；ab get 全部列出", async () => {
+test("搜索结果只给关联数，ab get 全部列出", async () => {
   const { own, store, put, relate } = await linkFixtureStore("links-overflow");
   const a = put("日志采样率总决定");
   const subs = [1, 2, 3, 4].map((i) => put(`日志采样第${i}条细则`));
@@ -729,9 +727,8 @@ test("搜索结果的关联行最多列 3 个，多的提示用 ab get；ab get 
   store.close();
   const s = ab(["search", "日志采样率总决定"], alpha, own);
   assert.equal(s.code, 0, s.err);
-  const lines = s.out.split("\n");
-  const rel = lines[lines.findIndex((l) => l.startsWith(`[${a.slice(0, 8)}]`)) + 1];
-  assert.match(rel, /^  关联: (被 \[[0-9a-f]{8}\] 补充；){3}另有 1 个，ab get 看$/, s.out);
+  const row = s.out.split("\n").find((l) => l.startsWith(`[${a.slice(0, 8)}]`))!;
+  assert.match(row, /（关联 4，ab get 看）$/, s.out);
   const g = ab(["get", a.slice(0, 8)], alpha, own).out;
   for (const x of subs) assert.match(g, new RegExp(`  被它补充 \\[${x.slice(0, 8)}\\]`));
 });
@@ -749,13 +746,13 @@ test("冲突两边都显示；被确认的纠正替代后，新条和旧条（�
   assert.equal(s.code, 0, s.err);
   assert.match(s.out, new RegExp(`与 \\[${id8(a)}\\] 冲突`));
   assert.match(s.out, new RegExp(`与 \\[${id8(b)}\\] 冲突`), "两端都要看到对方");
-  assert.match(s.out, new RegExp(`纠正了 \\[${id8(old)}\\]（已被替代）`), s.out);
+  assert.match(s.out.split("\n").find((l) => l.startsWith(`[${id8(fix)}]`))!, /（关联 1，ab get 看）$/, s.out);
   const g = ab(["get", id8(old)], alpha, own);
   assert.equal(g.code, 0, g.err);
   assert.match(g.out, new RegExp(`  被它纠正 \\[${id8(fix)}\\] alpha 决定\\[用户确认\\]: 队列消费者改用 4 线程`));
 });
 
-test("search 里 why 只打一遍（回归：之前正文用了索引文本，why 出现两次）", async () => {
+test("search 结果行不带 why（§8.11.4 2026-12-01），正文用投影里的 text 不用索引文本", async () => {
   const own = join(dir, "search-why-once");
   mkdirSync(own, { recursive: true });
   // 配上假 embedding，走混合检索（向量命中的 text 同样是正文 + why）
@@ -765,11 +762,11 @@ test("search 里 why 只打一遍（回归：之前正文用了索引文本，wh
   const s = ab(["search", "发布流程"], alpha, own);
   assert.equal(s.code, 0, s.err);
   assert.doesNotMatch(s.out, /仅全文检索/, "确实走了混合检索");
-  assert.equal(s.out.split("周五上线出过两次事故").length - 1, 1, s.out);
-  assert.match(s.out, /alpha 决定\[用户确认\]\[字面\+相似 1\.00\]: 发布流程改为周四冻结\n  为什么: 周五上线出过两次事故/);
+  assert.doesNotMatch(s.out, /周五上线出过两次事故/, `search 只给一行，why 走 ab get：\n${s.out}`);
+  assert.match(s.out, /alpha 决定\[用户确认\]\[字面\+相似 1\.00\]: 发布流程改为周四冻结\n/);
 });
 
-test("search 前 8 条全文，第 9–16 名每条一行，再往后不出", async () => {
+test("search 前 8 条一行完整正文，第 9–16 名一行截断，再往后不出，结尾提示逐级展开", async () => {
   const { own, store, put } = await linkFixtureStore("search-rank-16");
   const long = "，后面还有很长很长的一段说明文字用来检查一行显示会截断而不是整段铺开".repeat(3);
   const ids = Array.from({ length: 18 }, (_, i) => put(`灰度开关第${i + 1}号规定${long}`, { why: `理由${i + 1}` }));
@@ -778,7 +775,7 @@ test("search 前 8 条全文，第 9–16 名每条一行，再往后不出", as
   assert.equal(s.code, 0, s.err);
   const lines = s.out.split("\n");
   const full = lines.filter((l) => /^\[[0-9a-f]{8}\]/.test(l));
-  const head = lines.findIndex((l) => l === "更多（第 9–16 名，看全文用 ab get）:");
+  const head = lines.findIndex((l) => l === "更多（第 9–16 名）:");
   assert.equal(full.length, 8, s.out);
   assert.ok(head > 0, s.out);
   const brief = lines.slice(head + 1).filter((l) => /^  \[[0-9a-f]{8}\]/.test(l));
@@ -791,7 +788,9 @@ test("search 前 8 条全文，第 9–16 名每条一行，再往后不出", as
     const body = l.slice(l.indexOf(": ") + 2);
     assert.ok([...body].length <= 61, `一行版正文应截断：${l}`);
   }
-  assert.ok(full.every((l) => l.includes(long.slice(0, 20))), "前 8 条是全文");
+  assert.ok(full.every((l) => l.includes(long.slice(0, 20)) && !l.includes("理由")), "前 8 条是一整行正文，不带 why");
+  assert.equal(lines.slice(0, head).filter((l) => /^  /.test(l)).length, 0, `前 8 条之间没有缩进的展开行：\n${s.out}`);
+  assert.match(s.out, /\n背景（为什么、正文、关联）用 ab get <id>；当时的原话加 --expand\n/, "结尾提示逐级展开");
   // 排序不变（§11.4）：前 8 条与检索默认 8 条的结果、顺序一致
   const { Store } = await import("./store.ts");
   const s8 = new Store(join(own, "store.db"), join(own, "index.db"));
@@ -1739,7 +1738,7 @@ test("§8.11 写入口：规则不能带正文、超长和密钥报错退出 1�
   assert.match(g2, /新方案：新原因/);
 });
 
-test("§8.11 search 前 8 条显示 body 前 300 字和 ab get 提示", async () => {
+test("§8.11.4 search 不显示详情正文，正文在 ab get", async () => {
   const own = join(dir, "kd-search-body");
   mkdirSync(own, { recursive: true });
   const bodyFile = join(dir, "kd-b4.md");
@@ -1749,10 +1748,9 @@ test("§8.11 search 前 8 条显示 body 前 300 字和 ab get 提示", async ()
   const id = r.out.match(/\[([0-9a-f]{8})\]/)![1];
   const s = ab(["search", "详情检索样例"], alpha, own);
   assert.equal(s.code, 0, s.err);
-  assert.match(s.out, new RegExp(`正文: ${"甲".repeat(300)}…`));
-  assert.match(s.out, new RegExp(`ab get ${id} 看全文`));
-  assert.doesNotMatch(s.out, /尾巴不应出现/);
-  assert.doesNotMatch(ab(["search", "详情检索样例"], alpha, own).out, /为什么: 甲/, "body 不走 why 那行");
+  assert.doesNotMatch(s.out, /甲甲/, `search 不显示详情正文：\n${s.out}`);
+  assert.match(s.out, new RegExp(`^\\[${id}\\] .*: 详情检索样例$`, "m"));
+  assert.match(ab(["get", id], alpha, own).out, /甲{300}/, "详情正文在 ab get 里");
 });
 
 test("§8.11 ab get --expand：原对话不在时先列库里存的原话，再说原对话不可用", async () => {

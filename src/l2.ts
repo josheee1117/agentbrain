@@ -318,6 +318,8 @@ export interface DeriveBody extends RunTagged {
   /** 依赖的会话：成员来源会话 ∪ 决定成员归属与关系的事件会话（B3 清除反查用），排序。 */
   sessions: string[];
   check: { ok: boolean; missing: string[] };
+  /** `ab knowledge revert` 写的钉回事件：它把哪一版 derive 事件的要点原样钉回来。basis 取当时的现状，依据下次变化时照常标脏重算（单 41）。 */
+  pinned?: string;
   /** 清除反查后留下的空骨架：要点、依据、依赖会话都已抹，points 为 [] 的版本和成员对不上，主题标脏后重算。 */
   scrubbed?: true;
 }
@@ -326,7 +328,11 @@ export interface DeriveBody extends RunTagged {
 export interface ThemeKnowledge {
   event_id: string;
   seq: number;
+  /** 这一版 derive 事件的时间（ab inbox 的"知识更新"按它算最近 N 天）。 */
+  ts: string;
   points: KnowledgePoint[];
+  /** 这一版是 ab knowledge revert 钉回来的（见 DeriveBody.pinned）。 */
+  pinned: boolean;
   basis: Record<string, string>;
   groups: string[];
 }
@@ -342,6 +348,8 @@ export interface Theme {
   /** 写过本主题 member 事件的会话（含 leave），排序；清除反查要用。 */
   member_sessions: string[];
   knowledge: ThemeKnowledge | null;
+  /** 上一版：当前版之前最近一个要点不同的版本（ab knowledge revert 钉回它；inbox 的增删要点数跟它比）。没有为 null。 */
+  previous: { event_id: string; seq: number; ts: string; points: KnowledgePoint[] } | null;
   /** 没有知识（有成员时）、成员集合或任一成员 fp 和依据快照不同、重复分组变了；成员全空时只有残留的非空知识才算。 */
   dirty: boolean;
 }
@@ -669,7 +677,7 @@ function memberLists(props: Map<string, Proposition>, state: MemberState): Map<s
   }
   const themes = new Map<string, Theme>();
   for (const [id, meta] of state.themeMeta) {
-    themes.set(id, { id, ...meta, members: [], member_sessions: [...(state.sessions.get(id) ?? [])].sort(), knowledge: null, dirty: false });
+    themes.set(id, { id, ...meta, members: [], member_sessions: [...(state.sessions.get(id) ?? [])].sort(), knowledge: null, previous: null, dirty: false });
   }
   for (const [entry, set] of state.joined) {
     const p = props.get(entry)!;
@@ -715,12 +723,20 @@ export function duplicatePairs(memberIds: readonly string[], relations: readonly
  * 一个主题的知识：最近一次 points 非空的版本；basis 和 groups 取"指向这一版的"最近一次核对（核对事件把它们更新到当时的现状），没有就用版本自己的。
  * 核对事件只认 of 指向本版本的：新版被 ab revert 跳过后，指向被撤版本的核对事件说的是别的成员集合，拼到旧版上会把新成员静默丢掉还不标脏。
  */
-function knowledgeOf(events: { id: string; seq: number; body: DeriveBody }[]): ThemeKnowledge | null {
-  const version = [...events].reverse().find((e) => e.body.points !== null);
+interface DeriveRow { id: string; seq: number; ts: string; body: DeriveBody }
+
+function knowledgeOf(events: DeriveRow[]): { knowledge: ThemeKnowledge; previous: Theme["previous"] } | null {
+  const versions = events.filter((e) => e.body.points !== null);
+  const version = versions[versions.length - 1];
   if (!version) return null;
   const check = [...events].reverse().find((e) => e.seq > version.seq && e.body.points === null && e.body.of === version.id);
   const current = check ?? version;
-  return { event_id: version.id, seq: version.seq, points: version.body.points!, basis: current.body.basis, groups: current.body.groups };
+  const now = JSON.stringify(version.body.points);
+  const before = [...versions.slice(0, -1)].reverse().find((e) => JSON.stringify(e.body.points) !== now);
+  return {
+    knowledge: { event_id: version.id, seq: version.seq, ts: version.ts, pinned: version.body.pinned !== undefined, points: version.body.points!, basis: current.body.basis, groups: current.body.groups },
+    previous: before ? { event_id: before.id, seq: before.seq, ts: before.ts, points: before.body.points! } : null,
+  };
 }
 
 /** 标脏（§5.7"标脏"）：确定性，零模型。成员全空的主题只在还留着非空知识时才算脏（要写一版空知识清掉）。 */
@@ -760,7 +776,7 @@ export function fold(rows: EventRow[]): Projection {
   const members: MemberState = { joined: new Map(), themeMeta: new Map(), sessions: new Map(), revertedThemes: new Map(), staleBefore: new Map() };
   /** 本条模型判过、还没定下来的 unsure 对：只要还有，同题的确定关系就不能解除"关系未判定"。 */
   const openUnsure = new Map<string, Set<string>>();
-  const derives = new Map<string, { id: string; seq: number; body: DeriveBody }[]>();
+  const derives = new Map<string, DeriveRow[]>();
   for (const r of rows) {
     if (r.kind === "purge") continue;
     if (!KNOWN_KINDS.has(r.kind)) {
@@ -793,7 +809,7 @@ export function fold(rows: EventRow[]): Projection {
       const b = JSON.parse(r.body) as DeriveBody;
       let list = derives.get(b.theme);
       if (!list) derives.set(b.theme, (list = []));
-      list.push({ id: r.id, seq: r.seq, body: b });
+      list.push({ id: r.id, seq: r.seq, ts: r.ts, body: b });
       continue;
     }
     if (r.kind === "remember") {
@@ -1073,7 +1089,9 @@ export function fold(rows: EventRow[]): Projection {
   // 指纹最后算：pending_corrections、superseded_by、superseded_draft、conflicts 都是上面几轮才定下来的
   for (const p of props.values()) p.fp = fingerprint(p);
   for (const t of themes.values()) {
-    t.knowledge = knowledgeOf(derives.get(t.id) ?? []);
+    const k = knowledgeOf(derives.get(t.id) ?? []);
+    t.knowledge = k?.knowledge ?? null;
+    t.previous = k?.previous ?? null;
     t.dirty = isDirty(t, props, duplicates);
   }
   return { props, themes, relations, conflict_pairs, orphans, detail_ignored, unknown, reverted, ephemeral, purged };

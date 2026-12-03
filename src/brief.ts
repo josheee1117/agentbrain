@@ -1,6 +1,6 @@
 /** ab brief（设计 §7.1）：开工时注入的全局规则 + 当前项目的坑与规则。只拼文本，不写 stdout、不退出进程。 */
 import type { Store } from "./store.ts";
-import { SCENES, type PropKind, type Proposition, type Scene } from "./l2.ts";
+import { SCENES, type KnowledgePoint, type PropKind, type Proposition, type Scene, type Theme } from "./l2.ts";
 import { isRegistryHome, loadRegistry, resolveProject } from "./registry.ts";
 import { active, disputed, short, stalePrefix, TRUST_LABEL } from "./present.ts";
 import { staleBlocked, staleWarning } from "./visibility.ts";
@@ -35,14 +35,57 @@ function counts(list: Proposition[]): string {
   return `坑 ${n("pitfall")}、规则 ${n("rule")}、决定 ${n("decision")}`;
 }
 
-/** 换行（含连续空白行）压成 " / "，不丢后半段。放不下的整条不放，计入 hidden。 */
-function lines(list: Proposition[], kinds: PropKind[], budget: number, used: string[], maxItems = Infinity, bySpecificity = false): { text: string; hidden: number } {
+/** 一个进 brief 的知识要点：全部引用都合格（单 41，plan §8 读路径）。 */
+interface PointRow {
+  theme: Theme;
+  point: KnowledgePoint;
+  /** 引用的条目（读时的当前状态，资格和标记都按它们算）。 */
+  cites: Proposition[];
+  redline: boolean;
+  seq: number;
+}
+
+/** 知识要点和条目一起排时的共享状态：已经以要点出现的条目不再单独出现；要点行用主题 id 当标签，记下引用条目对应哪一行。 */
+interface KnowledgeShare {
+  covered: Set<string>;
+  aliases: Map<string, string>;
+}
+
+function pointLine(r: PointRow): string {
+  const trusts = [...new Set(r.cites.filter((c) => c.confirmed_by && c.confirmed_by !== "user").map((c) => TRUST_LABEL[c.confirmed_by!]))];
+  const trust = trusts.length ? `（${trusts.join("、")}）` : "";
+  const conds = r.point.conditions.length ? `（条件：${r.point.conditions.map((c) => c.replace(/\s+/g, " ").trim()).join("；")}）` : "";
+  const stale = r.cites.find((c) => staleWarning(c));
+  const marks = [...new Set(r.cites.map((c) => disputed(c)))].join("");
+  return `- [${r.theme.id}] ${stale ? stalePrefix(stale) : ""}${r.point.text.split(/\n+/).map((s) => s.trim()).filter(Boolean).join(" / ")}${conds}${trust}${marks}\n`;
+}
+
+/**
+ * 换行（含连续空白行）压成 " / "，不丢后半段。放不下的整条不放，计入 hidden。
+ * share 给了就先排知识要点、再排条目；已经以要点出现的条目跳过（它们不算 hidden）。
+ */
+function lines(list: Proposition[], kinds: PropKind[], budget: number, used: string[], maxItems = Infinity, bySpecificity = false, points: PointRow[] = [], share?: KnowledgeShare): { text: string; hidden: number } {
   const rows = list
     .filter((p) => kinds.includes(p.kind))
     .sort((a, b) => (Number(b.redline) - Number(a.redline)) || (bySpecificity ? (a.scenes.length - b.scenes.length) || (b.seq - a.seq) : b.seq - a.seq));
   let text = "";
   let shown = 0;
-  for (const p of rows) {
+  let hidden = 0;
+  for (const r of [...points].sort((a, b) => (Number(b.redline) - Number(a.redline)) || (b.seq - a.seq))) {
+    if (share && r.cites.every((c) => share.covered.has(c.id))) continue;
+    const line = pointLine(r);
+    if (shown >= maxItems || text.length + line.length > budget) { hidden++; continue; }
+    text += line;
+    shown++;
+    for (const c of r.cites) {
+      share?.covered.add(c.id);
+      share?.aliases.set(c.id, `- [${r.theme.id}]`);
+      used.push(c.id);
+    }
+  }
+  const left = share ? rows.filter((p) => !share.covered.has(p.id)) : rows;
+  let shownRows = 0;
+  for (const p of left) {
     if (shown >= maxItems) break;
     // §12.6.7 T1：不是用户确认的条目标出转正来源；没标的就是用户确认过的（见 TRUST_LEGEND）
     const trust = p.confirmed_by && p.confirmed_by !== "user" ? `（${TRUST_LABEL[p.confirmed_by]}）` : "";
@@ -51,8 +94,9 @@ function lines(list: Proposition[], kinds: PropKind[], budget: number, used: str
     text += line;
     used.push(p.id);
     shown++;
+    shownRows++;
   }
-  return { text, hidden: rows.length - shown };
+  return { text, hidden: hidden + left.length - shownRows };
 }
 
 const CLOSE = "\n</agentbrain>\n";
@@ -320,8 +364,27 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
   );
   let hidden = 0;
   const body: string[] = [];
+  // 知识要点（单 41）：逐要点按读时的引用条目当前状态判资格——引用都在本次 brief 能出现的条目里才进；
+  // 混了合格与不合格依据的要点不进，其中合格的条目照常以原文出现。要点归到引用它的最靠前的一段，和那一段的条目一起排。
+  const sectionOf = new Map<string, number>();
+  sections.forEach((s, i) => generalRows(s).filter((p) => s.kinds.includes(p.kind)).forEach((p) => { if (!sectionOf.has(p.id)) sectionOf.set(p.id, i); }));
+  sceneRows.forEach((p) => { if (!sectionOf.has(p.id)) sectionOf.set(p.id, sections.length); });
+  const pointsFor: PointRow[][] = Array.from({ length: sections.length + 1 }, () => []);
+  const seenPoints = new Set<string>();
+  const proj = store.project();
+  for (const theme of proj.themes.values()) {
+    for (const point of theme.knowledge?.points ?? []) {
+      if (!point.cites.length || !point.cites.every((id) => sectionOf.has(id))) continue;
+      const key = `${point.cites.join(",")}|${point.text}`;
+      if (seenPoints.has(key)) continue;
+      seenPoints.add(key);
+      const cites = point.cites.map((id) => proj.props.get(id)!);
+      pointsFor[Math.min(...point.cites.map((id) => sectionOf.get(id)!))].push({ theme, point, cites, redline: cites.some((c) => c.redline), seq: Math.max(...cites.map((c) => c.seq)) });
+    }
+  }
+  const share: KnowledgeShare = { covered: new Set(), aliases: new Map() };
   sections.forEach((s, i) => {
-    const got = lines(generalRows(s), s.kinds, budgets[i] ?? 0, used, s.maxItems);
+    const got = lines(generalRows(s), s.kinds, budgets[i] ?? 0, used, s.maxItems, false, pointsFor[i], share);
     hidden += got.hidden;
     if (got.text) body.push(s.title + "\n" + got.text.trimEnd());
   });
@@ -337,6 +400,8 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
       used,
       BRIEF_SCENE_MAX_RULES,
       true,
+      pointsFor[sections.length],
+      share,
     );
     if (got.text) body.push(sceneTitle + "\n" + got.text.trimEnd());
     if (got.hidden) sceneNote = `场景还有 ${got.hidden} 条放不下，用 ab search --scene ${scenes.join(",")} 查。`;
@@ -348,7 +413,7 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
   let out = parts.filter(Boolean).join("\n") + CLOSE;
   if (out.length > max) out = out.slice(0, max - 40) + "\n…已截断，用 ab search 查。\n</agentbrain>\n";
   // markUsed / inject_log 只记最终真出现的条目（硬截断兜底时可能丢掉尾部几条）
-  const kept = used.filter((id) => out.includes(`- [${short(id)}]`));
+  const kept = used.filter((id) => out.includes(share.aliases.get(id) ?? `- [${short(id)}]`));
   used.length = 0;
   used.push(...kept);
   return out;

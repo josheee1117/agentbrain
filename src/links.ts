@@ -61,27 +61,6 @@ export function stateMark(p: Proposition): string {
   return p.state === "archived" ? "（已归档）" : p.state === "superseded" ? "（已被替代）" : "";
 }
 
-/** 搜索结果里一行"关联"：每条最多 max 个，超出提示用 ab get。没有关联返回空串。 */
-export function linkSummary(links: Link[], props: ReadonlyMap<string, Proposition>, short: (id: string) => string, max = 3): string {
-  if (!links.length) return "";
-  const phrase = (l: Link) => {
-    const t = props.get(l.id)!;
-    const ref = `[${short(l.id)}]${stateMark(t)}`;
-    switch (l.type) {
-      case "refines": return `补充了 ${ref}`;
-      case "refined_by": return `被 ${ref} 补充`;
-      case "merged_into": return `已并入 ${ref}`;
-      case "merged_from": return `合并自 ${ref}`;
-      case "supersedes": return `纠正了 ${ref}`;
-      case "supersedes_pending": return `提议替代 ${ref}（未生效）`;
-      case "corrected_by": return `被 ${ref} 纠正`;
-      case "conflicts": return `与 ${ref} 冲突`;
-    }
-  };
-  const shown = links.slice(0, max).map(phrase).join("；");
-  return links.length > max ? `${shown}；另有 ${links.length - max} 个，ab get 看` : shown;
-}
-
 /** ab get 里每个关联的标签。 */
 export const LINK_LABEL: Record<LinkType, string> = {
   refines: "补充了",

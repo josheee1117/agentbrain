@@ -1261,13 +1261,22 @@ basis 必须是 user_directive 或 user_confirmed，并提供可定位、可逐�
 #### 8.11.4 读
 
 - **`ab get`**：依次显示 text、why、alternatives（每项后面附它引用的原话）、body、全部原话（含追加来源的，带角色和时间）、归属说明，然后是关联和近邻。`--expand` 在原对话还在时照旧展开；不在时，先列库里存的原话，再说明原对话已不可用。
-- **`ab search`**：前 8 条全文里，decision / note / 带 body 的 pitfall 显示 body 前 300 字和"`ab get <id>` 看全文"。
+- **`ab search`**（2026-12-01 用户改定，取代原"前 8 条显示 body 前 300 字"）：检索走 L3 索引，结果只给索引级的一行，背景按需逐级展开。
+  - 前 8 条每条一行：`[id] 范围 种类[标记][命中方式]（冲突 / 待确认纠正）: 正文`，正文是投影里的 `text`（≤200 字），空白压成一行；不带 why、场景、body、关联明细，有显式关联时行尾只写「（关联 N，ab get 看）」。第 9–16 名照旧一行、正文截前 60 字。
+  - 结尾一行提示：背景（为什么、正文、关联）用 `ab get <id>`，当时的原话加 `--expand`。`--scene` 列举同样一行一条。
+  - 冲突和待确认纠正留在行内，不藏进 `ab get`（§11.3 未解决冲突必须暴露）。
+  - 依据：pm 2026-11-30 离线评估，15 个需求用原话检索，前 8 条平均 3890 字（2666–5572），15/15 超过 1200 字；改成一行后约每条 150 字。§11.3 Memory Card 合同本来就要求简短内容加展开入口。
+  - 已知代价：§11.5 (ii) 当时的依据是"agent 常常不去 `ab get`"，§11.6 评测 13 里关联行让关联题 +7。改后这部分要靠 agent 主动 `ab get`，没有重测答题效果。
 - **跨项目段**：
   - 什么时候出：在已登记项目目录里搜索，没给 `--project` / `--all`，结果末尾多一段「其他项目里相近的：」。pm 目录本来就搜全库，不加这一段。
   - 怎么取：候选先限定为其他项目的 searchable 条目，再按与查询的向量相似度排序，取 ≥0.65 的前 3 条，一行一条带项目名，照常记交付。不从全库 top-N 里事后筛。阈值是 `src/store.ts` 的 `CROSS_PROJECT_MIN_SIM = 0.65`，由 `docs/eval/21-cross-project-threshold.md` 的评测定下。
   - 向量不可用：查询向量算不出（degraded）时不出这一段，并在降级提示里说明。候选里有向量还没补齐的条目（`pending>0`，`src/store.ts:491-513`）时，段尾注明"另有 N 条其他项目的记忆还没算向量，可能漏"。
   - 主会话和子代理都能看到这一段（用户 2026-10-30 选 A，见 8.11.8），`ab search` 不加 `--worker` 之类的参数。
-- brief 不变。
+- **知识层读路径（2026-12-03，单 41，B4）**：
+  - **`ab search` 先列主题**：命中条目所在的主题（范围内、成员没有全部失效，按命中成员数多的在前，最多 5 个）在条目之前列出，每条一行 `[主题 id] 标题（N 个要点[，更新中]）`，标脏时照常列、标"更新中"（读的是上一版要点）；再按上面的格式列条目。`--scene` 列举时先列有匹配要点的主题（要点场景含该场景才算，和条目的 `--scene` 列举一样只收明确带该场景的；N 是匹配的要点数）。主题的要点、引用和成员用 `ab get <主题 id>`。被清除、成员全失效的主题不出现。
+  - **`ab inbox` 加"知识更新"段**：最近 7 天出了新版（`points` 非空的 `derive`，核对事件不算）的主题，每条一行：标题、和上一版比新增 / 去掉几个要点（第一版写"新建"，钉回的标"已钉回上一版"）。只通知，不进待确认条数，不受 `--kind` / `--limit` 影响（`--json` 在 `knowledge_updates` 字段；`--kind` 文本输出里不插）。
+  - **`ab knowledge revert <主题 id>`**：写一个 `derive` 事件（带可选字段 `pinned` = 被钉回的那一版事件 id，不新增事件种类），把上一版（当前版之前最近一个要点不同的版本，`Theme.previous`）的要点原样钉回，`basis` / `groups` 取当前现状，所以主题不脏、读路径用上一版；成员或成员内容下次变化时照常标脏，后台按现状重算出新版，不做永久钉住。上一版引用了已不是成员的条目时拒绝；上一版没覆盖新成员只提示（缺项记进 `check`），新成员的条目在 brief 里仍以原文出现。
+- **brief 的知识要点**：见 §11.10"知识层读路径"。
 
 #### 8.11.5 手写、纠正、整理、导入
 
@@ -2066,6 +2075,8 @@ v1.2 的 Tier0/Tier1/Tier2 是候选实验矩阵，不是 v2 最终实现合同�
 
 **(ii) `ab search` 结果显示全文，不只第一行**
 
+> 2026-12-01 被 §8.11.4 取代：search 只给一行，为什么、场景、正文改到 `ab get`。下文保留当时的设计和依据。
+
 现在每条只打印正文第一行（`src/cli.ts` 的 `h.text.split("\n")[0]`），"为什么"和"场景"要再 `ab get` 一次才看得到，agent 常常不去看。
 
 改前（2026-10-15 用当前代码在临时库里实跑的输出）：
@@ -2109,6 +2120,8 @@ $ ab search e2e
 - 16 是代码常量（§2.2），在 tune 上和 24 比过，24 只多 1～2 题。
 
 **(ii) `ab search` 和 `ab get` 显示双向的显式关联**
+
+> 2026-12-01 起 search 只在行尾给关联数（§8.11.4），关联明细只在 `ab get` 显示；冲突、待确认纠正仍在 search 行内。
 
 - 关联指已经存在的 refines、merged_into、supersedes / superseded_by、conflicts_with、待确认纠正，两个方向都显示，目标是已归档或已替代的也显示，并标出状态。`ab view` 已经这样算了（`src/view.ts` 97–117 行），`ab get` 现在只显示记在本条上的那一半。
 - 不做的事：不展开对方全文，不沿关联继续走，不进每轮召回和 brief。同窗口、同会话、向量近邻这些"隐式关联"不显示（评测 13：每补一题要多带十几到上百条无关条目）。
@@ -2469,7 +2482,7 @@ box 上 `/workspace/agentbrain-review/viewer/`：`overview.png`、`graph.png`、
 | 项 | 变化 |
 |---|---|
 | 每轮上下文 | 去掉命中时 ≤600 字符的召回块和每轮的向量请求；加一句提醒；开关开时再加一句报告要求 |
-| 主动查询 | 模型需要时才发生；`ab search` 返回前 8 条全文加 8 行摘要，单次比召回块长 |
+| 主动查询 | 模型需要时才发生；`ab search` 返回 16 行（前 8 条完整正文、后 8 条截断）加一行展开提示（2026-12-01 起，§8.11.4） |
 | 显示开时 | 回答多一行，不多调模型 |
 | 记录 | 本地写库，不调模型 |
 
@@ -2502,6 +2515,12 @@ box 上 `/workspace/agentbrain-review/viewer/`：`overview.png`、`graph.png`、
 - **存量回填 `ab scenes --backfill`（S2，2026-12-02）**：`ab scenes --backfill [--project <名>] [--kind rule|pitfall|note|decision] [--limit N] [--dry-run] [--json]`。待判是 active、`scenes` 为空、`guidance` 为 false 的条目，且没被未撤销的场景回填运行判过。用 ab 自己配置的抽取模型，每批 10 条，提示词单独成篇（`SCENE_PROMPT_VERSION`，判定标准同抽取提示词的 `suggested_scenes`：只在某阶段用得上才填，全阶段通用填 `[]`），输入是种类、正文、理由、触发条件和详情正文前 500 字。每条结论都写一条 `tag` 事件（模型给空场景就是 `scenes: []`），body 只有 `scenes` 和 `run`，所以 `ab revert <run>` 整次撤销（含全空场景的运行）、场景回到空；不动正文、确认状态和其他标签。用户确认过的条目也加场景（场景只影响按阶段筛选），报告里 `taggedConfirmed` 单独计数方便抽查。"判过"只认库里的事件：待判排除"有未撤销的 `scenes-*` 运行写过 `tag` 事件"的条目（含 `scenes: []`），直接查 L1，不读 `<AB_HOME>/runs/<run>.json`，也不进 `fp` 投影字段；运行被 `ab revert` 撤销后它判过的条目全部回到待判。所以 `ab backup` → 回填 → `ab restore`、清除会话、runs 目录丢失或报告损坏，待判数都和库一致。`runs/<run>.json` 只是抽查报告，原子写（临时文件加 rename）。非法场景值丢弃并按固定顺序去重；整题缺失或 `scenes` 不是数组的条目算出错、不记判过、留到下次；判的当中被归档、被打了场景或被标成偏好的条目不覆盖。持 work 租约，`--limit` 分批、中断后重跑接着判；`--dry-run` 不调模型不写库，只按种类报待判数、批数、预计调用次数。每次真跑把逐条结论（条目、种类、给的场景、是否用户确认）、按种类的场景分布、调用次数和 token 写进运行报告。命令本身不在正式库上跑，那是数据线 M1 的事。
 - 不和常驻偏好叠加：`scenes` 非空与 `guidance=true` 互斥，`ab tag --scene` 和 `ab guidance` 两个入口都检查并报错。写入方绕过了这两处检查时也不到每轮注入：`guidanceBlock` 跳过 `scenes` 非空的条目（兜底）；`ab curate` 遵守同样合同，带场景的条目转正时不打 guidance，改写生成的新条目复制旧条目的 `scenes`（和 `correct` 一样），带场景时不带 guidance。
 - 纠正继承：`ab correct` 把旧条目当时的 `scenes` 写进新的 remember 事件（和现在复制 `for_workers` 一样，`src/cli.ts:654-661`）；要换标签另跑 `ab tag`。Pensieve 重导的替代（`src/pensieve.ts`）同样复制。
+
+**知识层读路径（2026-12-03，单 41）**：brief 里的知识要点逐要点判资格，复用上面各段的条目资格（项目、主会话或 `--worker`、场景、已确认、非 `on_demand`、种类），不放宽。
+- 一个要点只有**全部引用的条目**都是本次 brief 会出现的条目时才进；资格按读时引用条目的当前状态算（主题标脏时照常用上一版要点，所以改 `on_demand` 标签立即生效，不用等重算）。混了合格和不合格依据的要点不进，其中合格的条目照常以原文出现。按需条目不能经主题回流。
+- 要点一行：`- [主题 id] 原句（条件：…）（确认来源）`，排在它所属那一段的条目之前；已经以要点出现的条目不再单独出现。要点归到它引用的最靠前的一段，和那一段的条目共用该段的字数预算和条数上限（场景段每场景 `BRIEF_SCENE_MAX_RULES` 条），放不下的整条跳过；放不下的要点退回原文条目。
+- `--scene` 给了场景时，要点的场景由引用条目推出：带场景的条目只在场景段合格，所以只会出现场景含该场景或全阶段（无场景）的要点；不给场景时带场景的要点不出现。
+- 没有知识（或要点都不合格）时输出和以前逐字相同。
 
 **brief**：
 
@@ -3372,6 +3391,7 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 - 2026-12-02 修 A3/修复 17 审查重要 1–3 与次要 2：① `ab revert`、`listRuns`、`fold` 只认 `newRunId` 格式的运行 id，curate / 话题撤销的旧 `run` 不再被误撤（见 §5.7）；② `fold` 把有争议的代码确认撤回挪到草稿退场之前，先代码核验转正、后被判替代未确认旧草稿且与已确认条目重复时旧草稿照常标 `superseded_draft`；③ `relate-backfill.ts`、`scene-backfill.ts` 入口拆成 `judge…Batch` 与 `commit…` 两步；④ `ab relate --backfill`、`ab scenes --backfill` 有模型失败（`errors > 0`）时退出码为 1。
 - 2026-12-02 A4 已实现：后台关系判定有活就跑到没活。请求标记 `work_requested_seq` / `work_done_seq`、`kickWork`、`ab work --drain`、`--session` / `--sweep` 跑完后同样排空、释放租约后再查标记、单进程墙钟上限 20 分钟；手工写命令触发，批量命令不触发。不改 launchd，不新增常驻进程。写法见 §5.7"依赖实时维护的落地写法"。
 - 2026-12-03 单 45 已实现：核验与到期标记当轮进排空。巡检先写后排空、`ab verify --changed` 入队即登记并拉起 drain、drain 每轮先核验队列再重算、手工核验写完 `kickAfterWrite`。写法见 §5.7"依赖实时维护的落地写法"。
+- 2026-12-03 B4 读路径已实现（单 41）：先并入 search-compact（`c7c208b`，search 每条一行，`linkSummary` / `searchDetail` 删除，A2 审查用例改看 `linkIndex` 的链接类型）；`ab search` 先列主题；`ab brief` 逐要点判资格；`ab inbox` 加"知识更新"；`ab knowledge revert <主题 id>` 按主题钉回上一版（`derive` 事件加可选字段 `pinned`，`Theme` 加 `previous`、`ThemeKnowledge` 加 `ts` / `pinned`）。写法见 §8.11.4、§11.10"知识层读路径"。
 - 2026-12-02 修复 22（修 S2/修复 20 审查重要 1–3 与次要）已实现：① 场景回填空场景也写 `tag { scenes: [], run }`，"判过"只认库里未撤销的 `scenes-*` 运行写的 tag 事件，删掉读 `runs/*.json` 的 `judgedEntries`；报告改临时文件加 rename 原子写（`runs.ts` 的 `saveRunReport`）；`ab revert` 能撤全空场景的运行。② `fold` 把有争议的代码确认撤回挪到 `supersedes` 循环之前（用户显式纠正先定，之后撤回，再跑其余替代），撤回后重算 `disputed_by_duplicate`，与 `modelDuplicatesOfConfirmed` 同口径。③ `runRelateBackfill`、`runSceneBackfill`、`cmdScenes` 压到 30 有效行以内：`--dry-run` 提前到拿租约之前返回，删 `"dry-run"` 伪租约、死判断和重复 `saveRun`。④ 没写事件的运行不印 `ab revert`。
 - 2026-12-02 修 B1 审查（单 36）：阻断 2 条、重要与次要。① 删掉"已有主题成员包含全部邻居就并进去"的推断，模型看过主题仍要求新开就尊重；同批里更早的提交改变了后一条看得到的主题或归属，旧答案作废、下一批重判（`themeViewChanged`），邮箱 5 条逐条写入再排空的 120 种顺序都得到两个正确主题。② 后台排空只判新增或内容变更（`backgroundThemeTodo`），`judged.run` 有值且无归属判定的存量留给 `ab themes --backfill`；`fold` 的 `judged` 多带 `run`。③ `fold` 只认带标题的创建 join 建立主题，指向已撤销创建的 join 不建主题也不标已判；成员事件范围取主题对象。④ 关系邻居和主题样本按本题范围过滤（`inProjectScope`，与向量近邻同一条规则）。⑤ 与条目有关的有效关系晚于 `themed.seq` 就重判，`ab relate` 成功后唤醒后台。⑥ `ab themes --backfill` 复用 `syncVectorsToEnd` 排空向量，模型、向量返回后验租，成员事务用 `holdsLease`。⑦ 回复两个数组都必须存在，删 `MAX_NEW_THEMES`。⑧ `--dry-run` 读库快照，空目录不建文件。⑨ `SCHEMA_VERSION` 1 升 2（旧版本对含 `member` 的库只读，A3 `revert`、S2 带 run 的 `tag` 一并受保护）。⑩ `fold` 提出 `applyMemberEvent` / `memberLists`，`planThemeAppends` 拆成 `chooseThemes` / `memberEvents`。⑪ 回填报告调用数如实计，报告保存成功后才给路径。
 - 2026-12-02 B1 已实现：主题与成员。新 L1 事件 `member`（join / leave，带模型、提示词版本、判定时 `input`、可选 `run`；新增事件种类，旧版本只计 `unknown`，单向门）、`fold` 产出 `Projection.themes` / `Proposition.themes` / `Proposition.themed`（成员只算 active，不进 `fp`）；后台排空循环里 `relatePass` 之后接 `themePass`（同一租约、同样受失租围栏和墙钟上限约束，`WorkReport.theme` 计数）；`ab themes --backfill`（照 `relate-backfill.ts`，事件带运行 id）；`ab get <主题 id>` 与条目的"所属主题"行。没改 `relate.ts` 的关系判定提示词和 `applyVerdicts`，没动 A 组的排空和租约语义。写法见 §5.7"主题与成员"。命令未在正式库上跑，归数据线 M3。
@@ -3381,6 +3401,8 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 - 2026-12-03 修单 35/36 复审与 B2 向内审查（pm 单 44）：① 关系复核：改判 `unrelated` / 失败降 `unsure` 保留被复核的目标，`settleQuestion` 全无目标时优先留 `unsure`，同题有未解 `unsure` 不清 `unreconciled`（`fold` 的 `openUnsure`，`applyVerdicts` 把 `unsure` 排在前面写）；批量与复核在 `duplicate` / `supersedes` 间交叉改判降为 `unsure`；复核结论带复核实际模型和 `RECHECK_PROMPT_VERSION`；`recheckCostly` 先记账再验租；`confirmed_by_recheck` 在降成 `refines` 后记 `false`；`formatBackfill` 无 token 不出 `NaN%`；项目条目建项目主题不对全局邻居写 `peer join`；`ab relate --backfill` 默认并发 4 降到 2（真实模型对照并发 1/2/4/4 漏答 1/0/7/12 条）。② `fold`：主语事件因引用已撤销主题被跳过时，该条目撤销之前的 `themed` 作废（`staleBefore`），双主题条目和"迁入被撤主题、退出旧主题"的条目回到待判，不新增字段或事件。③ 主题回填失租在批循环里收口，仍汇总、写报告；`cmdThemes` / `cmdKnowledge` / `ab inbox` 报错不再 `die()` 跳过 `finally`，预演快照不再泄露到临时目录。④ B2：`DeriveBody.of`（核对事件绑定被核对的版本）；`buildThemes` / `knowledgePass` 提交前后续租，失租仍写报告；`checkCoverage` 加全覆盖与冲突保留；`runKnowledgeBuild` 同步、只收 `store` / `now` / `afterRelease`；`fold` 末尾建一次 duplicate 邻接表供标脏用；`ab revert` 对知识运行报"涉及 N 主题"。不新增 L1 事件种类（`DeriveBody.of` 是可选字段，旧版本读到忽略）。 ⑤ 单 39 审查重要 1–2 与次要：三个回填遇整体故障（鉴权失败、限流、在途窗口里每个请求都是传输失败）停发新批（`src/backfill-guard.ts` 的 `FailureGate`，并发 1 同样适用，不持久化熔断状态），没发的留待判；单批漏答照旧继续；额度写库这类本地 SQLite 错误移出模型 `catch` 直接抛出；调用数和 token 一个口径（发出一次记一次调用，收到用量后累计 token，再验租），报告和 `work_budget` 对得上；手工 `ab relate --coexist`、`ab curate --undo` 带 `--concurrency` 直接报错；主题回填 `answered` 只算有合格结论的题；`wallMs` 从入口算起。主题并发的提交顺序不改。
 - 2026-12-03 B3 已实现：清除反查（pm 单 40）。`purgeSession` 在原来按 `session_id` / `target_id` 抹正文之外，同一事务里反查关系另一端的同一段理由、同一次判定写下的 `member` 事件（理由抹成空串、标题换临时标题、会话列置空，留骨架）、所有依赖该会话或引用被清条目的 `derive`（留空骨架，主题标脏后台重算），`runs/<run>.json` 里相关字段抹掉；备份副本与恢复重放用同一个范围。新增 `MemberBody.scrubbed`、`DeriveBody.scrubbed` 可选字段，不升库版本。写法见 §5.7"清除反查"。
 - 2026-12-03 单 44 复审阻断 1、重要 1–2 与次要（同 B3 提交）：① 回填的单对复核走 `FailureGate`，`Rechecked.error` 保留原始渠道错误，403 / 429 / 传输全败即停发新复核和新批，被放弃的批一条不写、主语留待判（后台普通单对 503 仍降 unsure）；② `fold` 的"未解"状态按一对一个生效关系更新：用户裁决过的一对不收模型后来的 unsure，从另一端裁决或改判时两端的未解一起解开；③ `FailureGate` 对 HTTP 413 只让当前批失败，不当渠道故障；④ 取不到批次时不 `sent++`，无待判提前返回也记 `wallMs`。
+- 2026-12-01 用户改定 `ab search` 输出（§8.11.4，用户原话"检索的时候用下面的那个 l3 索引层……这个按设计应该是简短的高效的，真拿到有用的内容才需要顺着 l2 看背景证据"，随后说"开始实现"）：每条命中一行，why、场景、body、关联明细移到 `ab get`，原话走 `--expand`；冲突与待确认纠正留在行内。取代 §11.5 (ii) 与 §11.6 (ii) 在 search 里的展开显示。删除随之无用的 `searchDetail`、`linkSummary`。
+
 - 2026-11-30 AGY 和 Pi 保留调用方的非系统目录顺序，只将四个系统默认目录移到末尾。这样既能避开 ApacheBench，也不会让 Homebrew 抢在用户原有的 Python 等工具前面。
 
 - 2026-11-30 AGY 和 Pi 的钩子路径优先搜索本地安装目录，避免 macOS 把 `ab` 解析为 ApacheBench。检测到 `~/.local/bin/ab` 时，Pi 扩展加载时也更新 Pi 进程的 `PATH`，让内置 bash 工具从 GUI 启动后仍能找到 agentbrain 和 Homebrew Node。

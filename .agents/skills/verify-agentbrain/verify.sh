@@ -111,6 +111,8 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     # A4：后台关系判定排空。单测用假模型与可控时钟；末尾一个用例真跑 ab 子进程（隔离 AB_HOME/HOME，假模型服务）：手工 ab remember 拉起 ab work --drain，批量命令不拉
     step work-drain node --test src/work-drain.test.ts
     step verify-into-drain node --test src/verify-into-drain.test.ts
+    # B4 读路径（单 41）：brief 逐要点资格、search 先列知识、inbox 知识更新、ab knowledge revert；CLI 用例真跑 ab 子进程（临时库，不调模型）
+    step knowledge-read node --test src/knowledge-read.test.ts
     # B1：主题与成员。themes.test.ts 用假模型和可控时钟覆盖投影、排空循环里的位置、批量命令、邮箱 5 条写完再排空与每写一条就排空（120 种顺序）；
     # themes-cli.test.ts 真跑 ab 子进程（隔离 AB_HOME/HOME，本机假模型和 embedding 服务）：relate --backfill → themes --backfill → ab get 主题与条目 → ab revert
     step themes node --test src/themes.test.ts src/themes-cli.test.ts
@@ -285,8 +287,9 @@ db.close();
     step cli-detail-get-body bash -c "grep -qF '回滚：切回 60 秒。' '$EV/cli-detail-get.log'"
     step cli-detail-get-alt bash -c "grep -qF '继续单机内存：多实例下不一致' '$EV/cli-detail-get.log'"
     step cli-detail-search env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" node "$ROOT/src/cli.ts" search "缓存统一" --all
-    step cli-detail-search-body bash -c "grep -qF '正文: 过期 300 秒。' '$EV/cli-detail-search.log'"
-    step cli-detail-search-hint bash -c "grep -qF \"ab get $DETAIL_ID 看全文\" '$EV/cli-detail-search.log'"
+    # search-compact（§8.11.4）：search 每条一行，不再展开正文，背景走 ab get
+    step cli-detail-search-body bash -c "! grep -qF '正文: 过期 300 秒。' '$EV/cli-detail-search.log' && grep -q \"^\\[$DETAIL_ID\\]\" '$EV/cli-detail-search.log'"
+    step cli-detail-search-hint bash -c "grep -qF '背景（为什么、正文、关联）用 ab get <id>' '$EV/cli-detail-search.log'"
     step cli-detail-rule-body bash -c "! env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' remember --confirmed --kind rule --text '规则不能带正文（verify）' --summary 'x' --body-file '$S/body.md' >/dev/null 2>&1"
     step cli-detail-correct env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" correct "$DETAIL_ID" --text "缓存改 600 秒（verify）" --summary "纠正" --confirmed
     CORRECT_ID=$(sed -n 's/^已纠正 \[\([0-9a-f]\{8\}\)\].*/\1/p' "$EV/cli-detail-correct.log" 2>/dev/null | head -1)

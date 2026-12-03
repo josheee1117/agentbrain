@@ -7,6 +7,7 @@ import { ownClock, reviewList, type Clock } from "./expiry.ts";
 import { KIND_LABEL, short } from "./present.ts";
 import { isRegistryHome, loadRegistry, resolveProject } from "./registry.ts";
 import { staleWarning } from "./visibility.ts";
+import { knowledgeUpdates, type KnowledgeUpdate } from "./knowledge-read.ts";
 
 export const INBOX_DEFAULT_LIMIT = 10;
 export const BRIEF_INBOX_MAX_ITEMS = 5;
@@ -63,6 +64,8 @@ export interface InboxOpts {
 }
 
 export interface InboxResult {
+  /** 知识更新（单 41）：最近 N 天出了新版的主题，只通知；不进 counts、不受 --kind / --limit 影响。 */
+  knowledge_updates: KnowledgeUpdate[];
   scope: "all" | "project" | "global";
   project: string | null;
   counts: InboxCounts;
@@ -323,6 +326,7 @@ export function collectInbox(store: Store, opts: InboxOpts = {}): InboxResult {
   const filtered = opts.kind ? items.filter((it) => it.kind === opts.kind) : items;
 
   return {
+    knowledge_updates: knowledgeUpdates(store.project(), now, makeInScope(scope, pid)),
     scope,
     project,
     counts,
