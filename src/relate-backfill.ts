@@ -115,8 +115,8 @@ async function askRelateBatch(deps: WorkDeps, chat: BackfillChat, holder: string
 
   const mine = emptyRecheckStats();
   try {
-    const verdicts = await recheckCostly(deps, chat, holder, batch, judged.verdicts, mine, (text) => report.problems.push(text));
-    return { verdicts, model: judged.model };
+    const verdicts = await recheckCostly(deps, chat, holder, batch, judged.verdicts, mine, (text) => report.problems.push(text), gate);
+    return verdicts ? { verdicts, model: judged.model } : null;
   } finally {
     report.calls += mine.asked;
     report.tokens += mine.tokens;
@@ -184,8 +184,9 @@ async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: strin
   let sent = 0;
   const next = () => {
     if (gate.stopped) return null; // 整体故障：不再发新批，没发的留在待判
-    const batch = batches[sent++];
+    const batch = batches[sent];
     if (!batch) return null;
+    sent++;
     return async () => ({ batch, answer: await askRelateBatch(deps, chat, holder, batch, report, gate) });
   };
   await runOrdered(report.concurrency, next, ({ batch, answer }) => {
@@ -221,7 +222,10 @@ export async function runRelateBackfill(deps: WorkDeps, opts: BackfillOptions): 
     await store.syncVectors(deps.embedder, deps.embedder.model!);
 
     const { report, items } = planRelate(store, opts, projectId);
-    if (!items.length) return report;
+    if (!items.length) {
+      report.wallMs = deps.now().getTime() - startedAt;
+      return report;
+    }
 
     report.run = newRunId("relate", deps.now());
     report.file = runFile(opts.home, report.run);

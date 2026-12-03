@@ -2,9 +2,10 @@
  * 数据安全的三个操作（设计 §12.6.3、§12.6.4）：清除一个会话、备份、恢复。
  * 只做编排和文件面；L1、统计表、索引的事务在 store.ts。数字都是代码常量，没有配置键。
  */
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
+import { purgeScope } from "./purge-scope.ts";
 import { SCHEMA_VERSION, tighten, type PurgeResult, type Store } from "./store.ts";
 
 /** 自己命名的备份留最近几份；手工复制的文件不动。 */
@@ -15,6 +16,34 @@ const BACKUP_PREFIX = "ab-backup-";
 /** 清除后找残留时，单个非数据库文件超过这个大小就不读（只报告没查）。 */
 const SCAN_MAX_BYTES = 32 * 1024 * 1024;
 const SCAN_DEPTH = 4;
+
+/**
+ * 批量运行报告（runs/<run>.json）里抹掉清除涉及的内容：对象里任何一个字符串是被清条目或受影响主题的 id，
+ * 它和它下面所有层的 reason、title 字段置空；问题清单里提到这些 id（取前 8 位）的整句换成固定说明。返回抹掉的字段数。
+ */
+export function scrubRunReport(node: unknown, ids: ReadonlySet<string>, inside = false): number {
+  if (Array.isArray(node)) return node.reduce((n: number, x) => n + scrubRunReport(x, ids, inside), 0);
+  if (node === null || typeof node !== "object") return 0;
+  const o = node as Record<string, unknown>;
+  const touched = inside || Object.values(o).some((v) => (typeof v === "string" && ids.has(v)) || (Array.isArray(v) && v.some((x) => typeof x === "string" && ids.has(x))));
+  let n = 0;
+  for (const [k, v] of Object.entries(o)) {
+    if (touched && (k === "reason" || k === "title") && typeof v === "string" && v !== "") {
+      o[k] = "";
+      n++;
+    } else if (k === "problems" && Array.isArray(v)) {
+      v.forEach((line, i) => {
+        if (typeof line === "string" && line !== PROBLEM_PURGED && [...ids].some((id) => line.includes(id.slice(0, 8)))) {
+          v[i] = PROBLEM_PURGED;
+          n++;
+        }
+      });
+    } else n += scrubRunReport(v, ids, touched);
+  }
+  return n;
+}
+
+const PROBLEM_PURGED = "（涉及已清除的内容，原文已抹）";
 
 export function backupDir(home: string): string {
   return join(home, "backups");
@@ -200,8 +229,7 @@ function sessionBodiesIn(path: string, sessionId: string): number | null {
   try {
     db = new DatabaseSync(path, { readOnly: true });
     if (!db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='events'").get()) return 0;
-    const members = "kind!='purge' AND body IS NOT NULL AND (session_id=?1 OR target_id IN (SELECT id FROM events WHERE session_id=?1 AND kind='remember'))";
-    return Number((db.prepare(`SELECT count(*) AS n FROM events WHERE ${members}`).get(sessionId) as { n: number }).n);
+    return purgeScope(db, sessionId).pending;
   } catch {
     return null;
   } finally {
@@ -274,14 +302,38 @@ export function purge(store: Store, home: string, sessionId: string, opts: { dro
     };
   });
 
+  add("批量运行报告 runs/", () => {
+    // 报告是回填、知识生成时的逐条结论：理由、主题标题是模型对着被清内容写的，按字段抹，条目结构留着供抽查
+    const ids = new Set([...result.items, ...result.themes]);
+    const runsDir = join(home, "runs") + "/";
+    const unreadable: string[] = [];
+    let scrubbed = 0;
+    for (const f of files) {
+      if (!f.startsWith(runsDir) || !f.endsWith(".json")) continue;
+      try {
+        const report = JSON.parse(readFileSync(f, "utf8")) as unknown;
+        const n = scrubRunReport(report, ids);
+        if (n === 0) continue;
+        const tmp = `${f}.tmp-${process.pid}`;
+        writeFileSync(tmp, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+        renameSync(tmp, f);
+        scrubbed++;
+      } catch {
+        unreadable.push(f);
+      }
+    }
+    if (!unreadable.length) return { status: "成功", detail: scrubbed ? `抹了 ${scrubbed} 份报告里的理由和主题标题` : "没有报告涉及被清除的内容" };
+    return { status: "部分", detail: `${unreadable.length} 份报告读不了或写不回，没法确认`, paths: unreadable };
+  });
+
   add("报告与调试文件", () => {
-    // 被清除的记忆 id 和会话 id 是找残留的唯一线索：正文已经不在库里了
-    const needles = [sessionId, ...result.props].map((s) => Buffer.from(s));
+    // 被清除的记忆 id、会话 id 和受影响的主题 id 是找残留的唯一线索：正文已经不在库里了
+    const needles = [sessionId, ...result.props, ...result.themes].map((s) => Buffer.from(s));
     const hit: string[] = [];
     const skipped: string[] = [];
     let removed = 0;
     for (const f of files) {
-      if (own.has(f) || dbSet.has(f) || /\.db-(wal|shm)$/.test(f) || f === join(home, "work.log")) continue;
+      if (own.has(f) || dbSet.has(f) || /\.db-(wal|shm)$/.test(f) || f === join(home, "work.log") || (f.startsWith(join(home, "runs") + "/") && f.endsWith(".json"))) continue;
       let buf: Buffer;
       try {
         if (statSync(f).size > SCAN_MAX_BYTES) {

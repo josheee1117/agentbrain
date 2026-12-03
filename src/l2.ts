@@ -272,6 +272,8 @@ export interface MemberBody extends ModelProvenance, RunTagged {
   input: string;
   /** 为别的条目的判定顺带写的 join（邻居跟着入主题）：不代表本条自己判过归属，不更新 themed。 */
   peer?: true;
+  /** 清除反查后留下的骨架：理由已抹、标题换成临时标题，主题和成员关系照常投影（设计 §5.7"清除反查"）。 */
+  scrubbed?: true;
 }
 
 /**
@@ -316,6 +318,8 @@ export interface DeriveBody extends RunTagged {
   /** 依赖的会话：成员来源会话 ∪ 决定成员归属与关系的事件会话（B3 清除反查用），排序。 */
   sessions: string[];
   check: { ok: boolean; missing: string[] };
+  /** 清除反查后留下的空骨架：要点、依据、依赖会话都已抹，points 为 [] 的版本和成员对不上，主题标脏后重算。 */
+  scrubbed?: true;
 }
 
 /** 主题当前知识：最近一次 points 非空的版本，加最近一次生成或核对记下的 basis 和 groups。 */
@@ -959,8 +963,14 @@ export function fold(rows: EventRow[]): Projection {
       // 同一题里另有一对没定下来（复核失败降的 unsure 带着目标写下）时，这一题的确定关系不算把它判完
       if (b.target) {
         const open = openUnsure.get(target.id) ?? new Set<string>();
-        if (!byUser && b.outcome === "unsure") open.add(b.target);
-        else open.delete(b.target);
+        if (!byUser && b.outcome === "unsure") {
+          // 这一对已被用户裁决的，模型之后的 unsure 不生效（judgePair 也不收），不能再挂成"没定下来"
+          if (pairs.get(pairKey(target.id, b.target))?.source !== "user") open.add(b.target);
+        } else {
+          open.delete(b.target);
+          // 一对只有一个生效的关系：从另一端裁决（或模型改判）时，另一端挂着的这一对也解开
+          openUnsure.get(b.target)?.delete(target.id);
+        }
         openUnsure.set(target.id, open);
       }
       if (b.outcome !== "unsure" && !openUnsure.get(target.id)?.size) target.unreconciled = false;

@@ -5,7 +5,7 @@
 ## Sub-features
 - `ab backup [--list]`：`VACUUM INTO` 写到 `<AB_HOME>/backups/ab-backup-<时间>.db`（0600），写完核对完整性和事件数，只留最近 14 份自己命名的；`ab work --sweep` 距上次超过 24 小时自动做一次
 - `ab restore <文件> --yes`：先核对备份，把现库另存成 `pre-restore-<时间>.db`，一个事务里换表内容，索引重建；现库里已声明清除的会话对恢复出来的内容重做清除。不加 `--yes` 只预览
-- `ab purge --session <宿主:会话id> [--drop-backups]`：只在终端里由人输入会话 id 前 8 位确认后执行；清 L1 正文、统计表、全文索引与向量，两个库 `VACUUM` 加 WAL 截断，删 `view.html` 和该会话的调试文件；逐面报告（成功 / 部分 / 失败 / 不在范围）
+- `ab purge --session <宿主:会话id> [--drop-backups]`：只在终端里由人输入会话 id 前 8 位确认后执行；清 L1 正文（含关系另一端的理由、主题归属理由与标题、依赖它们的知识版本原句，见设计 §5.7“清除反查”）、统计表、全文索引与向量，两个库 `VACUUM` 加 WAL 截断，删 `view.html` 和该会话的调试文件，抹 `runs/` 报告里的理由和主题标题；逐面报告（成功 / 部分 / 失败 / 不在范围）
 - 库版本号：`PRAGMA user_version`（现在是 1）。库比代码新时这个连接只读，写入报「库版本 N 比代码支持的 M 新，拒绝写入」
 - 不认识的事件种类不改条目状态，计入 `ab status` 的「不认识的事件」
 - 每条新事件带 `actor`（登录名）和 `machine`（主机名），`ab get` 的「写入」「确认」两行显示
@@ -18,6 +18,7 @@
 ## Driving it with verify.sh
 - `verify.sh run` 的 `cli-backup*`、`cli-restore*`、`cli-purge-refused`、`cli-admin-status`、`cli-admin-perms`、`cli-usage-scoped`
 - `node --test src/admin.test.ts`：清除后两个库文件里搜不到明文、重跑不重复声明、恢复后已清除的内容不回来、库比代码新时拒绝写入
+- `node --test src/purge-knowledge.test.ts`：知识层清除反查（关系两端理由、归属理由与标题、知识原句、运行报告、`ab get` / search / 回退、备份恢复重放）
 - Proof: 备份日志有「已核对完整性」；恢复后搜不到备份之后写的条目；非终端下 purge 打印「没有执行：清除只能由人在终端里发起」且内容还在
 
 ## Gotchas

@@ -14,6 +14,7 @@ import { chmodSync, mkdirSync, statSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
 import { dirname } from "node:path";
 import { cosine, fromBlob, toBlob } from "./embed.ts";
+import { purgeScope, type PurgeScope } from "./purge-scope.ts";
 import { fold, checkDetailBody, checkRememberBody, checkTagBody, type DetailBody, type EventKind, type EventRow, type PropKind, type PropState, type Projection, type Proposition, type RememberBody, type TagBody, type Who } from "./l2.ts";
 
 /**
@@ -240,6 +241,9 @@ export interface PurgeResult {
   enumerated: string[];
   /** 被清除的记忆 id。 */
   props: string[];
+  /** 清除涉及的条目和主题 id（被清条目、被抹关系的两端、被动过归属的条目），运行报告按它们找要抹的字段。 */
+  items: string[];
+  themes: string[];
   /** 逐面结果（§10.2.3 第 4 条）：L1、统计表、索引、两个库文件的空闲页。 */
   surfaces: { name: string; ok: boolean; detail: string }[];
 }
@@ -570,32 +574,33 @@ export class Store {
   // ---------- Purge（§10.2.1/10.2.2、§12.6.3：范围 = session；声明 + 枚举同一事务） ----------
 
   /**
-   * 清除一个会话。成员是这个会话写的事件，加上指向这些记忆的后续事件（详情、关系判定、代码核验、去留）。
+   * 清除一个会话。成员是这个会话写的事件，加上指向这些记忆的后续事件（详情、关系判定、代码核验、去留），
+   * 再加反查到的：关系另一端的同一段理由、归属判定、依赖它们的知识版本（范围见 purge-scope.ts，设计 §5.7"清除反查"）。
    * 同一事务清掉正文、哈希、操作者、机器和统计表里的相关行；之后删表重建全文索引，两个库各做 VACUUM 和 WAL 截断，
    * 否则明文还留在空闲页里。已声明过的会话再跑只补做各面，不重复写声明。
    */
   purgeSession(sessionId: string): PurgeResult {
     this.assertWritable();
-    const members = "kind!='purge' AND (session_id=?1 OR target_id IN (SELECT id FROM events WHERE session_id=?1 AND kind='remember'))";
     let purgeId: string | null = null;
-    let ids: string[];
-    let props: string[];
+    let scope: PurgeScope;
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      props = (this.db.prepare("SELECT id FROM events WHERE session_id=? AND kind='remember' ORDER BY seq").all(sessionId) as { id: string }[]).map((r) => r.id);
-      ids = (this.db.prepare(`SELECT id FROM events WHERE ${members} ORDER BY seq`).all(sessionId) as { id: string }[]).map((r) => r.id);
+      scope = purgeScope(this.db, sessionId);
       if (!this.sessionPurged(sessionId)) {
         purgeId = randomUUID();
-        this.insertEvent(purgeId, "purge", null, null, false, null, JSON.stringify({ range: { session_id: sessionId }, enumerated: ids }));
+        this.insertEvent(purgeId, "purge", null, null, false, null, JSON.stringify({ range: { session_id: sessionId }, enumerated: scope.ids }));
       }
-      this.db.prepare(`UPDATE events SET body=NULL, body_hash=NULL, actor=NULL, machine=NULL WHERE ${members}`).run(sessionId);
+      this.db.prepare("UPDATE events SET body=NULL, body_hash=NULL, actor=NULL, machine=NULL WHERE id IN (SELECT value FROM json_each(?))").run(JSON.stringify(scope.nullIds));
+      // 归属和知识版本留骨架：会话列也置空，事件不再能追到这个会话
+      const rewrite = this.db.prepare("UPDATE events SET body=?, body_hash=NULL, actor=NULL, machine=NULL, session_id=NULL WHERE id=?");
+      for (const r of scope.rewrites) rewrite.run(r.body, r.id);
       // 统计表：按记忆 id 删（别的会话引用过它的行也删，inject_log.cited_title 是模型抄的标题），再按会话删
       for (const [table, col] of [["prop_usage", "prop_id"], ["inject_log", "prop_id"], ["verify_attempts", "prop_id"], ["verify_queue", "prop_id"], ["memory_report_ids", "prop_id"]]) {
         const del = this.db.prepare(`DELETE FROM ${table} WHERE ${col}=?`);
-        for (const id of props) del.run(id);
+        for (const id of scope.props) del.run(id);
       }
       const delCand = this.db.prepare("DELETE FROM capture_candidates WHERE event_id=?");
-      for (const id of ids) delCand.run(id);
+      for (const id of scope.ids) delCand.run(id);
       this.db.prepare("DELETE FROM capture_candidates WHERE window_id IN (SELECT window_id FROM capture_windows WHERE session_id=?)").run(sessionId);
       for (const table of ["inject_log", "recall_runs", "memory_queries", "memory_report_ids", "memory_reports", "cite_scan", "capture_windows"]) {
         this.db.prepare(`DELETE FROM ${table} WHERE session_id=?`).run(sessionId);
@@ -607,6 +612,8 @@ export class Store {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw e;
     }
+    const ids = scope.ids;
+    const props = scope.props;
     this.cache = null;
     const surfaces: PurgeResult["surfaces"] = [
       { name: "L1 正文", ok: true, detail: `${ids.length} 条事件，${props.length} 条记忆` },
@@ -623,15 +630,14 @@ export class Store {
     face("全文索引与向量", () => (this.rebuildIndex(), ""));
     face("store.db 空闲页", () => compact(this.db));
     face("index.db 空闲页", () => compact(this.fts));
-    return { purge_event: purgeId, enumerated: ids, props, surfaces };
+    return { purge_event: purgeId, enumerated: ids, props, items: scope.items, themes: scope.themes, surfaces };
   }
 
-  /** 清除范围里还带正文的事件数和记忆 id（给清除前的预览用，只读）。 */
+  /** 清除范围里还带正文的事件数（含关系另一端、归属、知识版本）和记忆 id（给清除前的预览用，只读）。 */
   purgeMembers(sessionId: string): { events: number; props: string[] } {
-    const members = "kind!='purge' AND body IS NOT NULL AND (session_id=?1 OR target_id IN (SELECT id FROM events WHERE session_id=?1 AND kind='remember'))";
-    const n = this.db.prepare(`SELECT count(*) AS n FROM events WHERE ${members}`).get(sessionId) as { n: number };
-    const props = this.db.prepare("SELECT id FROM events WHERE session_id=? AND kind='remember' AND body IS NOT NULL ORDER BY seq").all(sessionId) as { id: string }[];
-    return { events: Number(n.n), props: props.map((r) => r.id) };
+    const scope = purgeScope(this.db, sessionId);
+    const live = this.db.prepare("SELECT id FROM events WHERE session_id=? AND kind='remember' AND body IS NOT NULL ORDER BY seq").all(sessionId) as { id: string }[];
+    return { events: scope.pending, props: live.map((r) => r.id) };
   }
 
   sessionHasBodies(sessionId: string): boolean {

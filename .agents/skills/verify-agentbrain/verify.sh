@@ -118,6 +118,11 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     step knowledge node --test src/knowledge.test.ts src/knowledge-cli.test.ts
     # 单 44（修单 35/36 复审与 B2 向内审查）：多目标题复核结论保留目标、交叉改判降 unsure、备用渠道溯源、回填失租记账、撤销建题运行回到待判、主题回填与知识构建失租仍写报告、
     # 核对事件绑定被核对版本（revert 后不嫁接旧版）、覆盖校验、预演报错不留临时快照（真实 CLI 看 TMPDIR）、knowledge --build 不查钥匙串（真实 CLI + 记录用的 security 桩）
+    # B3：清除反查。会话 C 判关系并建主题、知识版本引用 a、b：清除 C 后两端 relate 理由、主题标题、知识原句都抹空，主题标脏后重算；清除 A 后 a 的正文、知识里 a 的原句、runs 报告里 a 的内容都没了；
+    # ab get、search、回退查不到残留，库文件里没有明文；备份 → 清除 → 恢复重放后仍干净；理由字符串相同但不是同一次判定的归属事件不受牵连
+    # 单 44 复审采纳：回填复核遇整体故障（403）停发并保留待判、反向裁决解开两端未判定、413 只失败当前批、批数不为负、无待判也记耗时
+    step fix-review44b node --test src/fix-review44b.test.ts
+    step purge-knowledge node --test src/purge-knowledge.test.ts src/admin.test.ts
     step review37-fixes node --test src/fix-review37.test.ts src/fix-review37-knowledge.test.ts
     step change-prescreen node --test src/changeverify.test.ts src/registry.test.ts
     step cli-stale-guard env AB1_EVIDENCE="$EV/stale-guard" node --test --test-name-pattern="^ab-1" src/stale-cli.test.ts

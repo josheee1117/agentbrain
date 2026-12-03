@@ -2225,12 +2225,12 @@ async function cmdPurge(argv: string[]): Promise<void> {
     console.log(
       [
         `将清除会话 ${sessionId}${plan.already ? "（之前已清除过，这次只补做没完成的面）" : ""}：`,
-        `  事件 ${plan.events} 条（这个会话写的，加上指向这些记忆的详情、关系判定、代码核验、去留事件）`,
+        `  事件 ${plan.events} 条（这个会话写的，加上指向这些记忆的详情、关系判定、代码核验、去留事件，以及反查到的：关系另一端的同一段理由、主题归属、依赖它们的知识版本）`,
         `  记忆 ${plan.props.length} 条${plan.props.length ? "：" : ""}`,
         ...plan.props.slice(0, 20).map((p) => `    [${short(p.id)}] ${KIND_LABEL[p.kind as PropKind]}: ${p.text}`),
         ...(plan.props.length > 20 ? [`    …另有 ${plan.props.length - 20} 条`] : []),
-        "  覆盖的面：L1 正文、统计表、全文索引与向量、两个库文件的空闲页、看板 view.html、调试文件",
-        `  只报告不删：备份与库副本（加 --drop-backups 才删含这个会话的）、其他报告文件、宿主的会话文件`,
+        "  覆盖的面：L1 正文、统计表、全文索引与向量、两个库文件的空闲页、看板 view.html、调试文件、批量运行报告 runs/",
+        `  只报告不删：备份与库副本（加 --drop-backups 才删含这个会话的）、runs/ 以外的报告文件、宿主的会话文件`,
         "  清除不能撤销。",
       ].join("\n"),
     );

@@ -30,7 +30,9 @@ export class FailureGate {
   /** 一个请求失败了：整体故障马上停，传输失败攒满一个在途窗口才停，别的（回复读不出）算漏答、清零。 */
   failed(e: unknown): void {
     if (this.reason) return;
-    if (authFailed(e)) this.reason = "鉴权失败（密钥失效或没权限）";
+    // 413 是这一批请求太大，换小批或下次重跑就行，不是渠道故障：只让当前批失败，后面的批照常发
+    if (e instanceof WorkFailure && e.status === 413) this.streak = 0;
+    else if (authFailed(e)) this.reason = "鉴权失败（密钥失效或没权限）";
     else if (e instanceof WorkFailure && e.code === "http_429") this.reason = "模型接口限流";
     else if (e instanceof WorkFailure && TRANSPORT_CODES.has(e.code)) {
       if (++this.streak >= this.window) this.reason = `在途的 ${this.window} 个请求全是传输失败（${e.code}）`;

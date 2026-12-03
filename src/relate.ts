@@ -147,6 +147,8 @@ export interface Rechecked {
   /** 模型回了话（不管回复读不读得出）才有额度可记。 */
   replied: boolean;
   tokens: number;
+  /** failed 时的原始错误（渠道错误的状态码在里面），回填的停发判断要看它。 */
+  error?: unknown;
 }
 
 /**
@@ -181,7 +183,7 @@ export async function confirmCostly(chat: Chat, p: Proposition, original: Relate
   } catch (e) {
     const reason = `复核失败，按拿不准记: ${failureDetail(e)}`.slice(0, MAX_REASON_CHARS);
     const provenance = { ...(model ? { model } : {}), prompt_version: RECHECK_PROMPT_VERSION };
-    return { verdict: { outcome: "unsure", target, reason, confirmed_by_recheck: false, ...provenance }, kept: false, failed: true, replied, tokens };
+    return { verdict: { outcome: "unsure", target, reason, confirmed_by_recheck: false, ...provenance }, kept: false, failed: true, replied, tokens, error: e };
   }
 }
 

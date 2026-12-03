@@ -277,6 +277,7 @@ export async function runThemeBackfill(deps: WorkDeps, opts: ThemeBackfillOption
   const report = emptyThemeBackfillReport();
   try {
     await backfillUnderLease(deps, holder, opts, projectId, concurrency, report, startedAt);
+    report.wallMs = deps.now().getTime() - startedAt;
     return report;
   } finally {
     intake.releaseLease(store.workDb, holder);

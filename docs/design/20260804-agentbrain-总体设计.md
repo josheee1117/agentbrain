@@ -331,6 +331,22 @@ Proposition 必须保留正交 facets：
 
 **清除**：清除会话时，从受清事件枚举它记下的条目、它作出的关系判定和主题归属判定，找出关系两端和受影响成员，反查所有用到它们的知识版本、主题标题、变更通知和理由并抹掉正文，受影响主题标脏重算；重建检索索引后历史、`ab get`、search、回退都查不到残留。验收用真实事件 `49a28e69`（第三个会话把两条记忆从冲突改判为补充）。清除能力必须在第一次写入持久知识正文之前上线。
 
+**清除反查**（B3 已实现，`src/purge-scope.ts`、`src/store.ts`、`src/admin.ts`）：原来的范围只认 `session_id` 和 `target_id` 指向被清条目的事件，漏掉三类：关系另一端的理由、归属事件的理由与主题标题、`derive` 里的原句（`derive` 这两列都是空，原句在 `points[].text` 和 `conditions`）。现在 `purgeScope(db, 会话)` 在清除的同一个写事务里反查，分两种处置，事件一律不删、不破坏回放：
+
+| 事件 | 范围 | 处置 |
+|---|---|---|
+| 会话自己写的、指向被清条目的事件 | 原有规则 | `body` 置空 |
+| `relate` | 对着被清条目写的（`body.target` 是被清条目）；以及每个被抹判定的另一端（主语和目标互换且理由相同的回写事件） | `body` 置空 |
+| `member` | 同一次判定写下的其余事件：同一个写事务里连续追加、理由相同的一组（own 在前、peer 在后，含别的主题的 join / leave）；组里只要有一条属于被清范围，整组处理 | 指向被清条目的置空；其余留骨架：理由改成空串、带标题的那条换成临时标题、会话列置空、加 `scrubbed: true`。主题和成员关系照常投影 |
+| `derive` | `sessions` 含该会话，或要点 `cites` / `basis` 含被清条目；指向被抹版本的核对事件（`of`）一并处理 | 留空骨架：`points` 为 `[]`（核对事件仍为 `null`），`basis`、`groups`、`sessions` 清空，加 `scrubbed: true` |
+
+- **为什么 `member` 和 `derive` 留骨架而不置空**：置空后创建主题那条 join 没了，主题从投影里消失，剩下的成员回到待判，下一轮重新建题、换新 id；`derive` 整条消失则存量主题（`knowledge === null && run`）后台不碰，要等人手动 `ab knowledge --build`。空版本与成员集合对不上，`isDirty` 为真，且 `knowledge !== null`，后台下一次排空自己用剩余依据重算；重算出的新版依赖会话里不再有被清会话。
+- **临时标题**：被抹标题的主题，用剩余成员里 seq 最早的一条的原句前 30 个字，没有可用成员时写“已清除的主题”；确定性，重算与回放结果相同。创建主题那条 join 的目标是被清条目时（`fold` 跳过它）主题随之消失，剩余成员回到待判，下一次归属判定重新建题。
+- **同一次判定的分组**：不按理由字符串在全库里匹配，因为理由可能是通用短句，会牵连别的主题；一次判定的事件在同一个写事务里连续追加，按“seq 连续且理由相同”分组。
+- **运行报告**：`runs/<run>.json` 里对象的任一字符串是被清条目或受影响主题的 id，就把它和它下面各层的 `reason`、`title` 置空，问题清单里提到这些 id 前 8 位的整句换成固定说明，其余结构留着供抽查；临时文件加 rename 原子写。其他文件仍按会话 id、被清条目 id 和受影响主题 id 找线索并报告。
+- **备份与恢复**：`purgeMembers` / `sessionHasBodies` 改按同一个范围数还没处理的事件，备份副本里有任何一类就报“含这个会话的正文”；`ab restore` 对声明过清除的会话重放同一个 `purgeSession`，备份里带回的 relate 理由、归属理由、标题、知识原句再抹一遍。
+- **边界**：宿主的原对话文件、清除前做的备份副本（要 `--drop-backups`）仍不归 agentbrain 管，只报告。`ab inbox` 的变更通知读的是 `derive` 差异，没有独立存放，抹掉 `derive` 就没了。
+
 **读路径**：search 先列知识再列条目（每条一行），`ab get <主题>` 下钻到成员条目，再 `--expand` 到原话；标脏的知识照常返回并标"更新中"。brief 逐要点复用 `brief.ts` 的注入资格（项目、主会话或子代理、场景、确认来源、按需），只有引用全部合格的要点才进 brief，拆不开就交合格的 L2 原文。
 
 **边界**：知识层只归纳、去重、合并已有的规则和事实，不生成新的操作流程（保留 2026-10-15 "不提炼可复用做法"的边界）。
@@ -3361,6 +3377,8 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 - 2026-12-02 B2 已实现：标脏与原句知识。新 L1 事件 `derive`（`points: null` 为核对事件；新增事件种类，旧版本只计 `unknown`，单向门）、`fold` 产出 `Theme.knowledge` / `Theme.dirty` / `Theme.run` / `Theme.member_sessions`，`Store.commitFrom`（事务内读投影再写）、`knowledge.ts`（`deriveVerbatim` / `checkCoverage` / `publishKnowledge`）、排空循环里 `themePass` 之后的 `knowledgePass`（零模型，后台不碰批量运行建立、从没有过知识的存量主题）、`ab knowledge --build`（照 `ab themes --backfill`，事件带运行 id）、`ab get <主题>` 在成员之上列知识。对设计的一处补充：duplicate 关系不进 `fp`，`derive` 另记 `groups`，重复分组变了也标脏。没做 search / brief 接入（B4）、清除反查（B3）、归纳（C）。命令未在正式库上跑，归数据线 M4。写法见 §5.7"知识版本（原句）"。
 - 2026-12-02 回填并发已实现（pm 单 39）：`ab scenes|relate|themes --backfill` 与 `ab curate` 加 `--concurrency N`（上限 8，场景回填默认 4，curate 不给保持同时 2 批；关系回填默认 2（2026-12-03 由 4 降下来，并发 4 漏答 7、12 条），主题回填默认 2，见下）。最多 N 批请求同时在途、按批次顺序提交，每批回来验租、提交事务内 `holdsLease`，失租即停；某批模型出错不再让整次停下，只计 `errors`、留待下次。`runs/<run>.json` 记 `concurrency`、`wallMs`，主题回填另记 `answered`、`invalidated`。实现在 `src/ordered-pool.ts`，无新事件种类、无新配置键，写库内容与格式不变（双向门）。真实模型小样（复制品，deepseek flash max）：关系 60 主语并发 1 用 402 秒、并发 2 用 388 秒、并发 4 用 191 与 264 秒；并发 4 有 7、12 条主语"回复里没有这一条的结论"（并发 1、2 为 1、0），这些留待下次；主题回填并发 4 时 60 个答案作废 20 个（33%，超过 30%），所以主题回填默认并发改为 2；场景 80 条并发 6 用 92 秒；`ab curate --limit 60 --concurrency 6` dry-run 用 69 秒。模型网关耗时抖动大，耗时只作量级参考。
 - 2026-12-03 修单 35/36 复审与 B2 向内审查（pm 单 44）：① 关系复核：改判 `unrelated` / 失败降 `unsure` 保留被复核的目标，`settleQuestion` 全无目标时优先留 `unsure`，同题有未解 `unsure` 不清 `unreconciled`（`fold` 的 `openUnsure`，`applyVerdicts` 把 `unsure` 排在前面写）；批量与复核在 `duplicate` / `supersedes` 间交叉改判降为 `unsure`；复核结论带复核实际模型和 `RECHECK_PROMPT_VERSION`；`recheckCostly` 先记账再验租；`confirmed_by_recheck` 在降成 `refines` 后记 `false`；`formatBackfill` 无 token 不出 `NaN%`；项目条目建项目主题不对全局邻居写 `peer join`；`ab relate --backfill` 默认并发 4 降到 2（真实模型对照并发 1/2/4/4 漏答 1/0/7/12 条）。② `fold`：主语事件因引用已撤销主题被跳过时，该条目撤销之前的 `themed` 作废（`staleBefore`），双主题条目和"迁入被撤主题、退出旧主题"的条目回到待判，不新增字段或事件。③ 主题回填失租在批循环里收口，仍汇总、写报告；`cmdThemes` / `cmdKnowledge` / `ab inbox` 报错不再 `die()` 跳过 `finally`，预演快照不再泄露到临时目录。④ B2：`DeriveBody.of`（核对事件绑定被核对的版本）；`buildThemes` / `knowledgePass` 提交前后续租，失租仍写报告；`checkCoverage` 加全覆盖与冲突保留；`runKnowledgeBuild` 同步、只收 `store` / `now` / `afterRelease`；`fold` 末尾建一次 duplicate 邻接表供标脏用；`ab revert` 对知识运行报"涉及 N 主题"。不新增 L1 事件种类（`DeriveBody.of` 是可选字段，旧版本读到忽略）。 ⑤ 单 39 审查重要 1–2 与次要：三个回填遇整体故障（鉴权失败、限流、在途窗口里每个请求都是传输失败）停发新批（`src/backfill-guard.ts` 的 `FailureGate`，并发 1 同样适用，不持久化熔断状态），没发的留待判；单批漏答照旧继续；额度写库这类本地 SQLite 错误移出模型 `catch` 直接抛出；调用数和 token 一个口径（发出一次记一次调用，收到用量后累计 token，再验租），报告和 `work_budget` 对得上；手工 `ab relate --coexist`、`ab curate --undo` 带 `--concurrency` 直接报错；主题回填 `answered` 只算有合格结论的题；`wallMs` 从入口算起。主题并发的提交顺序不改。
+- 2026-12-03 B3 已实现：清除反查（pm 单 40）。`purgeSession` 在原来按 `session_id` / `target_id` 抹正文之外，同一事务里反查关系另一端的同一段理由、同一次判定写下的 `member` 事件（理由抹成空串、标题换临时标题、会话列置空，留骨架）、所有依赖该会话或引用被清条目的 `derive`（留空骨架，主题标脏后台重算），`runs/<run>.json` 里相关字段抹掉；备份副本与恢复重放用同一个范围。新增 `MemberBody.scrubbed`、`DeriveBody.scrubbed` 可选字段，不升库版本。写法见 §5.7"清除反查"。
+- 2026-12-03 单 44 复审阻断 1、重要 1–2 与次要（同 B3 提交）：① 回填的单对复核走 `FailureGate`，`Rechecked.error` 保留原始渠道错误，403 / 429 / 传输全败即停发新复核和新批，被放弃的批一条不写、主语留待判（后台普通单对 503 仍降 unsure）；② `fold` 的"未解"状态按一对一个生效关系更新：用户裁决过的一对不收模型后来的 unsure，从另一端裁决或改判时两端的未解一起解开；③ `FailureGate` 对 HTTP 413 只让当前批失败，不当渠道故障；④ 取不到批次时不 `sent++`，无待判提前返回也记 `wallMs`。
 - 2026-11-30 AGY 和 Pi 保留调用方的非系统目录顺序，只将四个系统默认目录移到末尾。这样既能避开 ApacheBench，也不会让 Homebrew 抢在用户原有的 Python 等工具前面。
 
 - 2026-11-30 AGY 和 Pi 的钩子路径优先搜索本地安装目录，避免 macOS 把 `ab` 解析为 ApacheBench。检测到 `~/.local/bin/ab` 时，Pi 扩展加载时也更新 Pi 进程的 `PATH`，让内置 bash 工具从 GUI 启动后仍能找到 agentbrain 和 Homebrew Node。

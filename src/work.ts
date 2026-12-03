@@ -13,6 +13,7 @@ import { join, resolve, sep } from "node:path";
 import { checkAlternatives, checkBodyField, checkRememberBody, pairKey, parseAnchor, relateInput, sameAlternatives, sameBody } from "./l2.ts";
 import { VEC_MIN_SIM, vectorTextOf, type Store, type Embedder, type PendingAppend } from "./store.ts";
 import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody, SourcePointer, TopicProvenance, VerifyBody } from "./l2.ts";
+import type { FailureGate } from "./backfill-guard.ts";
 import { applyVerdicts, buildRelateMessages, confirmCostly, isCostly, modelRelatedAmong, parseRelate, settleQuestion, type RelateItem, type RelateOutcome, type RelateVerdict } from "./relate.ts";
 import { backgroundKnowledgeTodo, publishKnowledge } from "./knowledge.ts";
 import { THEME_BATCH, backgroundThemeTodo, buildThemeItem, buildThemeMessages, parseThemes, planThemeAppends, themeViewChanged, type ThemeItem } from "./themes.ts";
@@ -1459,6 +1460,8 @@ export const formatRecheck = (s: RecheckStats): string => `复核 ${s.asked} 次
  * 每次复核同样记额度，回来后验租（被接管抛 LeaseLostError，调用方不写任何结论）；复核失败按 unsure 写，不重试。
  * ab work 的关系判定和 ab relate --backfill 共用这一步。
  */
+export async function recheckCostly(deps: Pick<WorkDeps, "store" | "now">, chat: RelateChat, holder: string, batch: RelateItem[], verdicts: RelateVerdicts, stats: RecheckStats, onFailure: (text: string) => void): Promise<RelateVerdicts>;
+export async function recheckCostly(deps: Pick<WorkDeps, "store" | "now">, chat: RelateChat, holder: string, batch: RelateItem[], verdicts: RelateVerdicts, stats: RecheckStats, onFailure: (text: string) => void, gate: FailureGate): Promise<RelateVerdicts | null>;
 export async function recheckCostly(
   deps: Pick<WorkDeps, "store" | "now">,
   chat: RelateChat,
@@ -1467,7 +1470,8 @@ export async function recheckCostly(
   verdicts: RelateVerdicts,
   stats: RecheckStats,
   onFailure: (text: string) => void,
-): Promise<RelateVerdicts> {
+  gate?: FailureGate,
+): Promise<RelateVerdicts | null> {
   const db = deps.store.workDb;
   const settled: RelateVerdicts = [];
   for (let k = 0; k < batch.length; k++) {
@@ -1482,6 +1486,8 @@ export async function recheckCostly(
         replaced.push(v);
         continue;
       }
+      // 回填：别的批或前一次复核已判定渠道整体故障，不再发新复核，这一批整批放弃（未提交的主语留在待判）
+      if (gate?.stopped) return null;
       // 发出一次记一次调用（额度和报告计数同一时刻），收到用量后累计 token，再验租：失租抛错时报告也不漏这一次
       intake.spend(db, deps.now(), 1, 0);
       stats.asked++;
@@ -1494,6 +1500,12 @@ export async function recheckCostly(
       // 失租优先于复核结论：旧进程的任何结论都不再认
       if (!intake.renewLease(db, holder, deps.now())) throw new LeaseLostError(LEASE_LOST_TEXT);
       if (checked.failed) onFailure(`[${batch[k].prop.id.slice(0, 8)}→${v.target!.id.slice(0, 8)}] ${checked.verdict.reason}`);
+      if (gate) {
+        if (checked.failed) gate.failed(checked.error);
+        else gate.succeeded();
+        // 复核遇到整体故障（鉴权、限流、传输全败）：结论不能降成 unsure 写下去，否则主语被记成判过
+        if (gate.stopped) return null;
+      }
       replaced.push(checked.verdict);
     }
     settled.push(settleQuestion(replaced));

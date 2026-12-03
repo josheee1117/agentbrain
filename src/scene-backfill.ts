@@ -245,8 +245,9 @@ async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: strin
   let sent = 0;
   const next = () => {
     if (gate.stopped) return null; // 整体故障：不再发新批，没发的留在待判
-    const batch = batches[sent++];
+    const batch = batches[sent];
     if (!batch) return null;
+    sent++;
     return async () => ({ batch, scenes: await judgeSceneBatch(deps, chat, holder, batch, report, gate) });
   };
   await runOrdered(report.concurrency, next, ({ batch, scenes }) => {
@@ -281,7 +282,10 @@ export async function runSceneBackfill(deps: WorkDeps, opts: SceneBackfillOption
     if ("error" in chat) throw new Error(`模型不可用：${chat.message}`);
 
     const { report, items } = planScenes(store, opts, projectId);
-    if (!items.length) return report;
+    if (!items.length) {
+      report.wallMs = deps.now().getTime() - startedAt;
+      return report;
+    }
 
     report.run = newRunId("scenes", deps.now());
     report.file = runFile(opts.home, report.run);
