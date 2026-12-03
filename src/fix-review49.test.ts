@@ -17,7 +17,7 @@ import { relateInput, type MemberBody, type RelateBody, type RememberBody } from
 import { WorkFailure, type Chat, type ChatMessage } from "./llm.ts";
 import { PURGED_THEME_TITLE } from "./purge-scope.ts";
 import { runRelateBackfill } from "./relate-backfill.ts";
-import { RELATE_BATCH, RELATE_SIM, RELATE_TOP, type WorkDeps } from "./work.ts";
+import { RELATE_BATCH, RELATE_SIM, type WorkDeps } from "./work.ts";
 import { backgroundThemeTodo, themeTodo } from "./themes.ts";
 import * as purgeScopeModule from "./purge-scope.ts";
 
@@ -117,9 +117,8 @@ test("阻断 1：展示候选里没有被清条目的判定、理由原样（不
   e.store.close();
 });
 
-test("阻断 1：旧事件没有展示候选，按近邻保守清理：被清条目在主语的向量近邻前 N 内才抹，并在清除报告里报数量", async () => {
+test("阻断 1：旧事件没有展示候选，按近邻保守清理：被清条目和主语同范围且余弦够才抹，并在清除报告里报数量", async () => {
   assert.equal(purgeScopeModule.LEGACY_NEIGHBOR_SIM, RELATE_SIM, "推断规则和判定时选候选的规则同值");
-  assert.equal(purgeScopeModule.LEGACY_NEIGHBOR_TOP, RELATE_TOP);
   const e = env();
   const s = e.put("sess-S", "取邮箱字段要读 biz_mail 这个列 主语");
   const c = e.put("sess-C", "取邮箱字段要读 biz_mail 这个列 被清");
@@ -270,13 +269,11 @@ test("阻断 4：被清条目是主语（自己的事件正文已空）时，跟
 test("阻断 4：旧版清除后划不清同题范围：列出未确认的事件，状态“部分”，不误抹别的判定", () => {
   const e = env();
   const c = e.put("sess-C", "被清条目");
-  const x = e.put(null, "另一条甲");
   const y = e.put(null, "另一条乙");
   const w = e.put(null, "另一条丙");
-  e.member(y, "th000002", { title: "标题二", reason: "OTHER_远处" });
-  e.member(w, "th000002", { peer: true, reason: "OTHER_远处" });
-  e.member(x, "th000002", { reason: "UNK_理由甲" }); // 加入已有主题，没有标题
-  e.member(c, "th000002", { reason: "UNK_理由被清" }); // 旧版置空它之后，历史信息划不清它和前面那条是不是同一次判定
+  e.member(y, "th000002", { title: "标题二", reason: "UNK_理由乙" }); // 前一题：建了主题，邻居也已跟上
+  e.member(w, "th000002", { peer: true, reason: "UNK_理由乙" });
+  e.member(c, "th000002", { reason: "UNK_理由被清" }); // 旧版置空它之后，历史信息划不清它和前面是不是同一次判定
   const db = e.store.workDb;
   const cRow = (db.prepare("SELECT id FROM events WHERE kind='member' AND target_id=?").get(c) as { id: string }).id;
   db.prepare("UPDATE events SET body=NULL, body_hash=NULL WHERE id=?").run(cRow);
@@ -288,9 +285,8 @@ test("阻断 4：旧版清除后划不清同题范围：列出未确认的事件
   assert.equal(r.complete, false, "有划不清的范围就不能说都清干净了");
   const face = r.faces.find((f) => f.status === "部分" && /未确认/.test(f.detail));
   assert.ok(face, renderPurge(r));
-  assert.equal((face!.paths ?? []).length, 1, "列出划不清的那条归属事件");
-  assert.equal(e.residue("UNK_理由甲"), 1, "划不清的不动，留给人判断");
-  assert.equal(e.residue("OTHER_远处"), 2, "远处另一题不受牵连");
+  assert.equal((face!.paths ?? []).length, 2, "列出划不清的那一题的两条归属事件");
+  assert.equal(e.residue("UNK_理由乙"), 2, "划不清的不动，留给人判断");
   e.store.close();
 });
 

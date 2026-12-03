@@ -19,6 +19,8 @@ const SCAN_DEPTH = 4;
 
 /** 清除后要在运行报告里改的地方：按命中的判定定位，不按"对象里出现了哪个 id"。 */
 export interface ReportTargets {
+  /** 被清除的记忆 id：verdicts 行的主语或目标是它们，理由就是对着被清条目写的（L1 已空、重跑补清时靠这条），只抹该行。 */
+  props: ReadonlySet<string>;
   /** 被抹的关系判定：报告的 run 等于它的运行号，且 verdicts 行的主语、目标、结论都对得上才抹理由。 */
   relateHits: readonly RelateHit[];
   /** 标题被动过的主题：id 对得上的标题行换成固定标题。 */
@@ -29,7 +31,7 @@ export interface ReportTargets {
 
 /**
  * 批量运行报告（runs/<run>.json）里抹掉清除涉及的内容，返回改掉的字段数：
- * - 关系判定行（subject、target、outcome、reason）：和被抹的 relate 事件按运行号、主语、目标、结论对上，理由置空；
+ * - 关系判定行（subject、target、outcome、reason）：和被抹的 relate 事件按运行号、主语、目标、结论对上，或主语、目标本身是被清条目，理由置空；
  * - 主题标题行（id 或 theme 加 title）：主题是标题被动过的那些，换成固定标题；
  * - problems：提到被清条目或这些主题的整句换成固定说明。
  */
@@ -41,7 +43,8 @@ export function scrubRunReport(report: unknown, t: ReportTargets): number {
     if (node === null || typeof node !== "object") return 0;
     const o = node as Record<string, unknown>;
     let n = 0;
-    if (typeof o.reason === "string" && o.reason !== "" && typeof o.subject === "string" && hits.has(`${o.subject}|${o.target ?? null}|${o.outcome}`)) {
+    const aboutCleared = typeof o.subject === "string" && (t.props.has(o.subject) || (typeof o.target === "string" && t.props.has(o.target)));
+    if (typeof o.reason === "string" && o.reason !== "" && typeof o.subject === "string" && (aboutCleared || hits.has(`${o.subject}|${o.target ?? null}|${o.outcome}`))) {
       o.reason = "";
       n++;
     }
@@ -175,15 +178,15 @@ export function restore(store: Store, home: string, file: string, now: Date): Re
   const info = inspectDb(file);
   if (!info.ok) throw new Error(`备份文件不能用：${info.reason}`);
   if (info.version > SCHEMA_VERSION) throw new Error(`备份的库版本 ${info.version} 比代码支持的 ${SCHEMA_VERSION} 新，先更新 ab 的代码`);
-  const purged = store.purgedSessions();
+  const declarations = store.purgedDeclarations(); // 备份会覆盖现库的声明：先取出，重放时带着
   const saved = backup(store, home, now, "pre-restore-").path;
   const r = store.restoreFrom(file);
   const repurged: string[] = [];
   const partial: string[] = [];
-  for (const s of purged) {
-    if (!store.sessionHasBodies(s) && store.sessionPurged(s)) continue;
-    const res = store.purgeSession(s);
-    repurged.push(s);
+  for (const d of declarations) {
+    if (!store.sessionHasBodies(d.sessionId) && store.sessionPurged(d.sessionId)) continue;
+    const res = store.purgeSession(d.sessionId, d);
+    repurged.push(d.sessionId);
     partial.push(...res.surfaces.filter((x) => !x.ok).map((x) => `${x.name}: ${x.detail}`));
   }
   if (!repurged.length) partial.push(...store.compact());
@@ -305,14 +308,79 @@ function scrubRunReports(files: string[], home: string, targets: ReportTargets):
   return { status: "部分", detail: `${unreadable.length} 份报告读不了或写不回，没法确认`, paths: unreadable };
 }
 
-/** 关系理由和归属判定的反查结果：旧事件按近邻推断的条数；旧版清除后划不清的范围列出来，不当成都清干净了。 */
+/** 关系理由和归属判定的反查结果：旧事件按近邻推断的条数；旧版清除后划不清的范围、没法确认的旧关系理由列出来，不当成都清干净了。 */
 function relateFace(result: PurgeResult): Omit<PurgeFace, "name"> {
   const inferred = result.inferred ? `旧的关系事件没有记展示候选，其中按近邻推断 ${result.inferred} 条抹掉（宁可多抹）` : "关系理由都按展示候选反查，没有按近邻推断的";
-  if (!result.unconfirmed.length) return { status: "成功", detail: inferred };
+  const notes: string[] = [];
+  if (result.unverifiedRelates.length) notes.push(`旧版清除声明之后被清向量已经没了，${result.unverifiedRelates.length} 条没有展示候选的关系理由没法按近邻确认是否展示过被清条目，没有处理，请人工核对这些事件`);
+  if (result.unconfirmed.length) notes.push(`${result.unconfirmed.length} 条归属事件在旧版清除之后划不清是不是同一次判定，范围未确认、没有处理，请人工核对这些事件`);
+  if (!notes.length) return { status: "成功", detail: inferred };
+  return { status: "部分", detail: `${inferred}；${notes.join("；")}`, paths: [...result.unverifiedRelates, ...result.unconfirmed] };
+}
+
+/** 看板文件：清除后删掉，下次 ab view 重新生成。 */
+function removeViewFile(home: string): Omit<PurgeFace, "name"> {
+  const view = join(home, "view.html");
+  if (!existsSync(view)) return { status: "成功", detail: "没有生成过" };
+  rmSync(view, { force: true });
+  return { status: "成功", detail: "已删除，要看板重跑 ab view" };
+}
+
+/** 备份和库副本：查哪些还含这个会话的正文；dropBackups 时删掉含正文的，读不了的只能报告。 */
+function scanBackupDbs(dbs: string[], sessionId: string, dropBackups: boolean): Omit<PurgeFace, "name"> {
+  const hit: string[] = [];
+  const unread: string[] = [];
+  for (const f of dbs) {
+    const n = sessionBodiesIn(f, sessionId);
+    if (n === null) unread.push(f);
+    else if (n > 0) hit.push(f);
+  }
+  if (dropBackups) {
+    for (const f of hit) for (const suffix of ["", "-wal", "-shm"]) rmSync(f + suffix, { force: true });
+  }
+  const left = dropBackups ? unread : [...hit, ...unread];
+  if (!left.length) return { status: "成功", detail: hit.length ? `删除了 ${hit.length} 个含这个会话的库副本` : `查了 ${dbs.length} 个库副本，都不含这个会话的正文` };
   return {
     status: "部分",
-    detail: `${inferred}；${result.unconfirmed.length} 条归属事件在旧版清除之后划不清是不是同一次判定，范围未确认、没有处理，请人工核对这些事件`,
-    paths: result.unconfirmed,
+    detail: `${dropBackups ? "" : `${hit.length} 个库副本仍含这个会话的正文，加 --drop-backups 删除；`}${unread.length ? `${unread.length} 个文件读不了，没法确认` : ""}`.replace(/；$/, ""),
+    paths: left,
+  };
+}
+
+/** 清除后找残留时不用再查的文件：库文件、库副本、work.log，以及 runs/ 里按判定抹过的报告。 */
+const handledElsewhere = (f: string, home: string, skip: ReadonlySet<string>): boolean =>
+  skip.has(f) || /\.db-(wal|shm)$/.test(f) || f === join(home, "work.log") || (f.startsWith(join(home, "runs") + "/") && f.endsWith(".json"));
+
+/** 报告与调试文件：被清除的记忆 id、会话 id 和受影响的主题 id 是找残留的唯一线索（正文已经不在库里了）；debug 下命中的删掉，其余列出来。skip：已由别的面处理的文件。 */
+function scanDebugFiles(files: string[], home: string, sessionId: string, result: PurgeResult, skip: ReadonlySet<string>): Omit<PurgeFace, "name"> {
+  const needles = [sessionId, ...result.props, ...result.themes].map((s) => Buffer.from(s));
+  const hit: string[] = [];
+  const skipped: string[] = [];
+  let removed = 0;
+  for (const f of files) {
+    if (handledElsewhere(f, home, skip)) continue;
+    let buf: Buffer;
+    try {
+      if (statSync(f).size > SCAN_MAX_BYTES) {
+        skipped.push(f);
+        continue;
+      }
+      buf = readFileSync(f);
+    } catch {
+      continue; // 刚被删掉
+    }
+    if (!needles.some((n) => buf.includes(n))) continue;
+    if (f.startsWith(join(home, "debug") + "/")) {
+      rmSync(f, { force: true });
+      removed++;
+    } else hit.push(f);
+  }
+  const left = [...hit, ...skipped];
+  if (!left.length) return { status: "成功", detail: removed ? `删除了 ${removed} 个调试文件` : "没有文件提到这个会话或被清除的记忆" };
+  return {
+    status: "部分",
+    detail: `${hit.length ? `${hit.length} 个文件提到这个会话或被清除的记忆，看过后手动删除` : ""}${hit.length && skipped.length ? "；" : ""}${skipped.length ? `${skipped.length} 个文件太大没查` : ""}${removed ? `；另删除了 ${removed} 个调试文件` : ""}`,
+    paths: left,
   };
 }
 
@@ -321,88 +389,24 @@ export function purge(store: Store, home: string, sessionId: string, opts: { dro
   const transcripts = store.sessionTranscripts(sessionId);
   const result = store.purgeSession(sessionId);
   const faces: PurgeFace[] = result.surfaces.map((s) => ({ name: s.name, status: s.ok ? "成功" : "失败", detail: s.detail }));
-  const add = (name: string, fn: () => PurgeFace | Omit<PurgeFace, "name">) => {
+  const add = (name: string, fn: () => Omit<PurgeFace, "name">) => {
     try {
       faces.push({ name, ...fn() });
     } catch (e) {
       faces.push({ name, status: "失败", detail: e instanceof Error ? e.message : String(e) });
     }
   };
-
-  add("看板 view.html", () => {
-    const view = join(home, "view.html");
-    if (!existsSync(view)) return { status: "成功", detail: "没有生成过" };
-    rmSync(view, { force: true });
-    return { status: "成功", detail: "已删除，要看板重跑 ab view" };
-  });
-
   const files: string[] = [];
   walk(home, SCAN_DEPTH, files);
   const own = new Set([join(home, "store.db"), join(home, "index.db")]);
   const dbs = files.filter((f) => !own.has(f) && !/-(wal|shm)$/.test(f) && isSqlite(f));
-  const dbSet = new Set(dbs);
+  const targets: ReportTargets = { relateHits: result.relateHits, props: new Set(result.props), titleThemes: new Set(result.titleThemes), problemIds: new Set([...result.props, ...result.titleThemes]) };
 
-  add("备份与库副本", () => {
-    const hit: string[] = [];
-    const unread: string[] = [];
-    for (const f of dbs) {
-      const n = sessionBodiesIn(f, sessionId);
-      if (n === null) unread.push(f);
-      else if (n > 0) hit.push(f);
-    }
-    if (opts.dropBackups) {
-      for (const f of hit) for (const suffix of ["", "-wal", "-shm"]) rmSync(f + suffix, { force: true });
-    }
-    const left = opts.dropBackups ? unread : [...hit, ...unread];
-    if (!left.length) return { status: "成功", detail: hit.length ? `删除了 ${hit.length} 个含这个会话的库副本` : `查了 ${dbs.length} 个库副本，都不含这个会话的正文` };
-    return {
-      status: "部分",
-      detail: `${opts.dropBackups ? "" : `${hit.length} 个库副本仍含这个会话的正文，加 --drop-backups 删除；`}${unread.length ? `${unread.length} 个文件读不了，没法确认` : ""}`.replace(/；$/, ""),
-      paths: left,
-    };
-  });
-
-  add("批量运行报告 runs/", () => scrubRunReports(files, home, {
-    relateHits: result.relateHits,
-    titleThemes: new Set(result.titleThemes),
-    problemIds: new Set([...result.props, ...result.titleThemes]),
-  }));
-
+  add("看板 view.html", () => removeViewFile(home));
+  add("备份与库副本", () => scanBackupDbs(dbs, sessionId, opts.dropBackups));
+  add("批量运行报告 runs/", () => scrubRunReports(files, home, targets));
   add("关系与归属判定", () => relateFace(result));
-
-  add("报告与调试文件", () => {
-    // 被清除的记忆 id、会话 id 和受影响的主题 id 是找残留的唯一线索：正文已经不在库里了
-    const needles = [sessionId, ...result.props, ...result.themes].map((s) => Buffer.from(s));
-    const hit: string[] = [];
-    const skipped: string[] = [];
-    let removed = 0;
-    for (const f of files) {
-      if (own.has(f) || dbSet.has(f) || /\.db-(wal|shm)$/.test(f) || f === join(home, "work.log") || (f.startsWith(join(home, "runs") + "/") && f.endsWith(".json"))) continue;
-      let buf: Buffer;
-      try {
-        if (statSync(f).size > SCAN_MAX_BYTES) {
-          skipped.push(f);
-          continue;
-        }
-        buf = readFileSync(f);
-      } catch {
-        continue; // 刚被删掉
-      }
-      if (!needles.some((n) => buf.includes(n))) continue;
-      if (f.startsWith(join(home, "debug") + "/")) {
-        rmSync(f, { force: true });
-        removed++;
-      } else hit.push(f);
-    }
-    const left = [...hit, ...skipped];
-    if (!left.length) return { status: "成功", detail: removed ? `删除了 ${removed} 个调试文件` : "没有文件提到这个会话或被清除的记忆" };
-    return {
-      status: "部分",
-      detail: `${hit.length ? `${hit.length} 个文件提到这个会话或被清除的记忆，看过后手动删除` : ""}${hit.length && skipped.length ? "；" : ""}${skipped.length ? `${skipped.length} 个文件太大没查` : ""}${removed ? `；另删除了 ${removed} 个调试文件` : ""}`,
-      paths: left,
-    };
-  });
-
+  add("报告与调试文件", () => scanDebugFiles(files, home, sessionId, result, new Set([...own, ...dbs])));
   faces.push({
     name: "宿主会话文件",
     status: "不在范围",

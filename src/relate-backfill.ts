@@ -109,17 +109,20 @@ async function judgeBackfillBatch(deps: WorkDeps, chat: BackfillChat, holder: st
  * 复核的计数先记在本批自己的 stats 里再并入报告：并发时共用一份会让"前后差值"混进别的批。
  * 复核期间被接管抛 LeaseLostError，这一批一条都不写。
  */
-async function askRelateBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: RelateItem[], report: BackfillReport, gate: FailureGate): Promise<{ verdicts: BatchVerdicts; model: string } | null> {
+type RelateAnswer = { status: "ok"; verdicts: BatchVerdicts; model: string } | { status: "skip" };
+const SKIP: RelateAnswer = { status: "skip" };
+
+async function askRelateBatch(deps: WorkDeps, chat: BackfillChat, holder: string, batch: RelateItem[], report: BackfillReport, gate: FailureGate): Promise<RelateAnswer> {
   const judged = await judgeBackfillBatch(deps, chat, holder, batch, report, gate);
-  if (!judged) return null;
+  if (!judged) return SKIP;
 
   const mine = emptyRecheckStats();
   try {
     const outcome = await recheckCostly(deps, chat, holder, batch, judged.verdicts, mine, (text) => report.problems.push(text), gate);
-    if (outcome.decision === "continue") return { verdicts: outcome.verdicts, model: judged.model };
+    if (outcome.decision === "continue") return { status: "ok", verdicts: outcome.verdicts, model: judged.model };
     // 放弃本批：问题已记，计一次本批错误，后批照常；停止后批：错误由批池收尾时按停发原因记，这里不重复计
     if (outcome.decision === "abandon-batch") report.errors++;
-    return null;
+    return SKIP;
   } finally {
     report.calls += mine.asked;
     report.tokens += mine.tokens;
@@ -193,7 +196,7 @@ async function judgeAllBatches(deps: WorkDeps, chat: BackfillChat, holder: strin
     return async () => ({ batch, answer: await askRelateBatch(deps, chat, holder, batch, report, gate) });
   };
   await runOrdered(report.concurrency, next, ({ batch, answer }) => {
-    if (!answer) return;
+    if (answer.status === "skip") return;
     batch.forEach((item, k) => commitBackfillSubject(deps.store, fence, item, answer.verdicts[k], answer.model, run, report));
     report.wallMs = deps.now().getTime() - startedAt;
     saveRunReport(opts.home, run, report);

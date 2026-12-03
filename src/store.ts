@@ -14,7 +14,7 @@ import { chmodSync, mkdirSync, statSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
 import { dirname } from "node:path";
 import { cosine, fromBlob, toBlob } from "./embed.ts";
-import { LEGACY_NEIGHBOR_SIM, LEGACY_NEIGHBOR_TOP, purgeScope, type NearCheck, type PurgeScope, type RelateHit } from "./purge-scope.ts";
+import { LEGACY_NEIGHBOR_SIM, purgeScope, type NearCheck, type PriorDeclaration, type PurgeScope, type RelateHit } from "./purge-scope.ts";
 import { fold, checkDetailBody, checkRememberBody, checkTagBody, type DetailBody, type EventKind, type EventRow, type PropKind, type PropState, type Projection, type Proposition, type RememberBody, type TagBody, type Who } from "./l2.ts";
 
 /**
@@ -234,6 +234,11 @@ function compact(db: DatabaseSync): string {
   return r?.busy ? "WAL 没能截断（有别的进程正在读库），等它们结束后重跑 ab purge" : "";
 }
 
+/** 库里一个会话的清除声明（同一会话的多条合并）。 */
+export interface PurgeDeclaration extends PriorDeclaration {
+  sessionId: string;
+}
+
 export interface PurgeResult {
   /** 这次写下的清除声明；会话之前已声明过（重跑、恢复后重做）时为 null。 */
   purge_event: string | null;
@@ -249,6 +254,8 @@ export interface PurgeResult {
   themes: string[];
   /** 旧 relate 事件没有展示候选、按近邻推断才抹掉的条数。 */
   inferred: number;
+  /** 旧版声明的会话里没法按近邻确认、理由还在的 relate 事件 id。 */
+  unverifiedRelates: string[];
   /** 旧版清除后划不清同题范围、没有处理的 member 事件 id。 */
   unconfirmed: string[];
   /** 逐面结果（§10.2.3 第 4 条）：L1、统计表、索引、两个库文件的空闲页。 */
@@ -586,45 +593,63 @@ export class Store {
    * 同一事务清掉正文、哈希、操作者、机器和统计表里的相关行；之后删表重建全文索引，两个库各做 VACUUM 和 WAL 截断，
    * 否则明文还留在空闲页里。已声明过的会话再跑只补做各面，不重复写声明。
    */
-  purgeSession(sessionId: string): PurgeResult {
+  purgeSession(sessionId: string, prior?: PriorDeclaration): PurgeResult {
     this.assertWritable();
-    let purgeId: string | null = null;
-    let scope: PurgeScope;
+    let done: { scope: PurgeScope; purgeId: string | null };
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      scope = purgeScope(this.db, sessionId, this.legacyNearCheck());
-      if (!this.sessionPurged(sessionId)) {
-        purgeId = randomUUID();
-        this.insertEvent(purgeId, "purge", null, null, false, null, JSON.stringify({ range: { session_id: sessionId }, enumerated: scope.ids }));
-      }
-      this.db.prepare("UPDATE events SET body=NULL, body_hash=NULL, actor=NULL, machine=NULL WHERE id IN (SELECT value FROM json_each(?))").run(JSON.stringify(scope.nullIds));
-      // 归属和知识版本留骨架：会话列也置空，事件不再能追到这个会话
-      const rewrite = this.db.prepare("UPDATE events SET body=?, body_hash=NULL, actor=NULL, machine=NULL, session_id=NULL WHERE id=?");
-      const rewriteKeepSession = this.db.prepare("UPDATE events SET body=?, body_hash=NULL, actor=NULL, machine=NULL WHERE id=?");
-      for (const r of scope.rewrites) (r.keepSession ? rewriteKeepSession : rewrite).run(r.body, r.id);
-      // 统计表：按记忆 id 删（别的会话引用过它的行也删，inject_log.cited_title 是模型抄的标题），再按会话删
-      for (const [table, col] of [["prop_usage", "prop_id"], ["inject_log", "prop_id"], ["verify_attempts", "prop_id"], ["verify_queue", "prop_id"], ["memory_report_ids", "prop_id"]]) {
-        const del = this.db.prepare(`DELETE FROM ${table} WHERE ${col}=?`);
-        for (const id of scope.props) del.run(id);
-      }
-      const delCand = this.db.prepare("DELETE FROM capture_candidates WHERE event_id=?");
-      for (const id of scope.ids) delCand.run(id);
-      this.db.prepare("DELETE FROM capture_candidates WHERE window_id IN (SELECT window_id FROM capture_windows WHERE session_id=?)").run(sessionId);
-      for (const table of ["inject_log", "recall_runs", "memory_queries", "memory_report_ids", "memory_reports", "cite_scan", "capture_windows"]) {
-        this.db.prepare(`DELETE FROM ${table} WHERE session_id=?`).run(sessionId);
-      }
-      // 坐标行留着并标记：扫描不会把它当成新会话再登记、再抽取
-      this.db.prepare("UPDATE capture_sessions SET error_code='purged', processed_anchor=NULL WHERE session_id=?").run(sessionId);
+      done = this.applyPurge(sessionId, prior);
       this.db.exec("COMMIT");
     } catch (e) {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw e;
     }
-    const ids = scope.ids;
-    const props = scope.props;
     this.cache = null;
+    return this.finishPurge(done.scope, done.purgeId);
+  }
+
+  /**
+   * 清除的写事务内部（调用方开事务）。声明带 scope: "b3"：本版规则写的，重跑时据此知道事件正文已空是自己清的；
+   * 恢复备份重放时带着以前的声明（枚举合并进来，版本照旧：旧版声明重放后仍是旧版）。
+   */
+  private applyPurge(sessionId: string, prior: PriorDeclaration | undefined): { scope: PurgeScope; purgeId: string | null } {
+    const scope = purgeScope(this.db, sessionId, this.legacyNearCheck(), prior);
+    let purgeId: string | null = null;
+    if (!this.sessionPurged(sessionId)) {
+      purgeId = randomUUID();
+      const enumerated = [...new Set([...scope.ids, ...(prior?.enumerated ?? [])])];
+      const tag = prior === undefined || prior.b3 ? { scope: "b3" } : {};
+      this.insertEvent(purgeId, "purge", null, null, false, null, JSON.stringify({ range: { session_id: sessionId }, enumerated, ...tag }));
+    }
+    this.db.prepare("UPDATE events SET body=NULL, body_hash=NULL, actor=NULL, machine=NULL WHERE id IN (SELECT value FROM json_each(?))").run(JSON.stringify(scope.nullIds));
+    // 归属和知识版本留骨架：会话列也置空，事件不再能追到这个会话
+    const rewrite = this.db.prepare("UPDATE events SET body=?, body_hash=NULL, actor=NULL, machine=NULL, session_id=NULL WHERE id=?");
+    const rewriteKeepSession = this.db.prepare("UPDATE events SET body=?, body_hash=NULL, actor=NULL, machine=NULL WHERE id=?");
+    for (const r of scope.rewrites) (r.keepSession ? rewriteKeepSession : rewrite).run(r.body, r.id);
+    this.deleteSessionStats(sessionId, scope);
+    return { scope, purgeId };
+  }
+
+  /** 统计表：按记忆 id 删（别的会话引用过它的行也删，inject_log.cited_title 是模型抄的标题），再按会话删。写事务内调用。 */
+  private deleteSessionStats(sessionId: string, scope: PurgeScope): void {
+    for (const [table, col] of [["prop_usage", "prop_id"], ["inject_log", "prop_id"], ["verify_attempts", "prop_id"], ["verify_queue", "prop_id"], ["memory_report_ids", "prop_id"]]) {
+      const del = this.db.prepare(`DELETE FROM ${table} WHERE ${col}=?`);
+      for (const id of scope.props) del.run(id);
+    }
+    const delCand = this.db.prepare("DELETE FROM capture_candidates WHERE event_id=?");
+    for (const id of scope.ids) delCand.run(id);
+    this.db.prepare("DELETE FROM capture_candidates WHERE window_id IN (SELECT window_id FROM capture_windows WHERE session_id=?)").run(sessionId);
+    for (const table of ["inject_log", "recall_runs", "memory_queries", "memory_report_ids", "memory_reports", "cite_scan", "capture_windows"]) {
+      this.db.prepare(`DELETE FROM ${table} WHERE session_id=?`).run(sessionId);
+    }
+    // 坐标行留着并标记：扫描不会把它当成新会话再登记、再抽取
+    this.db.prepare("UPDATE capture_sessions SET error_code='purged', processed_anchor=NULL WHERE session_id=?").run(sessionId);
+  }
+
+  /** 提交之后的各面：全文索引与向量、两个库文件的空闲页。 */
+  private finishPurge(scope: PurgeScope, purgeId: string | null): PurgeResult {
     const surfaces: PurgeResult["surfaces"] = [
-      { name: "L1 正文", ok: true, detail: `${ids.length} 条事件，${props.length} 条记忆` },
+      { name: "L1 正文", ok: true, detail: `${scope.ids.length} 条事件，${scope.props.length} 条记忆` },
       { name: "统计表", ok: true, detail: "使用计数、注入记录、核验记录、候选键、引用报告" },
     ];
     const face = (name: string, fn: () => string) => {
@@ -638,29 +663,22 @@ export class Store {
     face("全文索引与向量", () => (this.rebuildIndex(), ""));
     face("store.db 空闲页", () => compact(this.db));
     face("index.db 空闲页", () => compact(this.fts));
-    return { purge_event: purgeId, enumerated: ids, props, relateHits: scope.relateHits, titleThemes: scope.titleThemes, themes: scope.themes, inferred: scope.inferred, unconfirmed: scope.unconfirmed, surfaces };
+    return { purge_event: purgeId, enumerated: scope.ids, props: scope.props, relateHits: scope.relateHits, titleThemes: scope.titleThemes, themes: scope.themes, inferred: scope.inferred, unverifiedRelates: scope.unverifiedRelates, unconfirmed: scope.unconfirmed, surfaces };
   }
 
   /**
    * 旧 relate 事件没有记展示候选：判定时模型有没有看过被清条目，按已存向量推断（purge-scope.ts 的 NearCheck）。
-   * 被清条目和主语在同范围、余弦 ≥ LEGACY_NEIGHBOR_SIM 且排在主语的前 LEGACY_NEIGHBOR_TOP 内才算；
+   * 被清条目和主语在同范围（调用方已按范围筛）、余弦 ≥ LEGACY_NEIGHBOR_SIM 就算看过，不看排名：
+   * 判定时 turnComesLater 排除了后写的条目、状态也变过，现在的排名和当时的候选对不上。
    * 主语或被清条目没有向量时查不全，保守算看过。向量只读一次，余弦按需算。
    */
   private legacyNearCheck(): NearCheck {
     const vecs = new Map<string, Float32Array>();
     for (const r of this.fts.prepare("SELECT id, vec FROM vecs").all() as { id: string; vec: Uint8Array }[]) vecs.set(r.id, fromBlob(r.vec));
-    const props = this.project().props;
     return (subject, cleared) => {
       const sv = vecs.get(subject);
-      const sp = props.get(subject);
-      if (!sv || !sp || cleared.some((c) => !vecs.has(c))) return true;
-      const sims = cleared.map((c) => ({ id: c, sim: cosine(sv, vecs.get(c)!) })).filter((x) => x.sim >= LEGACY_NEIGHBOR_SIM);
-      if (!sims.length) return false;
-      const ranked = [...vecs].flatMap(([id, v]) => {
-        const other = props.get(id);
-        return id === subject || !other || !inProjectScope(sp, other) ? [] : [{ id, sim: cosine(sv, v) }];
-      }).filter((x) => x.sim >= LEGACY_NEIGHBOR_SIM).sort((a, b) => b.sim - a.sim).slice(0, LEGACY_NEIGHBOR_TOP);
-      return ranked.some((x) => sims.some((c) => c.id === x.id));
+      if (!sv || cleared.some((c) => !vecs.has(c))) return true;
+      return cleared.some((c) => cosine(sv, vecs.get(c)!) >= LEGACY_NEIGHBOR_SIM);
     };
   }
 
@@ -699,10 +717,18 @@ export class Store {
     return out;
   }
 
-  /** 库里已声明清除的会话（恢复备份后要对恢复出来的内容重做一遍，§12.6.4）。 */
-  purgedSessions(): string[] {
-    const rows = this.db.prepare("SELECT DISTINCT json_extract(body,'$.range.session_id') AS s FROM events WHERE kind='purge' AND body IS NOT NULL").all() as { s: string | null }[];
-    return rows.flatMap((r) => (r.s ? [r.s] : []));
+  /** 库里已声明清除的会话和声明内容（恢复备份前取出：备份会覆盖掉现库的声明，重放清除要带着它，§12.6.4）。 */
+  purgedDeclarations(): PurgeDeclaration[] {
+    const rows = this.db.prepare("SELECT body FROM events WHERE kind='purge' AND body IS NOT NULL ORDER BY seq").all() as { body: string }[];
+    const bySession = new Map<string, PurgeDeclaration>();
+    for (const r of rows) {
+      const d = JSON.parse(r.body) as { range?: { session_id?: string | null }; enumerated?: string[]; scope?: string };
+      const sessionId = d.range?.session_id;
+      if (!sessionId) continue;
+      const prev = bySession.get(sessionId);
+      bySession.set(sessionId, { sessionId, enumerated: [...new Set([...(prev?.enumerated ?? []), ...(d.enumerated ?? [])])], b3: (prev?.b3 ?? true) && d.scope === "b3" });
+    }
+    return [...bySession.values()];
   }
 
   /** 删表重建全文索引：DELETE 只写删除标记，旧段里还留着词项。没有对应条目的向量在 writeIndex 里一并删掉。 */
