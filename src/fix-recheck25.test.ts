@@ -98,13 +98,14 @@ function fakeChat(clock: { t: number }, opts: { stepMs?: number; side?: Record<n
   return f;
 }
 
-function workEnv() {
+function workEnv(daysAhead = 20) {
   const dir = join(base, `w${n++}`);
   mkdirSync(dir);
   const store = new Store(join(dir, "store.db"), join(dir, "index.db"));
   const pid = store.ensureProject("alpha");
-  // 时钟放在 20 天后：自动抽取的草稿都满 14 天零采纳，巡检的生命周期会去归档它们
-  const clock = { t: Date.now() + 20 * 86_400_000 };
+  // 默认时钟放在 20 天后：自动抽取的草稿都满 14 天零采纳，巡检的生命周期会去归档它们
+  // 单 45 起巡检先做生命周期、后做关系判定：要在关系判定里被接管的用例传 0，别让生命周期先把待判条目归档
+  const clock = { t: Date.now() + daysAhead * 86_400_000 };
   const put = (label: string) => store.remember(pid, null, false, { kind: "rule", text: `hook 命令写 node 绝对路径，路径要写全 ${label}`, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
   const deps = (chat: Chat, extra: Partial<WorkDeps> = {}): WorkDeps => ({
     store, now: () => new Date(clock.t), chat: { chat, model: "fake-llm" }, embedder: fakeEmbed,
@@ -168,7 +169,7 @@ test("重要 2：无参 ab work 放租约后调 afterRelease；排空（runWorkD
 // ---------- 重要 3：失租后巡检不能再以旧身份写 L1 ----------
 
 test("重要 3：--sweep 模型调用中被接管：旧进程写下的 L1 事件零条（各种类），last_run 不动，不误删接管者的租约", async () => {
-  const e = workEnv();
+  const e = workEnv(0);
   e.put("base");
   ensureRelateWatermark(e.store);
   for (let i = 0; i < 3; i++) e.put(`n${i}`);
@@ -184,14 +185,13 @@ test("重要 3：--sweep 模型调用中被接管：旧进程写下的 L1 事件
   const after = e.events();
   assert.deepEqual(after.slice(before.length), [], `接管后旧进程写下了 ${JSON.stringify(after.slice(before.length).map((x) => x.kind))}`);
   assert.equal(intake.meta(e.store.workDb, "last_run"), null, "last_run 不能由旧进程更新");
-  assert.equal(r.lifecycle, undefined);
   assert.equal(intake.leaseHeld(e.store.workDb, new Date(e.clock.t)), true, "接管者的租约还在");
   assert.ok(afterReleaseCalls <= 1);
   e.store.close();
 });
 
-test("重要 3：向量续租发现被接管：排空不推水位、不判，--sweep 也不写生命周期", async () => {
-  const e = workEnv();
+test("重要 3：向量续租发现被接管：排空不推水位、不判，--sweep 接管后也不再写任何事件", async () => {
+  const e = workEnv(0);
   e.put("base");
   ensureRelateWatermark(e.store);
   e.put("n0");
@@ -215,7 +215,7 @@ test("重要 3：向量续租发现被接管：排空不推水位、不判，--s
 });
 
 test("重要 3：向量请求报错且期间被接管：旧进程不写任何 L1、不写 last_run（失租优先于向量失败）", async () => {
-  const e = workEnv();
+  const e = workEnv(0);
   e.put("base");
   ensureRelateWatermark(e.store);
   e.put("n0");

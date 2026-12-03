@@ -110,6 +110,7 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     step stale-guard node --test src/stale-guard.test.ts src/codeverify.test.ts
     # A4：后台关系判定排空。单测用假模型与可控时钟；末尾一个用例真跑 ab 子进程（隔离 AB_HOME/HOME，假模型服务）：手工 ab remember 拉起 ab work --drain，批量命令不拉
     step work-drain node --test src/work-drain.test.ts
+    step verify-into-drain node --test src/verify-into-drain.test.ts
     # B1：主题与成员。themes.test.ts 用假模型和可控时钟覆盖投影、排空循环里的位置、批量命令、邮箱 5 条写完再排空与每写一条就排空（120 种顺序）；
     # themes-cli.test.ts 真跑 ab 子进程（隔离 AB_HOME/HOME，本机假模型和 embedding 服务）：relate --backfill → themes --backfill → ab get 主题与条目 → ab revert
     step themes node --test src/themes.test.ts src/themes-cli.test.ts

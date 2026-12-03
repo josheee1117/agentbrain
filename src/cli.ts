@@ -1140,10 +1140,14 @@ async function cmdVerify(argv: string[]): Promise<void> {
         } finally {
           if (holder) {
             intake.releaseLease(store.workDb, holder);
-            kickIfPending(store);
+            const wrote = !!result?.run && result.run.verified + result.run.contradicted > 0;
+            if (wrote) kickAfterWrite(store);
+            else kickIfPending(store);
           }
         }
       } catch (e) { die((e instanceof Error ? e.message : String(e)).split("\n")[0]); }
+      // 非预演、不核验（--run 已当场核完）：入队了（或之前留下的入队项还在）就登记有活并拉起 drain，由它先核验再重算
+      if (!values.run && !values["dry-run"] && (result.enqueued > 0 || result.skipped.already_queued > 0)) kickAfterWrite(store);
       if (values.json) console.log(JSON.stringify(result));
       else {
         console.log(`${values["dry-run"] ? "预演，未写入。" : ""}项目 ${result.project}，trunk-ref ${result.trunkRef ?? "无"} @${result.head?.slice(0, 7) ?? "无提交"}`);
@@ -1195,6 +1199,7 @@ async function cmdVerify(argv: string[]): Promise<void> {
       intake.dequeueReverify(tx, p.id);
     });
     const after = store.project().props.get(p.id)!;
+    if (appends.length > 0) kickAfterWrite(store);
     console.log(`核验 [${short(p.id)}] ${result.verdict} @${head.slice(0, 7)}${!p.confirmed && !after.confirmed && result.verdict === "verified" ? "，不自动转正" : ""}`);
   } finally { store.close(); }
 }

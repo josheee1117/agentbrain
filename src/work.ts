@@ -1826,8 +1826,8 @@ export async function verifyQueuedForProject(deps: VerifyDeps, entry: RegistryEn
   return { ...report.verify, problems: report.problems };
 }
 
-/** 入队项优先；首次未确认核验含未核出代码证据的坑、事实和决定（决定不自动转正）。 */
-async function verifyPass(deps: WorkDeps, report: WorkReport, holder: string): Promise<void> {
+/** 入队项优先；首次未确认核验含未核出代码证据的坑、事实和决定（决定不自动转正）。queuedOnly：排空只核入队项，首次核验留给巡检。 */
+async function verifyPass(deps: WorkDeps, report: WorkReport, holder: string, queuedOnly = false): Promise<void> {
   if ("error" in deps.chat) return;
   const db = deps.store.workDb;
   const names = new Map(deps.store.listProjects().map(p => [p.id, p.name]));
@@ -1838,7 +1838,7 @@ async function verifyPass(deps: WorkDeps, report: WorkReport, holder: string): P
   for (const id of queued) if (!valid.has(id)) intake.dequeueReverify(db, id);
   const todo = [
     ...requeued.sort((a, b) => a.seq - b.seq),
-    ...all.filter(p => !queued.has(p.id) && p.state === "active" && !p.confirmed && !p.demoted && p.project_id !== null && CODE_VERIFIABLE.has(p.kind) && !p.code_evidence && !p.unreconciled && !p.supersedes && !p.stale && !p.superseded_draft)
+    ...(queuedOnly ? [] : all).filter(p => !queued.has(p.id) && p.state === "active" && !p.confirmed && !p.demoted && p.project_id !== null && CODE_VERIFIABLE.has(p.kind) && !p.code_evidence && !p.unreconciled && !p.supersedes && !p.stale && !p.superseded_draft)
       .sort((a, b) => Number(seenVerify(db, a.id)) - Number(seenVerify(db, b.id)) || a.seq - b.seq),
   ];
   const repos = new Map<string, GitRefRepoTools | null>();
@@ -1958,13 +1958,28 @@ async function relateHoldingLease(deps: WorkDeps, report: WorkReport, holder: st
   }
 }
 
-/** 一直判到没有待判，结果记在 report.drain.outcome。每一轮开始先记下标记，判空后把它记为已处理，再看标记有没有被抬高，抬高了就再来。 */
+/**
+ * 排空里核验入队项：一次 verifyPass 最多核 MAX_VERIFY_PER_RUN 条，队列更长就接着来，直到队列空、墙钟到上限，或一次没让队列变短（没有工具可用、模型出错留队）。
+ * 只来一次的话，前面留下的积压会把后入队的挤到下次巡检，P95 目标就落空了（单 45 时延实测）。
+ */
+async function verifyQueued(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date): Promise<void> {
+  const db = deps.store.workDb;
+  for (;;) {
+    const before = intake.queuedReverify(db).size;
+    if (before === 0 || deps.now() >= deadline) return;
+    await verifyPass(deps, report, holder, true);
+    if (intake.queuedReverify(db).size >= before) return;
+  }
+}
+
+/** 一直判到没有待判，结果记在 report.drain.outcome。每一轮开始先记下标记，有到期核验就先核验（它写下的标记同一轮重算），判空后把它记为已处理，再看标记有没有被抬高，抬高了就再来。 */
 async function drainRelate(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date): Promise<void> {
   const db = deps.store.workDb;
   const drain = (report.drain ??= { outcome: "empty", rounds: 0 });
   for (;;) {
     const seen = metaSeq(db, WORK_REQUESTED_KEY);
     drain.rounds++;
+    await verifyQueued(deps, report, holder, deadline);
     drain.outcome = await relateUntilEmpty(deps, report, holder, deadline);
     if (drain.outcome !== "empty") return;
     if (seen > 0) markDone(deps, holder, seen);
@@ -2066,7 +2081,6 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
       if (s.host === "agy" && conflictIds.has(s.session_id)) continue;
       await processSession(deps, s, opts, report, holder, backlog);
     }
-    if (!opts.dryRun && await relateHoldingLease(deps, report, holder, drainDeadline) === "lost") return report;
     if (opts.sweep && !opts.dryRun) {
       if (opts.changeScan ?? AUTO_CHANGE_SCAN_ENABLED) {
         for (const entry of deps.registry) {
@@ -2085,6 +2099,8 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
       intake.prune(db, deps.now());
       pruneTopicMarks(db, deps.now());
     }
+    // 关系→主题→知识排在核验、到期归档之后：同一次处理里写下的标记（与代码不符、转正、归档）当轮重算
+    if (!opts.dryRun && await relateHoldingLease(deps, report, holder, drainDeadline) === "lost") return report;
     if (!opts.dryRun) {
       pruneTelemetry(db, deps.now());
       intake.setMeta(db, "last_run", deps.now().toISOString());

@@ -18,7 +18,10 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
   writeFileSync(join(repos, "testrepo.md"), `- 路径：\`${repo}\`\n`);
   writeFileSync(join(bin, "security"), '#!/bin/sh\ncase "$*" in *agentbrain-extract*|*agentbrain-embedding*) printf fixture-key;; *) exit 1;; esac\n');
   chmodSync(join(bin, "security"), 0o755);
-  const env = { ...process.env, HOME: home, AB_HOME: ab, AGENTBRAIN_HOME: ab, AB_REGISTRY: repos, PATH: `${bin}:${process.env.PATH}`, PI_SESSION_ID: "ab1-fixture", PI_SESSION_FILE: "", PI_INTERCOM_SESSION_ID: "", CLAUDE_SESSION_ID: "", CODEX_SESSION_ID: "", NODE_OPTIONS: "", GEMINI_HOME: "", ANTIGRAVITY_APP_DATA_DIR: "", ANTIGRAVITY_CONVERSATION_ID: "" };
+  // 单 45 起 ab verify 写下结论或入队后会拉起 ab work --drain；本套件逐步断言队列与模型请求数，让拉起的后台进程一启动就退出
+  const inert = join(dir, "inert-drain.mjs");
+  writeFileSync(inert, 'const a = process.argv.slice(2);\nif (a[0] === "work" && a.includes("--drain")) process.exit(0);\n');
+  const env = { ...process.env, HOME: home, AB_HOME: ab, AGENTBRAIN_HOME: ab, AB_REGISTRY: repos, PATH: `${bin}:${process.env.PATH}`, PI_SESSION_ID: "ab1-fixture", PI_SESSION_FILE: "", PI_INTERCOM_SESSION_ID: "", CLAUDE_SESSION_ID: "", CODEX_SESSION_ID: "", NODE_OPTIONS: `--import ${inert}`, GEMINI_HOME: "", ANTIGRAVITY_APP_DATA_DIR: "", ANTIGRAVITY_CONVERSATION_ID: "" };
   const evidence = process.env.AB1_EVIDENCE;
   if (evidence) mkdirSync(evidence, { recursive: true });
   const logs: string[] = [];
