@@ -52,9 +52,10 @@ const DOC_MAX_CHARS = 3000;
 const PROJECT_DOCS_MAX_CHARS = 6000;
 const REGISTRY_MAX_CHARS = 3000;
 const CONFIRMED_MAX_CHARS = 3000;
-export const MAX_VERIFY_PER_RUN = 3;
-/** 一个排空进程最多核验的条数（含本进程巡检里核的）：积压不能霸占全局租约，剩下的留给下一个进程；写死，不做配置键。 */
-export const MAX_DRAIN_VERIFY_PER_RUN = 10;
+/** 一次巡检最多核验的条数：积压不能霸占租约，剩下的留给下一次巡检；写死，不做配置键。 */
+export const MAX_VERIFY_PER_RUN = 10;
+/** 手动 ab verify --changed --run 一次最多当场核验的条数。 */
+export const MAX_MANUAL_VERIFY_PER_RUN = 3;
 export const AUTO_CHANGE_SCAN_ENABLED = true;
 const VERIFY_RECHECK_MS = 24 * 3_600_000;
 /** 证据不足后再核的间隔：第 1 次 1 天，然后 2、4 天，之后保持 8 天（§12.6.12）。 */
@@ -1787,27 +1788,23 @@ const queueEligible = (p: Proposition) =>
   !p.superseded_draft &&
   (p.project_id !== null || p.anchors.some(a => parseAnchor(a).repo !== null));
 
-/** 一次核验的结果：本进程试了几条、有没有写下 verify 事件、有没有出错（出错的留在队里）、有没有因配额或墙钟没做完。 */
-export type VerifyRun = { tried: number; wrote: boolean; errored: boolean; capped: boolean };
-/** attempted：本进程已经试过的条目（失败留队的同进程不再重试）；limit：最多再试几条，默认 MAX_VERIFY_PER_RUN；deadline：墙钟上限。 */
-type VerifyLimits = { attempted?: Set<string>; limit?: number; deadline?: Date };
+/** 一次核验有没有写下 verify 事件（写了才需要补判知识）。出错的条目留在队里等下一次。 */
+type VerifyRun = { wrote: boolean };
+/** limit：最多核几条，默认 MAX_VERIFY_PER_RUN；deadline：墙钟上限，到点不再开新的核验。 */
+type VerifyLimits = { limit?: number; deadline?: Date };
 
 /**
  * CLI 和 sweep 共用核验、退避、记账及出队逻辑。每条核完先看租约还在不在：被接管就抛 LeaseLostError（失租优先于模型报错），
  * 提交事务里再验一次，被接管的旧进程不写 verify、不出队。
  */
 async function verifyCandidates(deps: VerifyDeps, report: Pick<WorkReport, "verify" | "problems">, holder: string, todo: Proposition[], toolsFor: (p: Proposition) => GitRefRepoTools | null, limits: VerifyLimits = {}): Promise<VerifyRun> {
-  const out: VerifyRun = { tried: 0, wrote: false, errored: false, capped: false };
-  if ("error" in deps.chat) {
-    out.errored = true;
-    return out;
-  }
+  const out: VerifyRun = { wrote: false };
+  if ("error" in deps.chat) return out;
   const baseChat = deps.chat;
   const db = deps.store.workDb;
   const queued = intake.queuedReverify(db);
-  const limit = limits.limit ?? MAX_VERIFY_PER_RUN;
+  let tried = 0;
   for (const p of todo) {
-    if (limits.attempted?.has(p.id)) continue;
     let tools: GitRefRepoTools | null;
     try { tools = toolsFor(p); } catch (e) { problem(report, "代码核验", `[${p.id.slice(0, 8)}] ${failureDetail(e)}`); continue; }
     if (!tools) continue;
@@ -1816,12 +1813,8 @@ async function verifyCandidates(deps: VerifyDeps, report: Pick<WorkReport, "veri
     if (queued.has(p.id)) {
       if (skipQueuedVerify(last, head, deps.now())) { intake.dequeueReverify(db, p.id); continue; }
     } else if (skipVerify(last, head, deps.now())) continue;
-    if (out.tried >= limit || (limits.deadline && deps.now() >= limits.deadline)) {
-      out.capped = true;
-      break;
-    }
-    out.tried++;
-    limits.attempted?.add(p.id);
+    if (tried >= (limits.limit ?? MAX_VERIFY_PER_RUN) || (limits.deadline && deps.now() >= limits.deadline)) break;
+    tried++;
     let result: Awaited<ReturnType<typeof verifyProposition>> | undefined;
     let failure: unknown;
     let usedModel = baseChat.model;
@@ -1840,7 +1833,6 @@ async function verifyCandidates(deps: VerifyDeps, report: Pick<WorkReport, "veri
       const e = failure;
       intake.recordVerify(db, p.id, head, `error:${e instanceof WorkFailure ? e.code : "network"}`, deps.now());
       report.verify.errors++;
-      out.errored = true;
       problem(report, "代码核验", `[${p.id.slice(0, 8)}] ${e instanceof WorkFailure ? e.code : "network"}: ${failureDetail(e)}`);
       if (e instanceof WorkFailure && e.code === "http_429") break;
       continue;
@@ -1871,14 +1863,13 @@ export async function verifyQueuedForProject(deps: VerifyDeps, entry: RegistryEn
   for (const p of todo) if (!queueEligible(p)) intake.dequeueReverify(deps.store.workDb, p.id);
   const report = { verify: { verified: 0, contradicted: 0, not_verifiable: 0, inconclusive: 0, errors: 0 }, problems: [] as string[] };
   const tools = new GitRefRepoTools(entry.path, head);
-  await verifyCandidates(deps, report, holder, todo.filter(queueEligible).sort((a, b) => a.seq - b.seq), () => tools);
+  await verifyCandidates(deps, report, holder, todo.filter(queueEligible).sort((a, b) => a.seq - b.seq), () => tools, { limit: MAX_MANUAL_VERIFY_PER_RUN });
   return { ...report.verify, problems: report.problems };
 }
 
-/** 入队项优先；首次未确认核验含未核出代码证据的坑、事实和决定（决定不自动转正）。queuedOnly：排空只核入队项，首次核验留给巡检。 */
-async function verifyPass(deps: WorkDeps, report: WorkReport, holder: string, opts: VerifyLimits & { queuedOnly?: boolean } = {}): Promise<VerifyRun> {
-  const queuedOnly = opts.queuedOnly === true;
-  if ("error" in deps.chat) return { tried: 0, wrote: false, errored: true, capped: false };
+/** 巡检的核验：入队项优先；首次未确认核验含未核出代码证据的坑、事实和决定（决定不自动转正）。一次最多 MAX_VERIFY_PER_RUN 条。 */
+async function verifyPass(deps: WorkDeps, report: WorkReport, holder: string, opts: VerifyLimits = {}): Promise<VerifyRun> {
+  if ("error" in deps.chat) return { wrote: false };
   const db = deps.store.workDb;
   const names = new Map(deps.store.listProjects().map(p => [p.id, p.name]));
   const queued = intake.queuedReverify(db);
@@ -1888,7 +1879,7 @@ async function verifyPass(deps: WorkDeps, report: WorkReport, holder: string, op
   for (const id of queued) if (!valid.has(id)) intake.dequeueReverify(db, id);
   const todo = [
     ...requeued.sort((a, b) => a.seq - b.seq),
-    ...(queuedOnly ? [] : all).filter(p => !queued.has(p.id) && p.state === "active" && !p.confirmed && !p.demoted && p.project_id !== null && CODE_VERIFIABLE.has(p.kind) && !p.code_evidence && !p.unreconciled && !p.supersedes && !p.stale && !p.superseded_draft)
+    ...all.filter(p => !queued.has(p.id) && p.state === "active" && !p.confirmed && !p.demoted && p.project_id !== null && CODE_VERIFIABLE.has(p.kind) && !p.code_evidence && !p.unreconciled && !p.supersedes && !p.stale && !p.superseded_draft)
       .sort((a, b) => Number(seenVerify(db, a.id)) - Number(seenVerify(db, b.id)) || a.seq - b.seq),
   ];
   const repos = new Map<string, GitRefRepoTools | null>();
@@ -1961,28 +1952,9 @@ export function requestWork(store: Store): number {
   return metaSeq(db, WORK_REQUESTED_KEY);
 }
 
-/** 核验唤醒单独计数：ab verify --changed 只写 verify_queue 不写 events，不能借 events.seq 传"有活"。 */
-export const VERIFY_REQUESTED_KEY = "verify_requested_gen";
-export const VERIFY_DONE_KEY = "verify_done_gen";
-
-/** ab verify --changed 真入队后调：请求计数加 1（单调，一条语句）。 */
-export function requestVerifyWork(store: Store): number {
-  const db = store.workDb;
-  db.prepare(
-    `INSERT INTO work_meta(key,value) VALUES(?,'1')
-     ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)`,
-  ).run(VERIFY_REQUESTED_KEY);
-  return metaSeq(db, VERIFY_REQUESTED_KEY);
-}
-
 /** 有没有人请求过、持有者还没处理到的活。 */
 export function workPending(db: DatabaseSync): boolean {
-  return metaSeq(db, WORK_REQUESTED_KEY) > metaSeq(db, WORK_DONE_KEY) || metaSeq(db, VERIFY_REQUESTED_KEY) > metaSeq(db, VERIFY_DONE_KEY);
-}
-
-/** 这个进程能处理的活：不消费核验队列的进程（钩子拉起的）看不见核验请求，不然会一直转。 */
-function drainPending(db: DatabaseSync, consumeVerify: boolean): boolean {
-  return metaSeq(db, WORK_REQUESTED_KEY) > metaSeq(db, WORK_DONE_KEY) || (consumeVerify && metaSeq(db, VERIFY_REQUESTED_KEY) > metaSeq(db, VERIFY_DONE_KEY));
+  return metaSeq(db, WORK_REQUESTED_KEY) > metaSeq(db, WORK_DONE_KEY);
 }
 
 /**
@@ -1995,14 +1967,13 @@ export function kickWork(db: DatabaseSync, now: Date, spawn: () => void): "spawn
   return "spawned";
 }
 
-/** 推进"已处理到"水位：验租和写水位在同一个写事务里，被接管的旧进程推不动新持有者的水位。work / verify 为 0 的那一边不动。 */
-function markDone(deps: WorkDeps, holder: string, done: { work: number; verify: number }): void {
+/** 推进"已处理到"水位：验租和写水位在同一个写事务里，被接管的旧进程推不动新持有者的水位。 */
+function markDone(deps: WorkDeps, holder: string, seen: number): void {
   const db = deps.store.workDb;
   db.exec("BEGIN IMMEDIATE");
   try {
     holdsLease(db, holder, deps.now());
-    if (done.work > 0) raiseMeta(db, WORK_DONE_KEY, String(done.work));
-    if (done.verify > 0) raiseMeta(db, VERIFY_DONE_KEY, String(done.verify));
+    raiseMeta(db, WORK_DONE_KEY, String(seen));
     db.exec("COMMIT");
   } catch (e) {
     if (db.isTransaction) db.exec("ROLLBACK");
@@ -2011,14 +1982,18 @@ function markDone(deps: WorkDeps, holder: string, done: { work: number; verify: 
 }
 
 /**
- * 持租约做关系判定。向量续租、模型续租、提交围栏任一处发现租约被接管就抛 LeaseLostError，在这里统一记下并返回 "lost"：
+ * 持租约做关系→主题→知识判定。向量续租、模型续租、提交围栏任一处发现租约被接管就抛 LeaseLostError，在这里统一记下并返回 "lost"：
  * 调用方必须马上收手，不能再写任何 L1（核验、生命周期、last_run 都不写）。普通的模型失败不走这里，照旧留待下轮。
+ * 没丢租约时返回这次有没有干净做完（"clean"；出错或撞上限是 "unclean"）：依赖关系结论的步骤（生命周期归档待判草稿）只在 "clean" 时做。
  */
-async function relateHoldingLease(deps: WorkDeps, report: WorkReport, holder: string, drainDeadline?: Date, consumeVerify = false): Promise<"held" | "lost"> {
+async function relateHoldingLease(deps: WorkDeps, report: WorkReport, holder: string, drainDeadline?: Date): Promise<"clean" | "unclean" | "lost"> {
   try {
-    if (drainDeadline) await drainRelate(deps, report, holder, drainDeadline, consumeVerify);
-    else await relateThenThemes(deps, report, holder);
-    return "held";
+    if (drainDeadline) {
+      await drainRelate(deps, report, holder, drainDeadline);
+      return report.drain?.outcome === "empty" ? "clean" : "unclean";
+    }
+    const pass = await relateThenThemes(deps, report, holder);
+    return pass.errored || pass.capped ? "unclean" : "clean";
   } catch (e) {
     if (!(e instanceof LeaseLostError)) throw e;
     report.relate.errors++;
@@ -2028,50 +2003,17 @@ async function relateHoldingLease(deps: WorkDeps, report: WorkReport, holder: st
   }
 }
 
-/** 一个进程里核验的共享状态：试过的条目（失败留队的不重试）和已核条数（配额）。按 report 记，一次运行内的巡检核验与排空核验共用。 */
-const verifyStates = new WeakMap<WorkReport, { attempted: Set<string>; tried: number }>();
-function verifyState(report: WorkReport): { attempted: Set<string>; tried: number } {
-  let st = verifyStates.get(report);
-  if (!st) verifyStates.set(report, (st = { attempted: new Set(), tried: 0 }));
-  return st;
-}
-
-/** 排空里有界核验入队项：本进程总共最多 MAX_DRAIN_VERIFY_PER_RUN 条，只核入队项；结果按本进程的尝试判，不看队列变短没有。 */
-async function verifyQueued(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date): Promise<VerifyRun> {
-  const st = verifyState(report);
-  const run = await verifyPass(deps, report, holder, { queuedOnly: true, attempted: st.attempted, limit: Math.max(0, MAX_DRAIN_VERIFY_PER_RUN - st.tried), deadline });
-  st.tried += run.tried;
-  return run;
-}
-
-/**
- * 一直判到没有待判，结果记在 report.drain.outcome。每一轮开始先记下两个标记（写入标记、核验请求），
- * 先关系→主题→知识判到空；核验被请求且允许消费时再有界核验，核验写了事件就补判一次；
- * 干净做完才在验租事务里把两边的"已处理到"推到本轮看到的值，任一标记被抬高就再来一轮。
- */
-async function drainRelate(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date, consumeVerify: boolean): Promise<void> {
+/** 一直判到没有待判，结果记在 report.drain.outcome。每一轮开始先记下标记，判空后把它记为已处理，再看标记有没有被抬高，抬高了就再来。 */
+async function drainRelate(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date): Promise<void> {
   const db = deps.store.workDb;
   const drain = (report.drain ??= { outcome: "empty", rounds: 0 });
   for (;;) {
     const seen = metaSeq(db, WORK_REQUESTED_KEY);
-    const seenVerify = metaSeq(db, VERIFY_REQUESTED_KEY);
     drain.rounds++;
     drain.outcome = await relateUntilEmpty(deps, report, holder, deadline);
     if (drain.outcome !== "empty") return;
-    let verifiedClean = false;
-    if (consumeVerify && seenVerify > metaSeq(db, VERIFY_DONE_KEY)) {
-      const run = await verifyQueued(deps, report, holder, deadline);
-      if (run.wrote) {
-        drain.outcome = await relateUntilEmpty(deps, report, holder, deadline);
-        if (drain.outcome !== "empty") return;
-      }
-      verifiedClean = !run.errored && !run.capped;
-      if (run.errored) drain.outcome = "errors";
-      else if (run.capped) drain.outcome = "capped";
-    }
-    markDone(deps, holder, { work: seen, verify: verifiedClean ? seenVerify : 0 });
-    if (drain.outcome !== "empty") return;
-    if (metaSeq(db, WORK_REQUESTED_KEY) <= seen && !(consumeVerify && metaSeq(db, VERIFY_REQUESTED_KEY) > seenVerify)) return;
+    if (seen > 0) markDone(deps, holder, seen);
+    if (metaSeq(db, WORK_REQUESTED_KEY) <= seen) return;
   }
 }
 
@@ -2101,17 +2043,17 @@ export async function runWorkDrain(deps: WorkDeps, opts: WorkOptions): Promise<W
   const report = await runWork(deps, opts, deadline);
   if (report.busy || opts.dryRun) return report;
   const db = deps.store.workDb;
-  while (report.drain?.outcome === "empty" && drainPending(db, consumesVerify(opts)) && deps.now() < deadline) {
+  while (report.drain?.outcome === "empty" && workPending(db) && deps.now() < deadline) {
     const holder = intake.acquireLease(db, deps.now());
     if (!holder) break;
     try {
-      if (await relateHoldingLease(deps, report, holder, deadline, consumesVerify(opts)) === "lost") break;
+      if (await relateHoldingLease(deps, report, holder, deadline) === "lost") break;
     } finally {
       releaseHeld(deps, holder);
     }
   }
   // 释放后再查时已经到上限、标记还高于已处理：没判完，不能报"没有待判了"
-  if (report.drain?.outcome === "empty" && drainPending(db, consumesVerify(opts))) report.drain.outcome = "capped";
+  if (report.drain?.outcome === "empty" && workPending(db)) report.drain.outcome = "capped";
   return report;
 }
 
@@ -2119,9 +2061,46 @@ function lifecycleChanged(r: LifecycleReport): boolean {
   return r.promotedCorroboration.length + r.promotedAdoption.length + r.warmTieredCode.length + r.demotedToOnDemand.length + r.archivedDrafts.length > 0;
 }
 
-/** 只有 ab work --drain（普通写入、核验唤醒拉起的排空）和巡检消费核验队列；钩子（--session）拉起的进程不替别的项目清队列。 */
-function consumesVerify(opts: WorkOptions): boolean {
-  return opts.drainOnly === true || opts.sweep === true;
+/** 变更扫描：每个登记项目每个本地日扫一次，把锚点代码变了的条目入核验队列。扫描失败记进 problems，不影响别的项目。 */
+function scanRegistryChanges(deps: WorkDeps, report: WorkReport): void {
+  const db = deps.store.workDb;
+  for (const entry of deps.registry) {
+    const day = intake.localDay(deps.now()), key = `verify_scan_day:${entry.name}`;
+    if (intake.meta(db, key) === day) continue;
+    try {
+      scanChangedProject(deps.store, entry, { dryRun: false, now: deps.now() });
+      intake.setMeta(db, key, day);
+    } catch (e) { problem(report, "变更扫描", `${entry.name}: ${failureDetail(e)}`); }
+  }
+}
+
+/**
+ * 巡检维护（单 56：代码变更核验只在这里和手动 ab verify --run 里做，后台排空不碰核验队列）：
+ * 变更扫描 → 核验（一次，最多 MAX_VERIFY_PER_RUN 条，到 deadline 为止）→ 引文刷新 → 生命周期 → prune；
+ * 前面的关系判定没有干净做完（relation 是 "unclean"）时跳过生命周期，待判草稿不能在判关系前被归档，扫描和核验照做；
+ * 核验或生命周期真写了事件，再补跑一次关系→主题→知识，让同一次巡检写下的标记当轮重算。失租立刻收手。
+ */
+async function sweepMaintenance(deps: WorkDeps, report: WorkReport, holder: string, opts: WorkOptions, run: { relation: "clean" | "unclean"; drainDeadline?: Date; deadline: Date }): Promise<"done" | "lost"> {
+  const db = deps.store.workDb;
+  try {
+    if (opts.changeScan ?? AUTO_CHANGE_SCAN_ENABLED) scanRegistryChanges(deps, report);
+    const verified = await verifyPass(deps, report, holder, { deadline: run.deadline });
+    const now = deps.now();
+    refreshCitations(deps.store, now);
+    if (run.relation === "clean") report.lifecycle = runLifecyclePass(deps.store, { now, fence: (tx: DatabaseSync) => holdsLease(tx, holder, deps.now()) });
+    else problem(report, "巡检", "关系判定没做完，本轮跳过生命周期（待判草稿不能在判关系前被归档）");
+    intake.prune(db, deps.now());
+    pruneTopicMarks(db, deps.now());
+    const wrote = verified.wrote || (report.lifecycle !== undefined && lifecycleChanged(report.lifecycle));
+    if (wrote && await relateHoldingLease(deps, report, holder, run.drainDeadline) === "lost") return "lost";
+    return "done";
+  } catch (e) {
+    if (!(e instanceof LeaseLostError)) throw e;
+    report.relate.errors++;
+    problem(report, "巡检", LEASE_LOST_TEXT);
+    if (report.drain) report.drain.outcome = "errors";
+    return "lost";
+  }
 }
 
 /** drainDeadline 只由 runWorkDrain 传：有就把关系判定一直做到没有待判（墙钟到它为止），没有就一轮最多 MAX_RELATE_CALLS_PER_RUN 次调用。 */
@@ -2179,39 +2158,9 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
       await processSession(deps, s, opts, report, holder, backlog);
     }
     // 先判关系→主题→知识：未判关系的草稿要在生命周期归档它之前判完（跨会话印证、替代已确认条目的保护都靠这一步）
-    const verifyOk = consumesVerify(opts);
-    if (!opts.dryRun && await relateHoldingLease(deps, report, holder, drainDeadline, verifyOk) === "lost") return report;
-    if (opts.sweep && !opts.dryRun) {
-      try {
-        if (opts.changeScan ?? AUTO_CHANGE_SCAN_ENABLED) {
-          for (const entry of deps.registry) {
-            const day = intake.localDay(deps.now()), key = `verify_scan_day:${entry.name}`;
-            if (intake.meta(db, key) === day) continue;
-            try {
-              scanChangedProject(deps.store, entry, { dryRun: false, now: deps.now() });
-              intake.setMeta(db, key, day);
-            } catch (e) { problem(report, "变更扫描", `${entry.name}: ${failureDetail(e)}`); }
-          }
-        }
-        const st = verifyState(report);
-        const verified = await verifyPass(deps, report, holder, { attempted: st.attempted });
-        st.tried += verified.tried;
-        const now = deps.now();
-        refreshCitations(deps.store, now);
-        const fence = (tx: DatabaseSync) => holdsLease(tx, holder, deps.now());
-        report.lifecycle = runLifecyclePass(deps.store, { now, fence });
-        intake.prune(db, deps.now());
-        pruneTopicMarks(db, deps.now());
-        // 核验或生命周期这一轮真写了事件，新标脏的主题当轮补重算
-        if ((verified.wrote || lifecycleChanged(report.lifecycle)) && await relateHoldingLease(deps, report, holder, drainDeadline, verifyOk) === "lost") return report;
-      } catch (e) {
-        if (!(e instanceof LeaseLostError)) throw e;
-        report.relate.errors++;
-        problem(report, "巡检", LEASE_LOST_TEXT);
-        if (report.drain) report.drain.outcome = "errors";
-        return report;
-      }
-    }
+    const relation = opts.dryRun ? "clean" : await relateHoldingLease(deps, report, holder, drainDeadline);
+    if (relation === "lost") return report;
+    if (opts.sweep && !opts.dryRun && await sweepMaintenance(deps, report, holder, opts, { relation, drainDeadline, deadline: drainDeadline ?? new Date(deps.now().getTime() + DRAIN_MAX_MS) }) === "lost") return report;
     if (!opts.dryRun) {
       pruneTelemetry(db, deps.now());
       intake.setMeta(db, "last_run", deps.now().toISOString());

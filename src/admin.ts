@@ -281,6 +281,22 @@ export function purgePlan(store: Store, sessionId: string): { events: number; pr
   };
 }
 
+/** runs/themes-*.json 里主语是被清条目的判定：它们新建的主题标题是对着被清内容写的，主题 id 并入要抹标题和查调试文件的集合（主题还没有 derive、成员正文已空时靠这条）。 */
+function themesCreatedForCleared(files: string[], home: string, props: ReadonlySet<string>): Set<string> {
+  const ids = new Set<string>();
+  for (const f of files) {
+    if (!f.startsWith(join(home, "runs") + "/") || !/\/themes-[^/]*\.json$/.test(f)) continue;
+    try {
+      const report = JSON.parse(readFileSync(f, "utf8")) as { verdicts?: { subject?: unknown; created?: { id?: unknown }[] }[] };
+      for (const v of report.verdicts ?? []) {
+        if (typeof v.subject !== "string" || !props.has(v.subject)) continue;
+        for (const c of v.created ?? []) if (typeof c.id === "string") ids.add(c.id);
+      }
+    } catch { /* 读不了的报告由 scrubRunReports 报“部分” */ }
+  }
+  return ids;
+}
+
 /** 报告文件原子写回：同目录写临时文件再改名，读的人要么看到旧的要么看到新的。 */
 function writeJsonAtomic(path: string, value: unknown): void {
   const tmp = `${path}.tmp-${process.pid}`;
@@ -400,13 +416,16 @@ export function purge(store: Store, home: string, sessionId: string, opts: { dro
   walk(home, SCAN_DEPTH, files);
   const own = new Set([join(home, "store.db"), join(home, "index.db")]);
   const dbs = files.filter((f) => !own.has(f) && !/-(wal|shm)$/.test(f) && isSqlite(f));
-  const targets: ReportTargets = { relateHits: result.relateHits, props: new Set(result.props), titleThemes: new Set(result.titleThemes), problemIds: new Set([...result.props, ...result.titleThemes]) };
+  const created = themesCreatedForCleared(files, home, new Set(result.props));
+  const titleThemes = new Set([...result.titleThemes, ...created]);
+  const targets: ReportTargets = { relateHits: result.relateHits, props: new Set(result.props), titleThemes, problemIds: new Set([...result.props, ...titleThemes]) };
+  const scanned: PurgeResult = { ...result, themes: [...new Set([...result.themes, ...created])] };
 
   add("看板 view.html", () => removeViewFile(home));
   add("备份与库副本", () => scanBackupDbs(dbs, sessionId, opts.dropBackups));
   add("批量运行报告 runs/", () => scrubRunReports(files, home, targets));
   add("关系与归属判定", () => relateFace(result));
-  add("报告与调试文件", () => scanDebugFiles(files, home, sessionId, result, new Set([...own, ...dbs])));
+  add("报告与调试文件", () => scanDebugFiles(files, home, sessionId, scanned, new Set([...own, ...dbs])));
   faces.push({
     name: "宿主会话文件",
     status: "不在范围",

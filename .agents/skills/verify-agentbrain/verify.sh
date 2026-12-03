@@ -110,7 +110,7 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     step stale-guard node --test src/stale-guard.test.ts src/codeverify.test.ts
     # A4：后台关系判定排空。单测用假模型与可控时钟；末尾一个用例真跑 ab 子进程（隔离 AB_HOME/HOME，假模型服务）：手工 ab remember 拉起 ab work --drain，批量命令不拉
     step work-drain node --test src/work-drain.test.ts
-    step verify-into-drain node --test src/verify-into-drain.test.ts
+    step verify-sweep node --test src/verify-sweep.test.ts
     # B4 读路径（单 41）：brief 逐要点资格、search 先列知识、inbox 知识更新、ab knowledge revert；CLI 用例真跑 ab 子进程（临时库，不调模型）
     step knowledge-read node --test src/knowledge-read.test.ts
     # B1：主题与成员。themes.test.ts 用假模型和可控时钟覆盖投影、排空循环里的位置、批量命令、邮箱 5 条写完再排空与每写一条就排空（120 种顺序）；
@@ -128,7 +128,7 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     # 单 49（修 B3 向外审查）：关系理由按展示候选反查（答"全部无关"也抹）、旧事件按近邻推断并报数、固定临时标题、连续清除两个会话后 ab get 不含第二个会话原句、
     # 同题分组按写入顺序、旧版清除后补清、建题成员被清后双主题成员回 M3、按命中判定清运行报告、空主题 id、回填复核 413；
     # purge-chain-e2e 真跑 ab 子进程：relate --backfill → themes --backfill → knowledge --build → 伪终端连续 ab purge 两个会话 → ab get / search / 事件 / 报告无残留 → 恢复备份重放再查
-    step purge-knowledge node --test src/purge-knowledge.test.ts src/fix-review49.test.ts src/purge-chain-e2e.test.ts src/admin.test.ts
+    step purge-knowledge node --test src/purge-knowledge.test.ts src/fix-review49.test.ts src/fix-recheck57.test.ts src/purge-chain-e2e.test.ts src/admin.test.ts
     step review37-fixes node --test src/fix-review37.test.ts src/fix-review37-knowledge.test.ts
     step change-prescreen node --test src/changeverify.test.ts src/registry.test.ts
     step cli-stale-guard env AB1_EVIDENCE="$EV/stale-guard" node --test --test-name-pattern="^ab-1" src/stale-cli.test.ts

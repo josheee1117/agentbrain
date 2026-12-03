@@ -218,7 +218,7 @@ export function purgeScope(db: DatabaseSync, sessionId: string, near?: NearCheck
   const titleThemes = new Set<string>();
   const relates = collectRelates(layer, { baseIds, propSet, propRows, declared: decl.declared, alreadyPurged: decl.any, legacyBefore: decl.legacyBefore, near }, nullIds);
   const members = collectMembers(layer, { baseIds, declared: decl.declared, propSet, nullIds, themes, titleThemes, b3: decl.b3 });
-  const rewriteList = [...members.rewrites, ...collectDerives(layer, sessionId, propSet, decl.declared, themes), ...relates.scrubs];
+  const rewriteList = [...members.rewrites, ...collectDerives(layer, sessionId, propSet, decl.declared, themes, titleThemes), ...relates.scrubs];
   const touched = new Set([...base.map((r) => r.id), ...nullIds, ...rewriteList.map((r) => r.id)]);
   const order = new Map([...layer, ...base].map((r) => [r.id, r.seq]));
   return {
@@ -403,7 +403,7 @@ function collectMembers(layer: Row[], ctx: MemberCtx): { rewrites: { id: string;
 // ---------- 知识版本 ----------
 
 /** 知识版本：依赖这个会话、引用被清条目、依据里有被清条目的；指向被抹版本（含以前的声明已清的）的核对事件、钉回事件跟着抹。 */
-function collectDerives(layer: Row[], sessionId: string, propSet: ReadonlySet<string>, declared: ReadonlySet<string>, themes: Set<string>): { id: string; body: string }[] {
+function collectDerives(layer: Row[], sessionId: string, propSet: ReadonlySet<string>, declared: ReadonlySet<string>, themes: Set<string>, titleThemes: Set<string>): { id: string; body: string }[] {
   const derives = layer.filter((r) => r.kind === "derive" && r.body !== null).map((row) => ({ row, body: JSON.parse(row.body!) as DeriveBody }));
   const hit = (b: DeriveBody): boolean =>
     b.sessions.includes(sessionId) || (b.points ?? []).some((p) => p.cites.some((c) => propSet.has(c))) || Object.keys(b.basis).some((id) => propSet.has(id));
@@ -422,8 +422,18 @@ function collectDerives(layer: Row[], sessionId: string, propSet: ReadonlySet<st
       }
     }
   }
+  // 重跑和旧版升级补清时，同会话独占主题的 member 正文早已抹空，主题只剩 derive 这条线索：本次命中的和声明里已清的 derive 都恢复 themes / titleThemes；
+  // 创建者成员（带真实标题）还在的主题是别会话的，标题不动
+  const liveTitled = new Set(layer.filter((r) => r.kind === "member" && r.body !== null).flatMap((r) => {
+    const b = JSON.parse(r.body!) as MemberBody;
+    return b.title !== undefined && b.title !== PURGED_THEME_TITLE ? [b.theme] : [];
+  }));
+  for (const d of derives) {
+    if (!derived.has(d.row.id) && !(d.body.scrubbed === true && declared.has(d.row.id))) continue;
+    themes.add(d.body.theme);
+    if (!liveTitled.has(d.body.theme)) titleThemes.add(d.body.theme);
+  }
   return [...derived].map(([id, b]): { id: string; body: string } => {
-    themes.add(b.theme);
     const body: DeriveBody = { theme: b.theme, mode: b.mode, points: b.points === null ? null : [], basis: {}, groups: [], sessions: [], check: { ok: true, missing: [] }, scrubbed: true };
     if (b.of !== undefined) body.of = b.of;
     if (b.run !== undefined) body.run = b.run;

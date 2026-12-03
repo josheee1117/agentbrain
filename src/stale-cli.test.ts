@@ -73,8 +73,8 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
   };
   const store = new Store(join(ab, "store.db"), join(ab, "index.db"));
   const prop = (prefix: string) => { const p = [...store.project().props.values()].find(p => p.id.startsWith(prefix)); assert.ok(p); return p; };
-  // ab remember / verify <id> / verify --changed 都会拉起真实的 ab work --drain。逐步断言队列和模型请求数前，先等后台退出，别和它抢租约；
-  // 要断言"刚入队的样子"时，由测试占着租约入队（拉起方看到有持有者就不再拉），入队后放手
+  // ab remember / verify <id> 会拉起真实的 ab work --drain。逐步断言队列和模型请求数前，先等后台退出，别和它抢租约；
+  // ab verify --changed 只入队、不拉后台；断言入队结果前先 settle，别和之前命令拉起的后台抢租约
   const settle = async () => {
     // 判定出错时标记会一直留着（pending 不会变假），所以只看租约：连续几次都没人持有，才算后台退出了
     let free = 0;
@@ -83,15 +83,6 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
       free = intake.leaseHeld(store.workDb, new Date()) ? 0 : free + 1;
     }
     if (free < 4) throw new Error("后台排空没有退出");
-  };
-  const enqueueQuietly = async <T>(f: () => Promise<T>): Promise<T> => {
-    await settle();
-    const holder = intake.acquireLease(store.workDb, new Date()); assert.ok(holder);
-    try { return await f(); } finally {
-      intake.releaseLease(store.workDb, holder);
-      // 后面的步骤要单独观察 --run 的消费：把这次入队登记的核验请求标成已处理，免得之后别的命令拉起的 drain 接手队列
-      store.workDb.prepare("INSERT OR REPLACE INTO work_meta(key,value) VALUES('verify_done_gen', COALESCE((SELECT value FROM work_meta WHERE key='verify_requested_gen'),'0'))").run();
-    }
   };
   const stale = (id: string) => {
     const p = prop(id);
@@ -329,7 +320,7 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
           assert.notEqual(busy.status, 0); assert.match(busy.err, /忙|运行|租约/);
           assert.equal(intake.queuedReverify(store.workDb).size, 0);
         } finally { intake.releaseLease(store.workDb, holder); }
-        const queued = JSON.parse(await enqueueQuietly(() => ok("verify", "--changed", "testrepo", "--json")));
+        const queued = (await settle(), JSON.parse(await ok("verify", "--changed", "testrepo", "--json")));
         assert.equal(queued.enqueued, 5); assert.equal(intake.queuedReverify(store.workDb).size, 5);
         assert.equal(requests.length, before);
         const otherPid = store.ensureProject("other");
@@ -355,6 +346,7 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
         git("update-ref", "refs/heads/target", target);
         const explicit = await remember("decision", "ab2 显式 ref 无证据决定");
         ids.push(prop(explicit).id); store.queueReverify([prop(explicit).id], new Date());
+        await settle(); // 上一条 remember 拉起的后台排空可能还占着租约
         const explicitRun = JSON.parse(await ok("verify", "--changed", "testrepo", "--ref", "other", "--run", "--json"));
         assert.equal(explicitRun.head, current); assert.equal(explicitRun.run.verified, 1);
         assert.equal(prop(explicit).code_evidence?.head, current); assert.equal(prop(explicit).confirmed, false);
@@ -419,7 +411,7 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
       writeFileSync(join(repo, "中文.ts"), "const CACHE_LIMIT = 999;\n");
       const dirty = git("status", "--porcelain=v1");
       for (const dryRun of [true, false]) {
-        const r = JSON.parse(await enqueueQuietly(() => ok("verify", "--changed", "testrepo", ...(dryRun ? ["--dry-run"] : []), "--json")));
+        const r = (await settle(), JSON.parse(await ok("verify", "--changed", "testrepo", ...(dryRun ? ["--dry-run"] : []), "--json")));
         assert.equal(r.head, h3);
         assert.deepEqual(r.items.map((item: { id: string; priority: string }) => [item.id, item.priority]), [[ids[0], "deleted"], [ids[1], "broken"]]);
         assert.equal(r.skipped.untracked_path, 0);
@@ -433,7 +425,7 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
       for (const id of ids) intake.dequeueReverify(store.workDb, id);
       const invalid = prop(await remember("decision", "ab2 非法路径隔离")).id;
       store.commit([{ kind: "verify", project_id: prop(invalid).project_id, session_id: null, target_id: invalid, body: { outcome: "verified", head: h1, refs: [{ path: "-dash.ts", line_start: 1, line_end: 1, quote: "CACHE_LIMIT = 42" }] } }], () => {});
-      const mixed = JSON.parse(await enqueueQuietly(() => ok("verify", "--changed", "testrepo", "--json")));
+      const mixed = (await settle(), JSON.parse(await ok("verify", "--changed", "testrepo", "--json")));
       assert.equal(mixed.skipped.untracked_path, 1);
       assert.deepEqual(mixed.items.map((item: { id: string; priority: string }) => [item.id, item.priority]), [[ids[0], "deleted"], [ids[1], "broken"]]);
       assert.equal(intake.queuedReverify(store.workDb).has(invalid), false);

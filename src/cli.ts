@@ -28,8 +28,8 @@ import { formatKnowledgeBuild, planKnowledgeBuild, runKnowledgeBuild } from "./k
 import { pinPreviousKnowledge } from "./knowledge.ts";
 import { formatKnowledgeUpdates, themeLine as themeRow, themesOfHits, themesOfScenes } from "./knowledge-read.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
-import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, formatRecheck, kickWork, nextVerifyOutcome, piSessionId, requestVerifyWork, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
-import { resolveTrunkRef, scanChangedProject } from "./changeverify.ts";
+import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, formatRecheck, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
+import { resolveTrunkRef, scanChangedProject, type ChangeScanResult } from "./changeverify.ts";
 import { loadSpecs, synthesizeProject } from "./synthesize.ts";
 import * as intake from "./intake.ts";
 import { buildViewData, renderHtml } from "./view.ts";
@@ -1177,12 +1177,32 @@ async function cmdVerify(argv: string[]): Promise<void> {
   } finally { store.close(); }
 }
 
-/** ab verify --changed：扫描入队；--run 当场核验本项目队列（最多 3 条）；其余真入队后登记核验请求，由后台 drain 有界核验。唤醒都在打印成功之后。 */
+/** 队列只按主干核验：显式 --ref 指向非主干提交时，不带 --run 入队的任务永远等不到核验，直接拒绝。 */
+function rejectNonTrunkRef(entry: RegistryEntry, ref: string): void {
+  let target, trunk;
+  try {
+    target = resolveTrunkRef(entry.path!, entry.trunk, ref);
+    trunk = resolveTrunkRef(entry.path!, entry.trunk);
+  } catch (e) { die((e instanceof Error ? e.message : String(e)).split("\n")[0]); }
+  if (target && target.sha !== trunk?.sha) die(`--ref ${ref} 不是主干（${trunk?.ref ?? "无主干"}）：队列只按主干核验，非主干 ref 请加 --run 当场核验`);
+}
+
+function printChangeScan(result: ChangeScanResult, values: VerifyFlags): void {
+  if (values.json) return void console.log(JSON.stringify(result));
+  console.log(`${values["dry-run"] ? "预演，未写入。" : ""}项目 ${result.project}，trunk-ref ${result.trunkRef ?? "无"} @${result.head?.slice(0, 7) ?? "无提交"}`);
+  console.log(`检查 ${result.checked}，命中 ${result.hits}，基线平移 ${result.shifted}，预筛跳过 ${result.prescreened}，${values["dry-run"] ? "预计" : ""}入队 ${result.enqueued}，截掉 ${result.truncated}`);
+  console.log(`跳过：${Object.entries(result.skipped).map(([reason, count]) => `${reason} ${count}`).join("，")}`);
+  if (result.run) console.log(`核验：${Object.entries(result.run).filter(([key]) => key !== "problems").map(([verdict, count]) => `${verdict} ${count}`).join("，")}${result.run.problems.length ? `\n${result.run.problems.join("\n")}` : ""}`);
+  if (!values.run && !values["dry-run"] && result.enqueued > 0) console.log("已入队，下一次巡检（约 30 分钟内）核验并重算受影响主题；要当场核验加 --run。");
+}
+
+/** ab verify --changed：扫描入队，只入队不唤醒后台，由 30 分钟一次的巡检核验；--run 当场核验本项目队列（最多 3 条），写了核验事件就登记有活让排空重算知识。 */
 async function runVerifyChanged(store: Store, project: string, values: VerifyFlags): Promise<void> {
   const entry = loadRegistry().find(entry => entry.name === project);
   if (!entry) die(`未登记项目：${project}`);
   if (!entry.path) die(`项目 ${entry.name} 没有本地仓库路径`);
   try { realpathSync(entry.path); } catch { die(`本地项目仓库不可用：${entry.path}`); }
+  if (values.ref !== undefined && !values.run) rejectNonTrunkRef(entry, values.ref);
   let result;
   let failure: string | null = null;
   let holder: string | null = null;
@@ -1205,18 +1225,10 @@ async function runVerifyChanged(store: Store, project: string, values: VerifyFla
     }
   }
   if (failure !== null || !result) die(failure ?? "核验失败"); // die 直接退出进程，要等租约放掉、补查完再调
-  if (values.json) console.log(JSON.stringify(result));
-  else {
-    console.log(`${values["dry-run"] ? "预演，未写入。" : ""}项目 ${result.project}，trunk-ref ${result.trunkRef ?? "无"} @${result.head?.slice(0, 7) ?? "无提交"}`);
-    console.log(`检查 ${result.checked}，命中 ${result.hits}，基线平移 ${result.shifted}，预筛跳过 ${result.prescreened}，${values["dry-run"] ? "预计" : ""}入队 ${result.enqueued}，截掉 ${result.truncated}`);
-    console.log(`跳过：${Object.entries(result.skipped).map(([reason, count]) => `${reason} ${count}`).join("，")}`);
-    if (result.run) console.log(`核验：${Object.entries(result.run).filter(([key]) => key !== "problems").map(([verdict, count]) => `${verdict} ${count}`).join("，")}${result.run.problems.length ? `\n${result.run.problems.join("\n")}` : ""}`);
-  }
-  if (holder) {
-    // --run 持过租约：写了核验事件就登记有活，否则补查持租期间别人的请求
-    if (result.run && result.run.verified + result.run.contradicted > 0) kickAfterWrite(store);
-    else kickIfPending(store);
-  } else if (!values["dry-run"] && values.ref === undefined && result.enqueued > 0) kickAfterVerifyEnqueue(store); // 显式 --ref 入队不唤醒：后台 drain 只认主干
+  printChangeScan(result, values);
+  if (!values.run) return;
+  if (result.run && result.run.verified + result.run.contradicted > 0) kickAfterWrite(store); // 持租期间别人的请求，放租后补查
+  else kickIfPending(store);
 }
 
 /** ab verify <id>：当场核验一条，写下 verify 事件后唤醒重算。 */
@@ -1254,17 +1266,21 @@ async function runVerifySingle(store: Store, prefix: string, values: VerifyFlags
   } catch (e) {
     die(`核验失败：${e instanceof Error ? e.message : String(e)}`);
   }
-  const now = new Date();
+  if (commitSingleVerify(store, p, head, result, model)) kickAfterWrite(store);
+}
+
+/** 单条核验结果同事务写：verify 事件（转正 / 与代码不符才写）、尝试记录、出队；打印结论。返回有没有写事件。 */
+function commitSingleVerify(store: Store, p: Proposition, head: string, result: Awaited<ReturnType<typeof verifyProposition>>, model: string): boolean {
   const appends = result.verdict === "verified" || result.verdict === "contradicted"
     ? [{ kind: "verify" as const, project_id: p.project_id, session_id: null, target_id: p.id, body: { outcome: result.verdict, head, refs: result.refs, model, prompt_version: VERIFY_PROMPT_VERSION } }]
     : [];
   store.commit(appends, tx => {
-    intake.recordVerify(tx, p.id, head, result.verdict === "inconclusive" ? nextVerifyOutcome(intake.lastVerify(tx, p.id)?.outcome, result.verdict) : result.verdict, now);
+    intake.recordVerify(tx, p.id, head, result.verdict === "inconclusive" ? nextVerifyOutcome(intake.lastVerify(tx, p.id)?.outcome, result.verdict) : result.verdict, new Date());
     intake.dequeueReverify(tx, p.id);
   });
   const after = store.project().props.get(p.id)!;
   console.log(`核验 [${short(p.id)}] ${result.verdict} @${head.slice(0, 7)}${!p.confirmed && !after.confirmed && result.verdict === "verified" ? "，不自动转正" : ""}`);
-  if (appends.length > 0) kickAfterWrite(store);
+  return appends.length > 0;
 }
 
 function openReadOnlySnapshot(root: string, prefix = "ab-synth-ro-"): { store: Store; cleanup: () => void } {
@@ -2061,14 +2077,6 @@ function tryWake(wake: () => void): void {
 function kickAfterWrite(store: Store): void {
   tryWake(() => {
     requestWork(store);
-    kickWork(store.workDb, new Date(), () => spawnWork(["--drain"]));
-  });
-}
-
-/** ab verify --changed 真入队后调：核验请求计数加 1 再拉 drain。只写 verify_queue 不写 events，所以不借写入标记。 */
-function kickAfterVerifyEnqueue(store: Store): void {
-  tryWake(() => {
-    requestVerifyWork(store);
     kickWork(store.workDb, new Date(), () => spawnWork(["--drain"]));
   });
 }

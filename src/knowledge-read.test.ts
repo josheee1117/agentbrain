@@ -560,3 +560,17 @@ test("次要 1 跨段的要点归到更窄的段：全局规则与项目坑合�
   assert.ok(glob < 0 || at < 0 || at > glob);
   store.close();
 });
+
+test("S1 search --scene：要点引用里有一条没有场景，整个要点就是全阶段，不算进任何具体场景（和 knowledge.ts 的 scenesOf 同一规则）", () => {
+  const store = new Store(":memory:", ":memory:");
+  const k = mk(store);
+  const a = k.put("坑甲 同一件事说法一", { scenes: ["review"] });
+  const b = k.put("坑乙 同一件事说法二"); // 无场景 = 全阶段
+  k.theme("th000001", "同一件事", a, b);
+  k.duplicate(b, a);
+  k.publishAll();
+  const pts = store.project().themes.get("th000001")!.knowledge!.points;
+  assert.ok(pts.some((p) => p.cites.includes(a) && p.cites.includes(b)), "夹具：a、b 在同一个要点里");
+  assert.deepEqual(themesOfScenes(store.project(), ["review"], () => true), [], "混合要点不算 review");
+  store.close();
+});

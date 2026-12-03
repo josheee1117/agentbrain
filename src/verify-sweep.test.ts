@@ -1,9 +1,8 @@
 /**
- * 单 52 修单 45 / 41 向外审查（审查 50 的 P1a–P6）见文件后半部分；下面是单 45 原有说明。
- * 单 45：核验与到期标记当轮进排空（设计 §5.7）。代码变了以后，"与代码不符"、核验转正、到期归档都会改条目 fp，
- * 受影响主题的知识要在同一次后台处理里重算，不再等下一次触发。
- * 函数级用确定的假模型回复和可控时钟；CLI 级起本机假模型服务，真跑 `ab verify` 与它拉起的 `ab work --drain`。
- * 运行：node --test src/verify-into-drain.test.ts
+ * 单 56：代码变更核验只在 30 分钟一次的巡检（ab work --sweep）和手动 ab verify --changed --run / ab verify <id> 里做，后台排空不碰核验队列。
+ * 时延目标：代码变更入队后，下一次巡检内核验并重算受影响主题的知识（一个巡检周期加运行时间）。
+ * 函数级用确定的假模型回复和可控时钟；CLI 级起本机假模型服务，真跑 `ab verify`、`ab work --sweep`。
+ * 运行：node --test src/verify-sweep.test.ts
  */
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
@@ -19,7 +18,7 @@ import type { Chat, ChatMessage } from "./llm.ts";
 import { relateInput, type MemberBody, type RememberBody } from "./l2.ts";
 import { knowledgeTodo, publishKnowledge } from "./knowledge.ts";
 import * as intake from "./intake.ts";
-import { ensureRelateWatermark, kickWork, requestVerifyWork, requestWork, runWork, runWorkDrain, workPending, type WorkDeps } from "./work.ts";
+import { ensureRelateWatermark, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, MAX_VERIFY_PER_RUN, type WorkDeps } from "./work.ts";
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-verify-drain-")));
 process.env.HOME = base;
@@ -35,15 +34,16 @@ const json = (o: object): ChatMessage => ({ role: "assistant", content: JSON.str
 /**
  * 核验模型：带工具的调用是核验（先搜一次代码，再给结论）；其余调用（关系、主题）回空结果。核验调用次数记在 verifyCalls。
  * 条目文本里带 item-N 的按 N 记尝试次数（attempts）；fail 里的条目让模型报错；onVerify 在每次核验开始时调（可推进时钟、抢租约、入队）；
- * order 按调用先后记 "verify" / "other"；relation 不空时，关系题里有邻居就判成该关系（指向 m1）。
+ * order 按调用先后记 "verify" / "other"；relation 不空时，关系题里有邻居就判成该关系（指向 m1）；failOther 让关系 / 主题 / 知识调用都报错。
  */
 type FakeChat = Chat & { verifyCalls: number; otherCalls: number; attempts: Record<string, number>; order: string[] };
-function fakeChat(verdict: object, o: { fail?: string[]; onVerify?: (item: string, n: number) => void; relation?: string } = {}): FakeChat {
+function fakeChat(verdict: object, o: { fail?: string[]; onVerify?: (item: string, n: number) => void; relation?: string; failOther?: boolean } = {}): FakeChat {
   const f = (async (msgs: ChatMessage[], opts?: { tools?: unknown[] }) => {
     const text = msgs.map((m) => m.content ?? "").join("\n");
     if (!opts?.tools) {
       f.otherCalls++;
       f.order.push("other");
+      if (o.failOther) throw new Error("关系模型 500");
       if (text.includes("## q1") && (msgs[0].content ?? "").includes("new_themes")) {
         const qs = (msgs[1].content ?? "").split("## ").slice(1);
         return { message: json({ results: qs.map((_, i) => ({ id: `q${i + 1}`, themes: [], new_themes: [], reason: "假模型" })) }), tokens: 10 };
@@ -111,8 +111,8 @@ function env() {
   };
   const meta = (key: string): number => Number(intake.meta(store.workDb, key) ?? 0);
   const items = (count: number): string[] => Array.from({ length: count }, (_, i) => put(`队列里的坑 item-${i} VEC_MIN_SIM`)); // 先写：覆盖水位之后关系判定不去碰
-  /** 和 ab verify --changed 真入队一样：进队列并登记核验唤醒。 */
-  const enqueue = (ids: string[]) => { store.queueReverify(ids, new Date(clock.t)); requestVerifyWork(store); };
+  /** 和 ab verify --changed 真入队一样：只进队列，不登记任何唤醒。 */
+  const enqueue = (ids: string[]) => store.queueReverify(ids, new Date(clock.t));
   /** 已经排空过一次的库（work_done_seq 不为 0，正式库的常态）：新库 done 为 0 会让 events.seq 碰巧大于它，掩盖唤醒丢失。 */
   const primed = async (count = 0) => {
     const ids = items(count);
@@ -131,13 +131,18 @@ function env() {
   return { store, dir, repo, pid, clock, put, events, deps, seeded, meta, items, enqueue, primed, takeover };
 }
 
+const SWEEP = { sweep: true, dryRun: false, changeScan: false } as const;
+const INCONCLUSIVE = { verdict: "inconclusive", evidence: [] };
+const DAY = 86_400_000;
+const MIN = 60_000;
+const verifyCount = (e: ReturnType<typeof env>) => e.events("verify").length;
+
 test("巡检：核验写下“与代码不符”后，同一次 runWork 结束时所在主题已有新的 derive（seq 大于核验事件）", async () => {
   const e = env();
   const { a } = e.seeded();
-  const versions = e.events("derive").length;
-  assert.equal(versions, 1, "夹具已生成一版知识");
+  assert.equal(e.events("derive").length, 1, "夹具已生成一版知识");
   const chat = fakeChat(CONTRADICTED);
-  const r = await runWork(e.deps(chat), { sweep: true, dryRun: false, changeScan: false });
+  const r = await runWork(e.deps(chat), SWEEP);
   assert.equal(r.verify.contradicted, 1);
   assert.equal(e.store.project().props.get(a)!.stale?.refs.length, 1, "条目被标与代码不符");
   const verify = e.events("verify").filter((v) => v.target_id === a);
@@ -150,132 +155,48 @@ test("巡检：核验写下“与代码不符”后，同一次 runWork 结束�
   e.store.close();
 });
 
-test("排空：核验队列有到期项时先核验、再重算主题知识（同一进程同一租约）", async () => {
+test("排空不碰核验队列：队列里有到期项，ab work --drain 一轮也不调核验模型、不写 verify、不出队", async () => {
   const e = env();
-  const { a } = e.seeded();
-  e.enqueue([a]);
-  const chat = fakeChat(CONTRADICTED);
-  const r = await runWorkDrain(e.deps(chat), DRAIN);
-  assert.equal(r.drain?.outcome, "empty");
-  assert.equal(chat.verifyCalls, 1, "排空里核验了队列项");
-  assert.equal(r.verify.contradicted, 1);
-  assert.equal(intake.queuedReverify(e.store.workDb).has(a), false, "核验完出队");
-  const verify = e.events("verify").find((v) => v.target_id === a)!;
-  const derives = e.events("derive");
-  assert.equal(derives.length, 2);
-  assert.ok(derives[1].seq > verify.seq, "先核验后重算");
-  assert.equal(intake.leaseHeld(e.store.workDb, new Date(e.clock.t)), false);
-  e.store.close();
-});
-
-test("排空：核验队列为空时不调核验模型，也不顺手核验没入队的未确认条目", async () => {
-  const e = env();
-  e.seeded();
-  e.put("另一条未确认的坑 VEC_MIN_SIM");
+  const { ids } = await e.primed(3);
+  e.enqueue(ids);
+  requestWork(e.store); // 有活，排空会跑；但跑的只是关系 / 主题 / 知识
   const chat = fakeChat(CONTRADICTED);
   const r = await runWorkDrain(e.deps(chat), DRAIN);
   assert.equal(chat.verifyCalls, 0);
-  assert.equal(r.verify.contradicted + r.verify.verified + r.verify.inconclusive, 0);
   assert.equal(e.events("verify").length, 0);
-  e.store.close();
-});
-
-test("排空：队列比单次核验上限（3 条）长时一次排空核完，后入队的不被排在前面的挤住", async () => {
-  const e = env();
-  const extra = Array.from({ length: 4 }, (_, i) => e.put(`队列里的坑 ${i} VEC_MIN_SIM`)); // 先写，覆盖水位之后关系判定不去碰
-  e.seeded();
-  e.enqueue(extra);
-  const chat = fakeChat({ verdict: "inconclusive", evidence: [] });
-  const r = await runWorkDrain(e.deps(chat), DRAIN);
-  assert.equal(chat.verifyCalls, 4, "4 条全核了，不止 MAX_VERIFY_PER_RUN");
-  assert.equal(r.verify.inconclusive, 4);
-  assert.equal(intake.queuedReverify(e.store.workDb).size, 0);
+  assert.equal(intake.queuedReverify(e.store.workDb).size, 3, "队列原样留给巡检");
   assert.equal(r.drain?.outcome, "empty");
+  assert.equal(workPending(e.store.workDb), false, "入队本身不登记任何有活标记，排空不会因队列非空空转");
+  assert.equal(intake.meta(e.store.workDb, "verify_requested_gen"), null);
   e.store.close();
 });
 
-test("排空：队列里没有可核验的项（已失效）时出队，同样不调核验模型", async () => {
-  const e = env();
-  const { b } = e.seeded();
-  e.enqueue([b]); // 规则不走代码核验
-  const chat = fakeChat(CONTRADICTED);
-  await runWorkDrain(e.deps(chat), DRAIN);
-  assert.equal(chat.verifyCalls, 0);
-  assert.equal(intake.queuedReverify(e.store.workDb).size, 0);
-  e.store.close();
-});
-
-// ---------- 单 52：审查 50 的函数级复现（P1b、P2、P3、P4、P6）；测试库都先排空过一次 ----------
-
-const MIN = 60_000;
-const verifyCount = (e: ReturnType<typeof env>) => e.events("verify").length;
-
-test("P1b 排空进行中（向量同步期间）又有 ab verify --changed 入队：同一次排空里被核验，不丢活", async () => {
-  const e = env();
-  const { a } = await e.primed();
-  e.put("向量同步期间才来的新条目 VEC_MIN_SIM"); // 有待判条目，关系判定会去同步向量
-  requestWork(e.store);
-  let fired = false;
-  const embed: Embedder = Object.assign(async (texts: string[]) => {
-    if (!fired) { fired = true; e.enqueue([a]); }
-    return texts.map(() => Float32Array.from([1, 0, 0]));
-  }, { model: "fake-embed" });
-  const chat = fakeChat(CONTRADICTED);
-  const r = await runWorkDrain({ ...e.deps(chat), embedder: embed }, DRAIN);
-  assert.ok(fired, "入队发生在排空途中");
-  assert.equal(chat.verifyCalls, 1);
-  assert.equal(intake.queuedReverify(e.store.workDb).size, 0);
-  assert.equal(r.drain?.outcome, "empty");
-  assert.equal(workPending(e.store.workDb), false);
-  assert.equal(e.meta("verify_done_gen"), e.meta("verify_requested_gen"));
-  e.store.close();
-});
-
-test("P1a 核验请求计数单独记：已排空的库里入队后 workPending 为真，持租者放租约后一次排空就核完", async () => {
-  const e = env();
-  const { a } = await e.primed();
-  const holder = intake.acquireLease(e.store.workDb, new Date(e.clock.t));
-  assert.ok(holder);
-  e.enqueue([a]);
-  let spawns = 0;
-  assert.equal(kickWork(e.store.workDb, new Date(e.clock.t), () => spawns++), "held");
-  intake.releaseLease(e.store.workDb, holder);
-  assert.equal(workPending(e.store.workDb), true, "持租期间的入队没有丢");
-  assert.equal(e.meta("work_requested_seq"), e.meta("work_done_seq"), "events 水位没动：旧实现就是这里看不见");
-  const chat = fakeChat(CONTRADICTED);
-  await runWorkDrain(e.deps(chat), DRAIN);
-  assert.equal(chat.verifyCalls, 1);
-  assert.equal(workPending(e.store.workDb), false);
-  e.store.close();
-});
-
-test("P2a 排空核验时租约被接管：旧进程立刻收手，不写 verify、不删队列、不再调模型", async () => {
+test("P2a 手动 --run 核验时租约被接管：旧进程立刻收手，不写 verify、不删队列、不再调模型", async () => {
   const e = env();
   const { ids } = await e.primed(4);
   e.enqueue(ids);
   const took = e.takeover();
   const chat = fakeChat(CONTRADICTED, { onVerify: (_, n) => { if (n === 1) took(); } });
-  const before = verifyCount(e);
-  const r = await runWorkDrain(e.deps(chat), DRAIN);
+  const holder = intake.acquireLease(e.store.workDb, new Date(e.clock.t));
+  assert.ok(holder);
+  const head = execFileSync("git", ["-C", e.repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  await assert.rejects(verifyQueuedForProject(e.deps(chat), { name: "alpha", path: e.repo }, head, holder), /接管/);
   assert.ok(took.took(), "另一进程接管了租约");
   assert.equal(chat.verifyCalls, 1, "失租后不再核下一条");
-  assert.equal(verifyCount(e), before, "旧进程写下 0 条 verify");
+  assert.equal(verifyCount(e), 0, "旧进程写下 0 条 verify");
   assert.equal(intake.queuedReverify(e.store.workDb).size, 4, "队列不被误删");
-  assert.equal(r.drain?.outcome, "errors");
-  assert.ok(r.problems.some((x) => x.includes("接管")), r.problems.join("|"));
-  assert.equal(workPending(e.store.workDb), true);
   e.store.close();
 });
 
 test("P2b 巡检核验时租约被接管：旧进程不写 verify，也不再跑生命周期（0 条 archive）", async () => {
   const e = env();
   await e.primed(1);
-  e.clock.t += 20 * 86_400_000; // 抽取草稿都满 14 天零采纳：生命周期会去归档
+  e.clock.t += 20 * DAY; // 抽取草稿都满 14 天零采纳：生命周期会去归档
   const took = e.takeover();
   const chat = fakeChat(CONTRADICTED, { onVerify: (_, n) => { if (n === 1) took(); } });
   const lastRun = intake.meta(e.store.workDb, "last_run");
   const before = e.events("verify").length + e.events("archive").length;
-  const r = await runWorkDrain(e.deps(chat), { sweep: true, dryRun: false, changeScan: false });
+  const r = await runWorkDrain(e.deps(chat), SWEEP);
   assert.ok(took.took());
   assert.equal(chat.verifyCalls, 1);
   assert.equal(e.events("verify").length + e.events("archive").length, before, "旧进程写下 0 条 verify / archive");
@@ -284,109 +205,95 @@ test("P2b 巡检核验时租约被接管：旧进程不写 verify，也不再跑
   e.store.close();
 });
 
-test("P3a 一条核验出错留队：同进程只试一次，其余照常核完，outcome 如实是 errors，核验水位不推", async () => {
-  const e = env();
-  const { ids } = await e.primed(7);
-  e.enqueue(ids);
-  const chat = fakeChat({ verdict: "inconclusive", evidence: [] }, { fail: ["item-0"] });
-  const r = await runWorkDrain(e.deps(chat), DRAIN);
-  assert.equal(chat.attempts["item-0"], 1, "失败项同进程不重打");
-  assert.equal(r.verify.errors, 1);
-  assert.equal(r.verify.inconclusive, 6);
-  assert.equal(intake.queuedReverify(e.store.workDb).size, 1, "只剩出错的那条");
-  assert.equal(r.drain?.outcome, "errors");
-  assert.ok(e.meta("verify_done_gen") < e.meta("verify_requested_gen"), "没干净做完，不推核验水位");
-  assert.equal(workPending(e.store.workDb), true);
-  e.store.close();
-});
-
-test("P3b 队首 3 条出错也不饿死后面的好项", async () => {
-  const e = env();
-  const { ids } = await e.primed(7);
-  e.enqueue(ids);
-  const chat = fakeChat({ verdict: "inconclusive", evidence: [] }, { fail: ["item-0", "item-1", "item-2"] });
-  const r = await runWorkDrain(e.deps(chat), DRAIN);
-  assert.equal(r.verify.inconclusive, 4, "后 4 条好项都核了");
-  assert.equal(r.verify.errors, 3);
-  assert.equal(intake.queuedReverify(e.store.workDb).size, 3);
-  assert.equal(r.drain?.outcome, "errors");
-  e.store.close();
-});
-
-test("P3c 核验期间又入队：按核验请求计数再来一轮，新入队的当轮也核完，不因队列没变短提前停", async () => {
-  const e = env();
-  const { ids } = await e.primed(6);
-  e.enqueue(ids.slice(0, 3));
-  const chat = fakeChat({ verdict: "inconclusive", evidence: [] }, { onVerify: (_, n) => { if (n === 1) e.enqueue(ids.slice(3)); } });
-  const r = await runWorkDrain(e.deps(chat), DRAIN);
-  assert.equal(chat.verifyCalls, 6);
-  assert.equal(intake.queuedReverify(e.store.workDb).size, 0);
-  assert.equal(r.drain?.outcome, "empty");
-  assert.equal(e.meta("verify_done_gen"), e.meta("verify_requested_gen"));
-  e.store.close();
-});
-
-test("P6 每进程最多核 10 条：12 条队列只核 10 条，outcome 是 capped，核验水位不推，剩下的留给下次", async () => {
+test("巡检一次最多核 10 条：12 条入队只核 10 条，剩下 2 条留队给下一次巡检", async () => {
   const e = env();
   const { ids } = await e.primed(12);
   e.enqueue(ids);
-  const chat = fakeChat({ verdict: "inconclusive", evidence: [] });
-  const r = await runWorkDrain(e.deps(chat), DRAIN);
+  assert.equal(MAX_VERIFY_PER_RUN, 10);
+  const chat = fakeChat(INCONCLUSIVE);
+  await runWork(e.deps(chat), SWEEP);
   assert.equal(chat.verifyCalls, 10);
   assert.equal(intake.queuedReverify(e.store.workDb).size, 2);
-  assert.equal(r.drain?.outcome, "capped");
-  assert.ok(e.meta("verify_done_gen") < e.meta("verify_requested_gen"));
-  assert.equal(workPending(e.store.workDb), true);
-  const next = fakeChat({ verdict: "inconclusive", evidence: [] });
-  const r2 = await runWorkDrain(e.deps(next), DRAIN);
-  assert.equal(next.verifyCalls, 2, "下一个进程接着核");
-  assert.equal(r2.drain?.outcome, "empty");
-  assert.equal(workPending(e.store.workDb), false);
+  const next = fakeChat(INCONCLUSIVE);
+  await runWork(e.deps(next), SWEEP);
+  assert.ok(next.verifyCalls >= 2, "下一次巡检接着核（另有首次未确认条目也排在队列项之后核）");
+  assert.equal(intake.queuedReverify(e.store.workDb).size, 0);
   e.store.close();
 });
 
-test("P6 新写入的重算排在核验之前：积压的核验队列饿不死手工写入", async () => {
+test("巡检的核验尊重截止时间：到点后不再开新的核验", async () => {
   const e = env();
-  const { ids } = await e.primed(12);
+  const { ids } = await e.primed(5);
   e.enqueue(ids);
-  e.put("排空期间新记的条目 VEC_MIN_SIM");
-  requestWork(e.store);
-  const chat = fakeChat({ verdict: "inconclusive", evidence: [] });
-  await runWorkDrain(e.deps(chat), DRAIN);
-  assert.ok(chat.otherCalls > 0, "新条目的关系判定做了");
-  assert.equal(chat.order.indexOf("other") < chat.order.indexOf("verify"), true, "关系判定先于核验");
+  const chat = fakeChat(INCONCLUSIVE, { onVerify: (_, n) => { if (n === 2) e.clock.t += 21 * MIN; } });
+  await runWorkDrain(e.deps(chat), SWEEP);
+  assert.equal(chat.verifyCalls, 2, "第 2 条核完时已过截止，后面的留队");
+  assert.equal(intake.queuedReverify(e.store.workDb).size, 3);
   e.store.close();
 });
 
-test("没人请求核验时排空不核验（普通写入触发的排空不消费队列），--session 拉起的进程即使有请求也不核验", async () => {
+/** 一条已确认旧条目和一条满 14 天、关系还没判的草稿；返回草稿 id。 */
+function agedDraft(e: ReturnType<typeof env>): string {
+  const c = e.put("已确认的旧规则 VEC_MIN_SIM", "pitfall");
+  e.store.lifecycle("confirm", c, null);
+  ensureRelateWatermark(e.store);
+  const d = e.put("满 14 天还没判关系的草稿 VEC_MIN_SIM");
+  e.clock.t += 20 * DAY;
+  return d;
+}
+const expiredArchive = (e: ReturnType<typeof env>, id: string) => e.events("archive").some((x) => x.target_id === id && x.body.reason === "expired");
+
+test("B1 关系判定出错：巡检不归档满 14 天的待判草稿，跳过生命周期；变更扫描之后的核验照做", async () => {
   const e = env();
-  const { ids } = await e.primed(2);
-  e.store.queueReverify(ids, new Date(e.clock.t)); // 队列里有项，但没有核验请求
-  const idle = fakeChat(CONTRADICTED);
-  await runWorkDrain(e.deps(idle), DRAIN);
-  assert.equal(idle.verifyCalls, 0);
-  assert.equal(intake.queuedReverify(e.store.workDb).size, 2);
-  requestVerifyWork(e.store);
-  const hook = fakeChat(CONTRADICTED);
-  await runWorkDrain(e.deps(hook), { sweep: false, dryRun: false, session: { host: "claude", session_id: "00000000-0000-0000-0000-000000000000" } });
-  assert.equal(hook.verifyCalls, 0, "钩子拉起的进程不替别的项目清队列");
-  assert.equal(intake.queuedReverify(e.store.workDb).size, 2);
-  assert.equal(workPending(e.store.workDb), true);
+  const d = agedDraft(e);
+  const [queuedItem] = e.items(1);
+  e.enqueue([queuedItem]);
+  const chat = fakeChat(INCONCLUSIVE, { failOther: true });
+  const r = await runWork(e.deps(chat), SWEEP);
+  assert.ok(r.relate.errors > 0, "关系判定确实出错了");
+  assert.equal(expiredArchive(e, d), false, "待判草稿没被归档");
+  assert.equal(e.store.project().props.get(d)!.state, "active");
+  assert.equal(r.lifecycle, undefined, "关系没做完，跳过生命周期");
+  assert.ok(r.problems.some((x) => x.includes("生命周期")), r.problems.join("|"));
+  assert.ok(chat.verifyCalls >= 1, "核验独立于关系结果照做");
+  e.store.close();
+});
+
+test("B1 关系排空撞墙钟（capped）：巡检同样不归档待判草稿", async () => {
+  const e = env();
+  const d = agedDraft(e);
+  let late = false;
+  const embed: Embedder = Object.assign(async (texts: string[]) => {
+    if (!late) { late = true; e.clock.t += 21 * MIN; } // 向量同步期间过了排空截止时间
+    return texts.map(() => Float32Array.from([1, 0, 0]));
+  }, { model: "fake-embed" });
+  const r = await runWorkDrain({ ...e.deps(fakeChat(CONTRADICTED)), embedder: embed }, SWEEP);
+  assert.ok(late);
+  assert.equal(r.drain?.outcome, "capped");
+  assert.equal(expiredArchive(e, d), false, "待判草稿没被归档");
+  assert.equal(r.lifecycle, undefined);
+  e.store.close();
+});
+
+test("关系排空干净做完：巡检照常跑生命周期（满 14 天零采纳的草稿归档）", async () => {
+  const e = env();
+  e.put("一条无关紧要的草稿 VEC_MIN_SIM");
+  ensureRelateWatermark(e.store);
+  e.clock.t += 20 * DAY;
+  const r = await runWork(e.deps(fakeChat(CONTRADICTED)), SWEEP);
+  assert.ok(r.lifecycle);
+  assert.ok(r.lifecycle!.archivedDrafts.length > 0);
   e.store.close();
 });
 
 test("P4 巡检先判关系、后跑生命周期：满 14 天的待判草稿先被判成“替代已确认条目”，不被先归档", async () => {
   const e = env();
-  const c = e.put("已确认的旧规则 VEC_MIN_SIM", "pitfall");
-  e.store.lifecycle("confirm", c, null);
-  ensureRelateWatermark(e.store);
-  const d = e.put("满 14 天还没判关系的草稿 VEC_MIN_SIM");
-  e.clock.t += 20 * 86_400_000;
+  const d = agedDraft(e);
   requestWork(e.store);
   const chat = fakeChat(CONTRADICTED, { relation: "supersedes" });
-  const r = await runWorkDrain(e.deps(chat), { sweep: true, dryRun: false, changeScan: false });
+  const r = await runWorkDrain(e.deps(chat), SWEEP);
   assert.ok(chat.otherCalls > 0, "待判草稿先过了关系判定");
-  assert.equal(e.events("archive").some((x) => x.target_id === d && x.body.reason === "expired"), false, "草稿没被生命周期先归档");
+  assert.equal(expiredArchive(e, d), false, "草稿没被生命周期先归档");
   assert.equal(e.store.project().props.get(d)!.state, "active");
   assert.ok(r.relate.supersedes > 0);
   e.store.close();
@@ -474,7 +381,6 @@ function cliEnv() {
     s.close();
     return { a, b };
   };
-  const requested = () => peek((s) => Number(intake.meta(s.workDb, "verify_requested_gen") ?? 0));
   const requestedWork = () => peek((s) => Number(intake.meta(s.workDb, "work_requested_seq") ?? 0));
   const settled = async () => {
     for (let i = 0; i < 100; i++) {
@@ -484,100 +390,69 @@ function cliEnv() {
     }
     throw new Error("后台排空没有收敛");
   };
-  return { home, repo, ab, peek, seeded, changeCode, requested, requestedWork, settled, git };
+  return { home, repo, ab, peek, seeded, changeCode, requestedWork, settled, git };
 }
 
-test("ab verify --changed 入队后登记“有活”并拉起 drain：drain 先核验，再重算主题", async () => {
+test("ab verify --changed 只入队：提示下一次巡检核验，不登记有活、不拉 ab work；巡检（ab work --sweep）才核验并在同一次里重算主题", async () => {
   verdictOf = () => CONTRADICTED_CLI;
   const c = cliEnv();
   const { a } = c.seeded();
   c.changeCode();
-  assert.equal(c.requested(), 0);
   const r = await c.ab(["verify", "--changed", "sample"]);
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /入队 1/);
-  assert.ok(c.requested() > 0, "入队登记了有活标记");
-  await c.settled();
-  assert.match(readFileSync(join(c.home, "work.log"), "utf8"), /ab work --drain|排空/, "拉起了 ab work --drain");
+  assert.match(r.out, /下一次巡检（约 30 分钟内）核验/);
+  await sleep(600);
+  assert.equal(existsSync(join(c.home, "work.log")), false, "没拉 ab work");
+  assert.equal(c.peek((s) => intake.meta(s.workDb, "verify_requested_gen")), null, "不登记核验请求");
+  assert.equal(c.peek((s) => workPending(s.workDb)), false);
+  assert.equal(c.peek((s) => intake.queuedReverify(s.workDb).size), 1);
+  const t0 = Date.now();
+  const sweep = await c.ab(["work", "--sweep"]);
+  const secs = (Date.now() - t0) / 1000;
+  assert.equal(sweep.code, 0, sweep.err);
+  console.log(`# sweep 耗时 ${secs.toFixed(1)}s`);
+  assert.match(sweep.out, /代码核验: 转正 0，与代码不符 [12]/, "巡检打出代码核验行（顺带核了另一条首次未确认条目）");
   const verify = c.peek((s) => (s.workDb.prepare("SELECT seq FROM events WHERE kind='verify' AND target_id=? ORDER BY seq DESC").get(a) as { seq: number }).seq);
   const derives = c.peek((s) => s.workDb.prepare("SELECT seq FROM events WHERE kind='derive' ORDER BY seq").all() as { seq: number }[]);
-  assert.equal(derives.length, 2);
+  assert.equal(derives.length, 2, "同一次巡检里主题重算出新版");
   assert.ok(derives[1].seq > verify, "主题新版在核验事件之后");
   assert.equal(c.peek((s) => s.project().props.get(a)!.stale?.refs.length), 1);
+  assert.equal(c.peek((s) => intake.queuedReverify(s.workDb).size), 0);
 });
 
-test("ab verify --changed --dry-run 与入队数为 0 时不登记、不拉后台", async () => {
+test("ab verify --changed --dry-run 与入队数为 0 时不入队、不拉后台", async () => {
   const c = cliEnv();
   c.seeded();
   c.changeCode();
   const dry = await c.ab(["verify", "--changed", "sample", "--dry-run"]);
   assert.equal(dry.code, 0, dry.err);
-  assert.equal(c.requested(), 0);
+  assert.equal(c.peek((s) => intake.queuedReverify(s.workDb).size), 0);
   const quiet = cliEnv();
   quiet.seeded(); // 代码没变：预筛后入队 0
   const none = await quiet.ab(["verify", "--changed", "sample"]);
   assert.match(none.out, /入队 0/);
-  assert.equal(quiet.requested(), 0);
+  assert.doesNotMatch(none.out, /下一次巡检/, "没入队就不提示等巡检");
   await sleep(300);
   assert.equal(existsSync(join(quiet.home, "work.log")), false, "没拉后台");
 });
 
-test("P5b ab verify --changed：本次没新入队、只是之前留下的入队项还在：不登记、不拉后台（卡死的队列不会每次拉进程）", async () => {
-  verdictOf = () => CONTRADICTED_CLI;
-  const c = cliEnv();
-  const { a } = c.seeded();
-  c.changeCode();
-  c.peek((s) => s.queueReverify([a], new Date())); // 上一次没核完留下的
-  for (let i = 0; i < 2; i++) {
-    const r = await c.ab(["verify", "--changed", "sample", "--json"]);
-    assert.equal(r.code, 0, r.err);
-    const j = JSON.parse(r.out);
-    assert.equal(j.enqueued, 0);
-    assert.equal(j.skipped.already_queued, 1);
-  }
-  assert.equal(c.requested(), 0, "没有真入队，不抬核验请求");
-  await sleep(500);
-  assert.equal(existsSync(join(c.home, "work.log")), false, "没拉后台");
-});
-
-test("P5a ab verify --changed --ref <非主干>：入队但不登记、不拉只认主干的 drain（队列留着，不被静默清空）", async () => {
+test("ab verify --changed --ref <非主干> 不带 --run：报错退出、不入队，提示加 --run；--ref 等于主干照常入队", async () => {
   const c = cliEnv();
   c.seeded();
   c.git("checkout", "-qb", "feat");
   c.changeCode();
   c.git("checkout", "-q", "main");
   const r = await c.ab(["verify", "--changed", "sample", "--ref", "feat", "--json"]);
-  assert.equal(r.code, 0, r.err);
-  assert.equal(JSON.parse(r.out).enqueued, 1);
-  assert.equal(c.requested(), 0);
-  await sleep(500);
-  assert.equal(existsSync(join(c.home, "work.log")), false, "没拉后台");
-  assert.equal(c.peek((s) => intake.queuedReverify(s.workDb).size), 1, "队列项还在");
-});
-
-test("P1a 已排空的库里，别的进程持租期间 ab verify --changed 入队：请求不丢，持租者放手后一次 ab work --drain 核完并在 work.log 打出代码核验行", async () => {
-  verdictOf = () => CONTRADICTED_CLI;
-  const c = cliEnv();
-  const { a } = c.seeded();
-  c.peek((s) => requestWork(s));
-  const prime = await c.ab(["work", "--drain"]);
-  assert.equal(prime.code, 0, prime.err);
-  assert.ok(c.peek((s) => Number(intake.meta(s.workDb, "work_done_seq") ?? 0)) > 0, "先排空过一次");
-  c.changeCode();
-  const holder = c.peek((s) => intake.acquireLease(s.workDb, new Date()));
-  assert.ok(holder);
-  const r = await c.ab(["verify", "--changed", "sample", "--json"]);
-  assert.equal(r.code, 0, r.err);
-  assert.equal(JSON.parse(r.out).enqueued, 1);
-  c.peek((s) => intake.releaseLease(s.workDb, holder));
-  assert.equal(c.requested(), 1);
-  assert.equal(c.peek((s) => workPending(s.workDb)), true, "持租期间的入队没丢");
-  assert.equal(existsSync(join(c.home, "work.log")), false, "持租期间不拉新进程");
-  const drain = await c.ab(["work", "--drain"]);
-  assert.equal(drain.code, 0, drain.err);
-  assert.match(drain.out, /代码核验: 转正 0，与代码不符 1/);
-  assert.equal(c.peek((s) => workPending(s.workDb)), false);
-  assert.equal(c.peek((s) => s.project().props.get(a)!.stale?.refs.length), 1);
+  assert.notEqual(r.code, 0);
+  assert.match(r.err, /非主干 ref 请加 --run 当场核验/);
+  assert.equal(c.peek((s) => intake.queuedReverify(s.workDb).size), 0, "没入队");
+  const dry = await c.ab(["verify", "--changed", "sample", "--ref", "feat", "--dry-run"]);
+  assert.notEqual(dry.code, 0, "预演也不能给出“预计入队”的假象");
+  c.git("merge", "-q", "--ff-only", "feat");
+  const ok = await c.ab(["verify", "--changed", "sample", "--ref", "main", "--json"]);
+  assert.equal(ok.code, 0, ok.err);
+  assert.equal(JSON.parse(ok.out).enqueued, 1, "--ref 等于主干时照常入队");
 });
 
 test("ab verify <id> 写下结论后 work_requested_seq 前进；没写事件（证据不足）不登记", async () => {

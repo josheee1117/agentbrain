@@ -27,12 +27,12 @@ export function themesOfHits(proj: Projection, hitIds: readonly string[], inScop
 
 /**
  * --scene：范围内有匹配要点的主题，带匹配的要点数。逐要点按读时的引用条目判：全部还是 active、全部在范围内（全局主题不能把别的项目的要点带进来）、
- * 引用条目的实时场景并集含所给场景（空 = 全阶段，和条目的 --scene 列举一样只收明确带该场景的）。
+ * 引用条目的实时场景并集含所给场景；任一引用条目没有场景，整个要点就是全阶段（和 knowledge.ts 的 scenesOf 同一规则），不算进具体场景。
  */
 export function themesOfScenes(proj: Projection, scenes: readonly Scene[], inScope: InScope): { theme: Theme; points: number }[] {
   const qualifies = (p: KnowledgePoint): boolean => {
     const cites = p.cites.map((id) => proj.props.get(id));
-    return cites.length > 0 && cites.every((c) => c !== undefined && c.state === "active" && inScope(c.project_id)) && cites.some((c) => c!.scenes.some((s) => scenes.includes(s)));
+    return cites.length > 0 && cites.every((c) => c !== undefined && c.state === "active" && inScope(c.project_id)) && cites.every((c) => c!.scenes.length > 0) && cites.some((c) => c!.scenes.some((s) => scenes.includes(s)));
   };
   return [...proj.themes.values()]
     .filter((t) => live(t) && inScope(t.project_id) && t.knowledge)
