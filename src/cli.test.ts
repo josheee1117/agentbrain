@@ -174,8 +174,8 @@ test("pm 仓库里不给项目名时，brief 给全局规则和各项目概况",
   const b = ab(["brief"], join(dir, "pm"));
   assert.equal(b.code, 0, b.err);
   assert.match(b.out, /实现交给 Codex/);
-  assert.match(b.out, /alpha：坑 1、规则 0、决定 0/);
-  assert.match(b.out, /beta：坑 0、规则 0、决定 0/);
+  assert.match(b.out, /^各项目概况（已确认的坑\/规则\/决定，全为 0 的不列）：alpha 1\/0\/0$/m, "一行列完，省下预算给规则");
+  assert.doesNotMatch(b.out, /beta/, "没有已确认坑、规则、决定的项目不占 brief 预算");
 });
 
 test("pm 仓库 brief 加载自身规则和按需触发器", async (t) => {

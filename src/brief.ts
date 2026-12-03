@@ -32,7 +32,7 @@ const MIN_RULES_BUDGET = 400;
 
 function counts(list: Proposition[]): string {
   const n = (k: PropKind) => list.filter((p) => p.kind === k).length;
-  return `坑 ${n("pitfall")}、规则 ${n("rule")}、决定 ${n("decision")}`;
+  return `${n("pitfall")}/${n("rule")}/${n("decision")}`;
 }
 
 /** 一个进 brief 的知识要点：全部引用都合格（单 41，plan §8 读路径）。 */
@@ -288,14 +288,16 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
     sections.push({ title: "全局规则与坑（最近在前）：", rows: global.filter((p) => p.confirmed), kinds: ["rule", "pitfall"] });
     const pmRows = pm.filter((p) => p.confirmed && (p.kind === "rule" || p.kind === "pitfall"));
     if (pmRows.length) sections.push({ title: "pm 的坑与规则（最近在前）：", rows: pmRows, kinds: ["rule", "pitfall"] });
+    // 概况只给主会话一个方向，一行列完、空项目不列，预算留给规则（2000 字上限里逐行列 17 个项目曾挤到只剩 4 条规则）。
     const overview = loadRegistry()
       .filter((e) => e.path)
-      .map((e) => {
+      .flatMap((e) => {
         const mine = all.filter((x) => x.project_id === idByName.get(e.name));
         pending.push(...mine.filter((x) => !x.confirmed));
-        return `- ${e.name}：${counts(mine.filter((x) => x.confirmed))}`;
+        const counted = counts(mine.filter((x) => x.confirmed));
+        return counted === "0/0/0" ? [] : [`${e.name} ${counted}`];
       });
-    if (overview.length) after.push("各项目概况：\n" + overview.join("\n"));
+    if (overview.length) after.push(`各项目概况（已确认的坑/规则/决定，全为 0 的不列）：${overview.join("、")}`);
     noteFor = (n) => `${pmRows.length ? "全局和 pm" : "全局"}还有 ${n} 条放不下，用 ab search --all 查。`;
   } else if (project) {
     const pid = store.ensureProject(project.name);
