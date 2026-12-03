@@ -12,7 +12,7 @@ ab verify --changed <项目> [--ref <git-ref>] [--run] [--dry-run] [--json]
 
 `--dry-run` 只报告预计结果。`--run` 持有 work 租约，消费本项目队列最多 3 条。与 sweep 共用核验、退避、出队和记账逻辑。无法核验、同 head、退避中的证据不足项不再消费。新 head 上的确定结论立即重核。决定不自动转正。
 
-入队后叫醒：非预演、非 `--run` 的 `ab verify --changed` 入队数大于 0 或留有入队项时登记"有活"并拉起 `ab work --drain`，drain 先核验入队项再重算主题知识；`--run` 和 `ab verify <id>` 写下核验事件后同样登记。由 `src/verify-into-drain.test.ts` 覆盖。
+入队后叫醒（单 52）：非预演、非 `--run`、没给 `--ref` 的 `ab verify --changed` 真入队（入队数 > 0）才把 `verify_requested_gen` 加 1 并拉起 `ab work --drain`（打印成功之后）；只留有入队项（`already_queued`）或显式 `--ref` 都不唤醒。drain 先关系→主题→知识，再有界核验（每进程最多 10 条），核验写了事件再补重算；`--run` 与 `ab verify <id>` 写下核验事件后登记写入标记，但不抬核验计数。由 `src/verify-into-drain.test.ts` 覆盖（含持租期间入队不丢、`--ref` 与 `already_queued` 不拉后台）。
 
 sweep 的本地每日扫描默认关闭。测试通过 `WorkOptions.changeScan: true` 开启，每项目每日一次。日键为 `verify_scan_day:<项目>`，单仓失败不会阻断其他项目。不新增配置键、表、列或事件种类，库版本保持 1。
 

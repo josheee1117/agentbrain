@@ -28,7 +28,7 @@ import { formatKnowledgeBuild, planKnowledgeBuild, runKnowledgeBuild } from "./k
 import { pinPreviousKnowledge } from "./knowledge.ts";
 import { formatKnowledgeUpdates, themeLine as themeRow, themesOfHits, themesOfScenes } from "./knowledge-read.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
-import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, formatRecheck, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
+import { BACKLOG_WINDOWS_PER_SWEEP, RELATE_BATCH, RELATE_SIM, RELATE_TOP, formatRecheck, kickWork, nextVerifyOutcome, piSessionId, requestVerifyWork, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject } from "./changeverify.ts";
 import { loadSpecs, synthesizeProject } from "./synthesize.ts";
 import * as intake from "./intake.ts";
@@ -772,97 +772,116 @@ async function cmdSearch(argv: string[]): Promise<void> {
     }
     // §8.11.4：只在项目目录里搜、且没指定范围时带跨项目段；pm 目录本来就搜全库，--scene 列举不算搜索
     const crossProject = hereId && !values.project && !values.all ? { excludeProjectId: hereId } : undefined;
-    const names = namesOf(store);
-    const projection = store.project();
-    const props = projection.props;
-    if (scenes.length) {
-      // 场景内条目少，全列即可；不走混合检索（两条通道先截断再融合，事后过滤会漏，§11.10）。
-      // 未确认的也列（带 [未确认] 标记）：场景内条目本来就少，用户要看得全。
-      const inScope = (p: Proposition) =>
-        projects === "all" || (p.project_id === null ? includeGlobal : projects.includes(p.project_id));
-      const onlyKind = values.kind as PropKind | undefined;
-      const rows = [...props.values()]
-        .filter((p) => p.state === "active" && (!onlyKind || p.kind === onlyKind) && p.scenes.some((s) => scenes.includes(s)) && inScope(p))
-        .sort((a, b) => b.seq - a.seq);
-      // 先列知识（单 41）：范围内有匹配该场景要点的主题；--kind 只筛条目，不筛主题
-      const themeRows = themesOfScenes(projection, scenes, (id) => projects === "all" || (id === null ? includeGlobal : projects.includes(id)));
-      if (themeRows.length) {
-        console.log("知识（主题）:");
-        for (const t of themeRows) console.log(`  ${themeRow(t.theme, t.points)}`);
-        console.log(SEARCH_THEME_HINT);
-      }
-      if (!rows.length) console.log(`没有该场景的${onlyKind ? KIND_LABEL[onlyKind] : "条目"}。`);
-      const links = linkIndex(props, projection.relations);
-      for (const p of rows) {
-        console.log(`[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${oneLine(p.text)}${linkCount(links, p.id)}`);
-      }
-      if (rows.length) console.log(SEARCH_EXPAND_HINT);
-      telemetry(() => {
-        const ctx = detectCtx(store, process.cwd());
-        const now = new Date();
-        logQuery(store.workDb, ctx, "search", now);
-        logInjections(store.workDb, ctx, "search", rows.map((p) => p.id), now);
-      });
-      return;
-    }
-    const { embedder, reason } = createEmbedder();
-    const { hits, cross, degraded } = await store.searchHybrid(query, {
-      projects,
-      includeGlobal,
-      kind: values.kind as PropKind | undefined,
-      includeArchived: values.archived,
-      limit: SEARCH_MAX_HITS,
-      crossProject,
-    }, embedder);
-    if (!hits.length) {
-      console.log("没有匹配的记忆。");
-    }
-    // 先列知识（单 41）：命中条目所在的主题，每条一行；标脏的照常列，标"更新中"
-    const hitThemes = themesOfHits(projection, hits.map((h) => h.id), (id) => projects === "all" || (id === null ? includeGlobal : projects.includes(id)));
-    if (hitThemes.length) {
-      console.log("知识（主题）:");
-      for (const t of hitThemes) console.log(`  ${themeRow(t)}`);
-      console.log(SEARCH_THEME_HINT);
-    }
-    const links = linkIndex(props, projection.relations);
-    hits.slice(0, SEARCH_FULL_ROWS).forEach((h) => {
-      const p = props.get(h.id);
-      const scope = p ? SCOPE_LABEL(p, names) : "未知";
-      const mark = p ? marks(p) : "";
-      // 正文用投影里的 p.text：命中里的 text 是索引文本（正文 + why + body）
-      console.log(`[${short(h.id)}] ${scope} ${KIND_LABEL[h.kind]}${mark}${hitMark(h)}${p ? linkState(p) : ""}${p ? disputed(p) : ""}: ${oneLine(p ? p.text : h.text)}${p ? linkCount(links, p.id) : ""}`);
-    });
-    const more = hits.slice(SEARCH_FULL_ROWS);
-    if (more.length) {
-      console.log(`更多（第 ${SEARCH_FULL_ROWS + 1}–${SEARCH_FULL_ROWS + more.length} 名）:`);
-      for (const h of more) {
-        const p = props.get(h.id);
-        console.log(`  [${short(h.id)}] ${p ? SCOPE_LABEL(p, names) : "未知"} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}${hitMark(h)}${p ? linkState(p) : ""}: ${firstLine(p ? p.text : h.text, SEARCH_BRIEF_CHARS)}`);
-      }
-    }
-    if (hits.length) console.log(SEARCH_EXPAND_HINT);
-    if (degraded) console.log(`（仅全文检索：${reason ?? degraded}${crossProject && !cross ? "；跨项目段也要算查询向量，这次没查" : ""}）`);
-    let crossIds: string[] = [];
-    if (cross && (cross.hits.length || cross.pending > 0)) {
-      if (cross.hits.length) {
-        console.log("其他项目里相近的：");
-        for (const h of cross.hits) {
-          const p = props.get(h.id);
-          console.log(`[${short(h.id)}] ${names.get(h.project_id) ?? "未知项目"} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}: ${firstLine(p ? p.text : h.text, SEARCH_BRIEF_CHARS)}（${h.similarity.toFixed(2)}）`);
-        }
-      }
-      if (cross.pending > 0) console.log(`另有 ${cross.pending} 条其他项目的记忆还没算向量，可能漏`);
-      crossIds = cross.hits.map((h) => h.id);
-    }
-    telemetry(() => {
-      const ctx = detectCtx(store, process.cwd());
-      const now = new Date();
-      logQuery(store.workDb, ctx, "search", now);
-      logInjections(store.workDb, ctx, "search", [...hits.map((h) => h.id), ...crossIds], now);
-    });
+    const scope: SearchScope = { store, projects, includeGlobal, crossProject };
+    if (scenes.length) searchByScene(scope, scenes, values.kind as PropKind | undefined);
+    else await searchByQuery(scope, query, values);
   } finally {
     store.close();
   }
+}
+
+/** ab search 的范围：哪些项目、带不带全局、项目目录里要不要多搜一段跨项目。 */
+interface SearchScope {
+  store: Store;
+  projects: string[] | "all";
+  includeGlobal: boolean;
+  crossProject?: { excludeProjectId: string };
+}
+
+const projectInScope = (s: SearchScope) => (id: string | null): boolean => s.projects === "all" || (id === null ? s.includeGlobal : s.projects.includes(id));
+
+/** 搜索结果最前面的"知识（主题）"块：命中的主题一行一个，后面跟下钻提示。 */
+function printThemeBlock(rows: { theme: Theme; points?: number }[]): void {
+  if (!rows.length) return;
+  console.log("知识（主题）:");
+  for (const t of rows) console.log(`  ${themeRow(t.theme, t.points)}`);
+  console.log(SEARCH_THEME_HINT);
+}
+
+/** --scene：先列有匹配要点的主题，再列范围内该场景的全部条目；--kind 只筛条目，不筛主题。 */
+function searchByScene(scope: SearchScope, scenes: Scene[], onlyKind: PropKind | undefined): void {
+  const { store } = scope;
+  const names = namesOf(store);
+  const projection = store.project();
+  const props = projection.props;
+  const inScope = projectInScope(scope);
+  // 场景内条目少，全列即可；不走混合检索（两条通道先截断再融合，事后过滤会漏，§11.10）。
+  // 未确认的也列（带 [未确认] 标记）：场景内条目本来就少，用户要看得全。
+  const rows = [...props.values()]
+    .filter((p) => p.state === "active" && (!onlyKind || p.kind === onlyKind) && p.scenes.some((s) => scenes.includes(s)) && inScope(p.project_id))
+    .sort((a, b) => b.seq - a.seq);
+  // 先列知识（单 41）：范围内有匹配该场景要点的主题；--kind 只筛条目，不筛主题
+  printThemeBlock(themesOfScenes(projection, scenes, inScope));
+  if (!rows.length) console.log(`没有该场景的${onlyKind ? KIND_LABEL[onlyKind] : "条目"}。`);
+  const links = linkIndex(props, projection.relations);
+  for (const p of rows) {
+    console.log(`[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${oneLine(p.text)}${linkCount(links, p.id)}`);
+  }
+  if (rows.length) console.log(SEARCH_EXPAND_HINT);
+  telemetry(() => {
+    const ctx = detectCtx(store, process.cwd());
+    const now = new Date();
+    logQuery(store.workDb, ctx, "search", now);
+    logInjections(store.workDb, ctx, "search", rows.map((p) => p.id), now);
+  });
+}
+
+/** 关键词：混合检索命中，先列命中条目所在的主题，再列条目；项目目录里再带一段其他项目里相近的。 */
+async function searchByQuery(scope: SearchScope, query: string, values: { kind?: string; archived?: boolean }): Promise<void> {
+  const { store, projects, includeGlobal, crossProject } = scope;
+  const names = namesOf(store);
+  const projection = store.project();
+  const props = projection.props;
+  const { embedder, reason } = createEmbedder();
+  const { hits, cross, degraded } = await store.searchHybrid(query, {
+    projects,
+    includeGlobal,
+    kind: values.kind as PropKind | undefined,
+    includeArchived: values.archived,
+    limit: SEARCH_MAX_HITS,
+    crossProject,
+  }, embedder);
+  if (!hits.length) {
+    console.log("没有匹配的记忆。");
+  }
+  // 先列知识（单 41）：命中条目所在的主题，每条一行；标脏的照常列，标"更新中"
+  printThemeBlock(themesOfHits(projection, hits.map((h) => h.id), projectInScope(scope)).map((theme) => ({ theme })));
+  const links = linkIndex(props, projection.relations);
+  hits.slice(0, SEARCH_FULL_ROWS).forEach((h) => {
+    const p = props.get(h.id);
+    const scope = p ? SCOPE_LABEL(p, names) : "未知";
+    const mark = p ? marks(p) : "";
+    // 正文用投影里的 p.text：命中里的 text 是索引文本（正文 + why + body）
+    console.log(`[${short(h.id)}] ${scope} ${KIND_LABEL[h.kind]}${mark}${hitMark(h)}${p ? linkState(p) : ""}${p ? disputed(p) : ""}: ${oneLine(p ? p.text : h.text)}${p ? linkCount(links, p.id) : ""}`);
+  });
+  const more = hits.slice(SEARCH_FULL_ROWS);
+  if (more.length) {
+    console.log(`更多（第 ${SEARCH_FULL_ROWS + 1}–${SEARCH_FULL_ROWS + more.length} 名）:`);
+    for (const h of more) {
+      const p = props.get(h.id);
+      console.log(`  [${short(h.id)}] ${p ? SCOPE_LABEL(p, names) : "未知"} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}${hitMark(h)}${p ? linkState(p) : ""}: ${firstLine(p ? p.text : h.text, SEARCH_BRIEF_CHARS)}`);
+    }
+  }
+  if (hits.length) console.log(SEARCH_EXPAND_HINT);
+  if (degraded) console.log(`（仅全文检索：${reason ?? degraded}${crossProject && !cross ? "；跨项目段也要算查询向量，这次没查" : ""}）`);
+  let crossIds: string[] = [];
+  if (cross && (cross.hits.length || cross.pending > 0)) {
+    if (cross.hits.length) {
+      console.log("其他项目里相近的：");
+      for (const h of cross.hits) {
+        const p = props.get(h.id);
+        console.log(`[${short(h.id)}] ${names.get(h.project_id) ?? "未知项目"} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}: ${firstLine(p ? p.text : h.text, SEARCH_BRIEF_CHARS)}（${h.similarity.toFixed(2)}）`);
+      }
+    }
+    if (cross.pending > 0) console.log(`另有 ${cross.pending} 条其他项目的记忆还没算向量，可能漏`);
+    crossIds = cross.hits.map((h) => h.id);
+  }
+  telemetry(() => {
+    const ctx = detectCtx(store, process.cwd());
+    const now = new Date();
+    logQuery(store.workDb, ctx, "search", now);
+    logInjections(store.workDb, ctx, "search", [...hits.map((h) => h.id), ...crossIds], now);
+  });
 }
 
 /** ab get <条目> 多的一行：本条当前所属的主题（B1）。 */
@@ -1143,6 +1162,9 @@ function cmdConfirm(argv: string[]): void {
   }
 }
 
+type VerifyFlags = { ref?: string; changed?: boolean; run?: boolean; "dry-run"?: boolean; json?: boolean };
+
+/** 只做参数校验与分派：--changed 扫描入队（可当场核验）和按 id 单条核验是两条独立子命令。 */
 async function cmdVerify(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({ args: argv, options: { ref: { type: "string" }, changed: { type: "boolean" }, run: { type: "boolean" }, "dry-run": { type: "boolean" }, json: { type: "boolean" } }, strict: true, allowPositionals: true });
   if (!values.changed && (values.run || values["dry-run"] || values.json)) die("--run、--dry-run、--json 只能配合 --changed 使用");
@@ -1150,88 +1172,99 @@ async function cmdVerify(argv: string[]): Promise<void> {
   if (positionals.length !== 1) die(values.changed ? "用法: ab verify --changed <项目> [--ref <git-ref>] [--run | --dry-run] [--json]" : "用法: ab verify <id 前缀> [--ref <git-ref>]");
   const store = open();
   try {
-    if (values.changed) {
-      const entry = loadRegistry().find(entry => entry.name === positionals[0]);
-      if (!entry) die(`未登记项目：${positionals[0]}`);
-      if (!entry.path) die(`项目 ${entry.name} 没有本地仓库路径`);
-      try { realpathSync(entry.path); } catch { die(`本地项目仓库不可用：${entry.path}`); }
-      let result;
-      try {
-        const deps = values.run ? workDeps(store) : null;
-        if (deps && "error" in deps.chat) throw new Error(`核验模型不可用：${deps.chat.message}`);
-        const holder = values.run ? intake.acquireLease(store.workDb, new Date()) : null;
-        if (values.run && !holder) throw new Error("后台 work 正在运行，租约忙，请稍后重试");
-        try {
-          result = scanChangedProject(store, entry, { ref: values.ref, dryRun: !!values["dry-run"], now: new Date() });
-          if (deps && holder) {
-            if (!result.head) throw new Error("项目主干提交不可用");
-            result.run = await verifyQueuedForProject(deps, entry, result.head, holder);
-          }
-        } finally {
-          if (holder) {
-            intake.releaseLease(store.workDb, holder);
-            const wrote = !!result?.run && result.run.verified + result.run.contradicted > 0;
-            if (wrote) kickAfterWrite(store);
-            else kickIfPending(store);
-          }
-        }
-      } catch (e) { die((e instanceof Error ? e.message : String(e)).split("\n")[0]); }
-      // 非预演、不核验（--run 已当场核完）：入队了（或之前留下的入队项还在）就登记有活并拉起 drain，由它先核验再重算
-      if (!values.run && !values["dry-run"] && (result.enqueued > 0 || result.skipped.already_queued > 0)) kickAfterWrite(store);
-      if (values.json) console.log(JSON.stringify(result));
-      else {
-        console.log(`${values["dry-run"] ? "预演，未写入。" : ""}项目 ${result.project}，trunk-ref ${result.trunkRef ?? "无"} @${result.head?.slice(0, 7) ?? "无提交"}`);
-        console.log(`检查 ${result.checked}，命中 ${result.hits}，基线平移 ${result.shifted}，预筛跳过 ${result.prescreened}，${values["dry-run"] ? "预计" : ""}入队 ${result.enqueued}，截掉 ${result.truncated}`);
-        console.log(`跳过：${Object.entries(result.skipped).map(([reason, count]) => `${reason} ${count}`).join("，")}`);
-        if (result.run) console.log(`核验：${Object.entries(result.run).filter(([key]) => key !== "problems").map(([verdict, count]) => `${verdict} ${count}`).join("，")}${result.run.problems.length ? `\n${result.run.problems.join("\n")}` : ""}`);
-      }
-      return;
-    }
-    const p = findByPrefix(store, positionals[0]);
-    if (p.project_id === null) die("全局记忆不能按项目代码核验");
-    if (p.state !== "active") die(`只能核验仍有效的记忆，这条是 ${p.state}: ${short(p.id)}`);
-    if (p.kind === "rule") die("规则不走代码核验");
-    if (p.superseded_draft) die(`已被草稿 ${short(p.superseded_draft)} 替代的旧草稿不走代码核验；先归档替代草稿或核验新草稿`);
-    const name = store.listProjects().find(project => project.id === p.project_id)?.name;
-    const root = name ? loadRegistry().find(entry => entry.name === name)?.path ?? null : null;
-    if (!root) die("找不到该记忆的本地项目仓库");
-    try { realpathSync(root); } catch { die(`本地项目仓库不可用：${root}`); }
-    let tools: RepoTools;
-    try {
-      tools = values.ref !== undefined ? new GitRefRepoTools(root, values.ref) : new RepoTools(root);
-    } catch {
-      die(values.ref !== undefined ? `无法解析 --ref ${values.ref}，请检查提交或分支是否有效` : `本地项目仓库不可用：${root}`);
-    }
-    const head = tools.head();
-    if (!head) die("项目仓库无法解析 HEAD");
-    const cfg = loadChatConfig(home());
-    if ("error" in cfg) die(`核验模型配置不可用：${cfg.error}`);
-    const base = chatChain(cfg, readKey, (c, k) => chatClient(c, k, undefined));
-    if ("error" in base) die(`核验模型不可用：${base.message}`);
-    let model = base.model;
-    const chat: Chat = async (messages, opts) => {
-      const r = await base.chat(messages, opts);
-      if (r.model) model = r.model;
-      return r;
-    };
-    let result;
-    try {
-      result = await verifyProposition(chat, tools, p);
-    } catch (e) {
-      die(`核验失败：${e instanceof Error ? e.message : String(e)}`);
-    }
-    const now = new Date();
-    const appends = result.verdict === "verified" || result.verdict === "contradicted"
-      ? [{ kind: "verify" as const, project_id: p.project_id, session_id: null, target_id: p.id, body: { outcome: result.verdict, head, refs: result.refs, model, prompt_version: VERIFY_PROMPT_VERSION } }]
-      : [];
-    store.commit(appends, tx => {
-      intake.recordVerify(tx, p.id, head, result.verdict === "inconclusive" ? nextVerifyOutcome(intake.lastVerify(tx, p.id)?.outcome, result.verdict) : result.verdict, now);
-      intake.dequeueReverify(tx, p.id);
-    });
-    const after = store.project().props.get(p.id)!;
-    if (appends.length > 0) kickAfterWrite(store);
-    console.log(`核验 [${short(p.id)}] ${result.verdict} @${head.slice(0, 7)}${!p.confirmed && !after.confirmed && result.verdict === "verified" ? "，不自动转正" : ""}`);
+    if (values.changed) await runVerifyChanged(store, positionals[0], values);
+    else await runVerifySingle(store, positionals[0], values);
   } finally { store.close(); }
+}
+
+/** ab verify --changed：扫描入队；--run 当场核验本项目队列（最多 3 条）；其余真入队后登记核验请求，由后台 drain 有界核验。唤醒都在打印成功之后。 */
+async function runVerifyChanged(store: Store, project: string, values: VerifyFlags): Promise<void> {
+  const entry = loadRegistry().find(entry => entry.name === project);
+  if (!entry) die(`未登记项目：${project}`);
+  if (!entry.path) die(`项目 ${entry.name} 没有本地仓库路径`);
+  try { realpathSync(entry.path); } catch { die(`本地项目仓库不可用：${entry.path}`); }
+  let result;
+  let failure: string | null = null;
+  let holder: string | null = null;
+  try {
+    const deps = values.run ? workDeps(store) : null;
+    if (deps && "error" in deps.chat) throw new Error(`核验模型不可用：${deps.chat.message}`);
+    holder = values.run ? intake.acquireLease(store.workDb, new Date()) : null;
+    if (values.run && !holder) throw new Error("后台 work 正在运行，租约忙，请稍后重试");
+    result = scanChangedProject(store, entry, { ref: values.ref, dryRun: !!values["dry-run"], now: new Date() });
+    if (deps && holder) {
+      if (!result.head) throw new Error("项目主干提交不可用");
+      result.run = await verifyQueuedForProject(deps, entry, result.head, holder);
+    }
+  } catch (e) {
+    failure = (e instanceof Error ? e.message : String(e)).split("\n")[0];
+  } finally {
+    if (holder) {
+      intake.releaseLease(store.workDb, holder);
+      if (failure !== null) kickIfPending(store);
+    }
+  }
+  if (failure !== null || !result) die(failure ?? "核验失败"); // die 直接退出进程，要等租约放掉、补查完再调
+  if (values.json) console.log(JSON.stringify(result));
+  else {
+    console.log(`${values["dry-run"] ? "预演，未写入。" : ""}项目 ${result.project}，trunk-ref ${result.trunkRef ?? "无"} @${result.head?.slice(0, 7) ?? "无提交"}`);
+    console.log(`检查 ${result.checked}，命中 ${result.hits}，基线平移 ${result.shifted}，预筛跳过 ${result.prescreened}，${values["dry-run"] ? "预计" : ""}入队 ${result.enqueued}，截掉 ${result.truncated}`);
+    console.log(`跳过：${Object.entries(result.skipped).map(([reason, count]) => `${reason} ${count}`).join("，")}`);
+    if (result.run) console.log(`核验：${Object.entries(result.run).filter(([key]) => key !== "problems").map(([verdict, count]) => `${verdict} ${count}`).join("，")}${result.run.problems.length ? `\n${result.run.problems.join("\n")}` : ""}`);
+  }
+  if (holder) {
+    // --run 持过租约：写了核验事件就登记有活，否则补查持租期间别人的请求
+    if (result.run && result.run.verified + result.run.contradicted > 0) kickAfterWrite(store);
+    else kickIfPending(store);
+  } else if (!values["dry-run"] && values.ref === undefined && result.enqueued > 0) kickAfterVerifyEnqueue(store); // 显式 --ref 入队不唤醒：后台 drain 只认主干
+}
+
+/** ab verify <id>：当场核验一条，写下 verify 事件后唤醒重算。 */
+async function runVerifySingle(store: Store, prefix: string, values: VerifyFlags): Promise<void> {
+  const p = findByPrefix(store, prefix);
+  if (p.project_id === null) die("全局记忆不能按项目代码核验");
+  if (p.state !== "active") die(`只能核验仍有效的记忆，这条是 ${p.state}: ${short(p.id)}`);
+  if (p.kind === "rule") die("规则不走代码核验");
+  if (p.superseded_draft) die(`已被草稿 ${short(p.superseded_draft)} 替代的旧草稿不走代码核验；先归档替代草稿或核验新草稿`);
+  const name = store.listProjects().find(project => project.id === p.project_id)?.name;
+  const root = name ? loadRegistry().find(entry => entry.name === name)?.path ?? null : null;
+  if (!root) die("找不到该记忆的本地项目仓库");
+  try { realpathSync(root); } catch { die(`本地项目仓库不可用：${root}`); }
+  let tools: RepoTools;
+  try {
+    tools = values.ref !== undefined ? new GitRefRepoTools(root, values.ref) : new RepoTools(root);
+  } catch {
+    die(values.ref !== undefined ? `无法解析 --ref ${values.ref}，请检查提交或分支是否有效` : `本地项目仓库不可用：${root}`);
+  }
+  const head = tools.head();
+  if (!head) die("项目仓库无法解析 HEAD");
+  const cfg = loadChatConfig(home());
+  if ("error" in cfg) die(`核验模型配置不可用：${cfg.error}`);
+  const base = chatChain(cfg, readKey, (c, k) => chatClient(c, k, undefined));
+  if ("error" in base) die(`核验模型不可用：${base.message}`);
+  let model = base.model;
+  const chat: Chat = async (messages, opts) => {
+    const r = await base.chat(messages, opts);
+    if (r.model) model = r.model;
+    return r;
+  };
+  let result;
+  try {
+    result = await verifyProposition(chat, tools, p);
+  } catch (e) {
+    die(`核验失败：${e instanceof Error ? e.message : String(e)}`);
+  }
+  const now = new Date();
+  const appends = result.verdict === "verified" || result.verdict === "contradicted"
+    ? [{ kind: "verify" as const, project_id: p.project_id, session_id: null, target_id: p.id, body: { outcome: result.verdict, head, refs: result.refs, model, prompt_version: VERIFY_PROMPT_VERSION } }]
+    : [];
+  store.commit(appends, tx => {
+    intake.recordVerify(tx, p.id, head, result.verdict === "inconclusive" ? nextVerifyOutcome(intake.lastVerify(tx, p.id)?.outcome, result.verdict) : result.verdict, now);
+    intake.dequeueReverify(tx, p.id);
+  });
+  const after = store.project().props.get(p.id)!;
+  console.log(`核验 [${short(p.id)}] ${result.verdict} @${head.slice(0, 7)}${!p.confirmed && !after.confirmed && result.verdict === "verified" ? "，不自动转正" : ""}`);
+  if (appends.length > 0) kickAfterWrite(store);
 }
 
 function openReadOnlySnapshot(root: string, prefix = "ab-synth-ro-"): { store: Store; cleanup: () => void } {
@@ -2032,6 +2065,14 @@ function kickAfterWrite(store: Store): void {
   });
 }
 
+/** ab verify --changed 真入队后调：核验请求计数加 1 再拉 drain。只写 verify_queue 不写 events，所以不借写入标记。 */
+function kickAfterVerifyEnqueue(store: Store): void {
+  tryWake(() => {
+    requestVerifyWork(store);
+    kickWork(store.workDb, new Date(), () => spawnWork(["--drain"]));
+  });
+}
+
 /**
  * 持过工作租约的命令（回填、核验、ab work、purge、restore……）释放租约后调：
  * 它们持租约期间手工写入的唤醒被 kickWork 当成"持有者会再查"而放过，这里补查一次。
@@ -2252,7 +2293,7 @@ async function cmdWork(argv: string[]): Promise<void> {
         Object.values(r.theme).some(Boolean) ? `主题归属: 判过 ${r.theme.judged} 条，新建主题 ${r.theme.created} 个，加入 ${r.theme.joined} 次，退出 ${r.theme.left} 次，出错 ${r.theme.errors}` : "",
         Object.values(r.knowledge).some(Boolean) ? `知识版本: 新版 ${r.knowledge.derived} 个主题，只核对 ${r.knowledge.checked} 个，校验没过 ${r.knowledge.rejected} 个` : "",
         r.drain ? `排空: ${r.drain.rounds} 轮，${{ empty: "没有待判了", capped: "撞上墙钟上限，标记留着等下次", errors: "判定出错，标记留着等下次" }[r.drain.outcome]}` : "",
-        values.sweep ? `代码核验: 转正 ${r.verify.verified}，与代码不符 ${r.verify.contradicted}，代码无法核验 ${r.verify.not_verifiable}，证据不足 ${r.verify.inconclusive}，出错 ${r.verify.errors}` : "",
+        (values.sweep || Object.values(r.verify).some(Boolean)) ? `代码核验: 转正 ${r.verify.verified}，与代码不符 ${r.verify.contradicted}，代码无法核验 ${r.verify.not_verifiable}，证据不足 ${r.verify.inconclusive}，出错 ${r.verify.errors}` : "",
         r.lifecycle
           ? `生命周期: 印证转正 ${r.lifecycle.promotedCorroboration.length}，采纳转正 ${r.lifecycle.promotedAdoption.length}，核验入温层 ${r.lifecycle.warmTieredCode.length}，衰减转按需 ${r.lifecycle.demotedToOnDemand.length}，超14天草稿归档 ${r.lifecycle.archivedDrafts.length}`
           : "",

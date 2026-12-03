@@ -338,7 +338,17 @@ function collectDerives(layer: Row[], sessionId: string, propSet: ReadonlySet<st
     b.sessions.includes(sessionId) || (b.points ?? []).some((p) => p.cites.some((c) => propSet.has(c))) || Object.keys(b.basis).some((id) => propSet.has(id));
   const derived = new Map<string, DeriveBody>();
   for (const d of derives) if (d.body.scrubbed !== true && hit(d.body)) derived.set(d.row.id, d.body);
-  for (const d of derives) if (d.body.scrubbed !== true && d.body.of !== undefined && derived.has(d.body.of)) derived.set(d.row.id, d.body);
+  // 核对事件（of）和钉回事件（pinned）都从被抹版本派生：取不动点，钉回版再被核对、核对过的版本再被钉回也跟着抹
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const d of derives) {
+      if (d.body.scrubbed === true || derived.has(d.row.id)) continue;
+      if ((d.body.of !== undefined && derived.has(d.body.of)) || (d.body.pinned !== undefined && derived.has(d.body.pinned))) {
+        derived.set(d.row.id, d.body);
+        grew = true;
+      }
+    }
+  }
   return [...derived].map(([id, b]): { id: string; body: string } => {
     themes.add(b.theme);
     const body: DeriveBody = { theme: b.theme, mode: b.mode, points: b.points === null ? null : [], basis: {}, groups: [], sessions: [], check: { ok: true, missing: [] }, scrubbed: true };

@@ -15,6 +15,10 @@ import { relateInput, type MemberBody, type PropKind, type RememberBody, type Sc
 import { knowledgeTodo, pinPreviousKnowledge, publishKnowledge } from "./knowledge.ts";
 import { knowledgeUpdates } from "./knowledge-read.ts";
 import { brief } from "./brief.ts";
+import { themesOfScenes } from "./knowledge-read.ts";
+import { purge } from "./admin.ts";
+import { logInjections, parseAbUsed, scanSession, setCite } from "./telemetry.ts";
+import { runLifecyclePass } from "./lifecycle.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-kread-")));
 const repos = join(dir, "pm/repos");
@@ -67,10 +71,12 @@ test("brief：合格要点以知识行出现，引用它的条目不再单独重
   k.publishAll();
   for (const worker of [false, true]) {
     const out = brief(store, alpha, undefined, worker);
-    assert.match(out, /- \[th000001\] 坑甲 重试要幂等（条件：仅生产环境）/, `worker=${worker}`);
-    assert.match(out, /- \[th000001\] 坑乙 超时要写日志/);
-    assert.equal(out.includes(`[${a.slice(0, 8)}]`), false, "已经以要点出现的条目不再单独出现");
-    assert.equal(out.includes(`[${b.slice(0, 8)}]`), false);
+    assert.match(out, /- \[[0-9a-f]{8}\] 坑甲 重试要幂等（条件：仅生产环境）/, `worker=${worker}`);
+    assert.match(out, /- \[[0-9a-f]{8}\] 坑乙 超时要写日志/);
+    assert.equal(out.split("坑甲 重试要幂等").length - 1, 1, "已经以要点出现的条目不再单独重复出现");
+    assert.equal(out.split("坑乙 超时要写日志").length - 1, 1);
+    assert.ok(out.includes(`- [${a.slice(0, 8)}] 坑甲`), "行头是条目短 ID，采纳记录对得上");
+    assert.match(out, /（主题 th000001）/, "行尾保留主题下钻");
     assert.doesNotMatch(out, /坑丙|按需的长尾坑/, "按需条目经主题回流为 0");
   }
   assert.match(brief(store, alpha, undefined, true), /子代理规则 写完跑测试/);
@@ -85,14 +91,14 @@ test("brief：改按需标签立即再读，结果随之变化（要点退回合
   k.theme("th000001", "重试与超时", a, b);
   k.publishAll();
   const before = brief(store, alpha, undefined, false);
-  assert.match(before, /- \[th000001\] 坑乙 超时要写日志/);
+  assert.match(before, /- \[[0-9a-f]{8}\] 坑乙 超时要写日志/);
   store.lifecycle("tag", b, null, { on_demand: true }); // 主题这时是脏的，还没重算
   assert.equal(store.project().themes.get("th000001")!.dirty, true);
   const after = brief(store, alpha, undefined, false);
   assert.doesNotMatch(after, /坑乙/, "按需条目立刻退出，不用等主题重算");
-  assert.match(after, /- \[th000001\] 坑甲 重试要幂等/, "合格要点照常用上一版");
+  assert.match(after, /- \[[0-9a-f]{8}\] 坑甲 重试要幂等/, "合格要点照常用上一版");
   store.lifecycle("tag", b, null, { on_demand: false });
-  assert.match(brief(store, alpha, undefined, false), /- \[th000001\] 坑乙 超时要写日志/, "改回来立刻恢复");
+  assert.match(brief(store, alpha, undefined, false), /- \[[0-9a-f]{8}\] 坑乙 超时要写日志/, "改回来立刻恢复");
   store.close();
 });
 
@@ -110,7 +116,7 @@ test("brief：要点混了合格与不合格依据（重复组里一条按需）
   const out = brief(store, alpha, undefined, false);
   assert.match(out, new RegExp(`- \\[${a.slice(0, 8)}\\] 坑甲`), "合格的 a 交原文");
   assert.doesNotMatch(out, /坑乙/, "不合格的 b 不出现");
-  assert.match(out, /- \[th000001\] 坑丙 另一件事/, "全合格的要点仍是知识行");
+  assert.match(out, /- \[[0-9a-f]{8}\] 坑丙 另一件事/, "全合格的要点仍是知识行");
   store.close();
 });
 
@@ -125,8 +131,8 @@ test("brief --scene code：只出场景含 code 或全阶段的要点", () => {
   k.theme("th000003", "通用", all);
   k.publishAll();
   const out = brief(store, alpha, undefined, false, [], ["code"]);
-  assert.match(out, /- \[th000001\] 坑甲 开发要点/);
-  assert.match(out, /- \[th000003\] 坑丙 全阶段要点/);
+  assert.match(out, /- \[[0-9a-f]{8}\] 坑甲 开发要点/);
+  assert.match(out, /- \[[0-9a-f]{8}\] 坑丙 全阶段要点/);
   assert.doesNotMatch(out, /坑乙|th000002/);
   const plain = brief(store, alpha, undefined, false);
   assert.doesNotMatch(plain, /th000001|th000002|坑甲|坑乙/, "不给场景时带场景的要点不出现");
@@ -195,7 +201,7 @@ test("回退：钉回上一版，brief 用上一版；成员或内容变化后�
   let t = store.project().themes.get("th000001")!;
   assert.deepEqual([t.knowledge!.points.length, t.knowledge!.pinned, t.dirty], [2, true, false], "钉回后不脏，用上一版");
   const out = brief(store, alpha, undefined, false);
-  assert.match(out, /- \[th000001\] 坑甲 一/);
+  assert.match(out, /- \[[0-9a-f]{8}\] 坑甲 一/);
   assert.match(out, new RegExp(`- \\[${c.slice(0, 8)}\\] 坑丙 三`), "没被上一版覆盖的新成员照常以原文出现");
   assert.equal(knowledgeTodo(store.project()).length, 0, "不会被后台马上重算掉");
   // 依据下次变化：成员 fp 变了，主题标脏，后台重算出包含新成员的新版
@@ -335,4 +341,222 @@ test("ab knowledge revert：钉回上一版，ab get 标明；ab inbox 的知识
   const st = c.open();
   assert.equal(st.project().themes.get("th000001")!.dirty, false);
   st.close();
+});
+
+
+// ---------- 单 52：审查 51（单 41 读路径）的复现 ----------
+
+const asOf = (store: Store, id: string) => store.project().props.get(id)!;
+const alphaLines = (out: string) => out.split("\n");
+
+test("exp1 红线与单场景规则不被普通要点挤掉：9 个泛化要点 + 红线规则，--worker --scene review 首条仍是红线，放不下的只计一次", () => {
+  const store = new Store(":memory:", ":memory:");
+  const k = mk(store);
+  const red = k.put("红线 不准删生产库", { kind: "rule", global: true, forWorkers: true, scenes: ["review"] });
+  store.lifecycle("tag", red, null, { redline: true });
+  const generic = Array.from({ length: 9 }, (_, i) => k.put(`泛化规则 ${i} 要写测试`, { kind: "rule", global: true, forWorkers: true, scenes: ["review"] }));
+  k.theme("th000001", "泛化规则", ...generic);
+  k.publishAll();
+  const out = brief(store, alpha, "alpha", true, [], ["review"]);
+  const rows = alphaLines(out).filter((l) => l.startsWith("- ["));
+  assert.match(rows[0], /红线 不准删生产库/, "场景段首条是红线规则");
+  assert.equal(rows.length, 8, "条数上限 8 不变");
+  assert.match(out, /场景还有 2 条放不下/, "10 个候选放 8 个，只计一次 hidden");
+  store.close();
+});
+
+test("exp1 带长条件的要点超预算放不下：只计一次 hidden，不退回原文二次出现", () => {
+  const store = new Store(":memory:", ":memory:");
+  const k = mk(store);
+  const a = k.put("坑甲 短", { trigger: "x".repeat(2500) });
+  const b = k.put("坑乙 短");
+  k.theme("th000001", "两条", a, b);
+  k.publishAll();
+  const out = brief(store, alpha, undefined, false);
+  assert.equal(out.split("坑甲 短").length - 1 <= 1, true, "同一条不重复出现");
+  store.close();
+});
+
+test("exp2 采纳闭环：要点行头是条目短 ID，答复末尾按规范写短 ID 后 cited 增加，后台生命周期不再因 0 采纳把它降成按需", () => {
+  const store = new Store(":memory:", ":memory:");
+  const k = mk(store);
+  const a = k.put("坑甲 重试要幂等", { confirmed: false });
+  const b = k.put("坑乙 超时要写日志", { confirmed: false });
+  for (const id of [a, b]) store.commit([{ kind: "confirm", project_id: asOf(store, id).project_id, session_id: null, target_id: id, body: { by: "corroboration", sessions: ["x", "y"] } }], () => {});
+  k.theme("th000001", "重试与超时", a, b);
+  k.publishAll();
+  setCite(store.workDb, true);
+  const used: string[] = [];
+  const out = brief(store, alpha, undefined, false, used);
+  assert.ok(out.includes(`- [${a.slice(0, 8)}] 坑甲`), "行头是条目短 ID");
+  assert.deepEqual(new Set(used), new Set([a, b]), "写进 inject_log 的两条都在输出里能找到");
+  for (const id of used) assert.ok(out.includes(`[${id.slice(0, 8)}]`));
+  const ctx = { host: "claude" as const, session_id: "s0", transcript: null, project_id: asOf(store, a).project_id };
+  const now = new Date();
+  const t = (min: number) => new Date(now.getTime() - min * 60_000).toISOString();
+  for (let i = 0; i < 30; i++) logInjections(store.workDb, { ...ctx, session_id: `s${i}` }, "brief", used, new Date(now.getTime() - 3_600_000));
+  const turns = [
+    { anchor: "u0", role: "user" as const, text: "开工", ts: t(90) },
+    { anchor: "t0", role: "assistant" as const, final: true, text: `好\n记忆：重试要幂等 (${a.slice(0, 8)})`, ts: t(10) },
+  ];
+  const r = scanSession(store.workDb, "claude", "s0", turns, (id) => store.project().props.get(id)?.text ?? null, "m", now);
+  assert.ok(r.cited >= 1, `答复里写的短 ID 能匹配回注入记录：${JSON.stringify(r)}`);
+  assert.equal(parseAbUsed(`记忆：重试要幂等 (${a.slice(0, 8)})`)![0].id, a.slice(0, 8));
+  runLifecyclePass(store, { now });
+  assert.equal(asOf(store, a).on_demand, false, "被采纳的条目不降成按需");
+  store.close();
+});
+
+test("exp3 清除留下的空骨架不是上一版：钉回取更早的有效版本，0 要点版不进 inbox 更新", () => {
+  const store = new Store(":memory:", ":memory:");
+  const k = mk(store);
+  const a = k.put("坑甲 一");
+  const b = k.put("坑乙 二");
+  k.theme("th000001", "两条", a, b);
+  k.publishAll();
+  const v1 = store.project().themes.get("th000001")!.knowledge!;
+  const c = k.put("坑丙 三");
+  k.join_(c, "th000001");
+  // 清除留下的空骨架（points 为 []、scrubbed）夹在两版之间
+  store.commit([{ kind: "derive", project_id: asOf(store, a).project_id, session_id: null, target_id: null, body: { theme: "th000001", mode: "verbatim", points: [], basis: {}, groups: [], sessions: [], check: { ok: true, missing: [] }, scrubbed: true } }], () => {});
+  const now = new Date();
+  assert.equal(knowledgeUpdates(store.project(), now, () => true).length, 0, "0 要点的空骨架不当知识更新推送");
+  k.publishAll();
+  const theme = store.project().themes.get("th000001")!;
+  assert.equal(theme.knowledge!.points.length, 3);
+  assert.equal(theme.previous!.event_id, v1.event_id, "上一版跳过空骨架");
+  assert.throws(() => { for (const id of [a, b]) store.lifecycle("archive", id, null); pinPreviousKnowledge(store, "th000001"); }, /不是成员|空版本|不能钉回/);
+  store.close();
+});
+
+test("exp3 成员还在、上一版是 0 要点时拒绝钉回", () => {
+  const store = new Store(":memory:", ":memory:");
+  const k = mk(store);
+  const a = k.put("坑甲 一");
+  k.theme("th000001", "一条", a);
+  k.publishAll();
+  assert.equal(store.project().themes.get("th000001")!.previous, null, "只有一版，没有可回退的");
+  assert.throws(() => pinPreviousKnowledge(store, "th000001"), /没有可回退/);
+  store.close();
+});
+
+const derivesOf = (store: Store) =>
+  (store.workDb.prepare("SELECT body FROM events WHERE kind='derive' ORDER BY seq").all() as { body: string }[]).map((r) => JSON.parse(r.body) as { points: { cites: string[] }[] | null; sessions: string[]; scrubbed?: true; pinned?: string });
+
+/** 一条只来自会话 session 的关系判定（refines）：条目本身不依赖它，只有知识版本的依赖会话里会有它。 */
+function refinesBy(store: Store, pid: string, from: string, to: string, session: string, outcome = "refines"): void {
+  const p = store.project().props.get(from)!;
+  store.commit([{ kind: "relate", project_id: pid, session_id: session, target_id: from, body: { outcome, target: to, reason: "夹具", model: "fixture", input: relateInput(p) } }], () => {});
+}
+
+function sessionStore() {
+  const d = realpathSync(mkdtempSync(join(dir, "ps-")));
+  const store = new Store(join(d, "store.db"), join(d, "index.db"));
+  const pid = store.ensureProject("alpha");
+  const put = (text: string, session: string): string => store.remember(pid, session, false, { kind: "pitfall", text, confirmed: true, origin: "manual", basis: "user_directive", evidence: [], source: { ...source, session_id: session } });
+  const k = mk(store);
+  return { d, store, put, k, pid };
+}
+
+test("exp4 钉回版带旧版的会话：清除旧会话后钉回版同样被抹，主题标脏重算，不残留旧会话的要点", () => {
+  const { d, store, put, k, pid } = sessionStore();
+  const e1 = put("坑甲 来自会话 B", "sess-B");
+  const e2 = put("坑乙 来自会话 C", "sess-C");
+  refinesBy(store, pid, e1, e2, "sess-A"); // 只有关系判定来自会话 A：清除 A 时条目留着，但依赖 A 的知识版本必须抹
+  k.theme("th000001", "两条", e1, e2);
+  k.publishAll();
+  const v1 = store.project().themes.get("th000001")!.knowledge!;
+  // V2：另一版要点（依赖会话里没有 A），之后钉回 V1
+  const v1body = JSON.parse((store.workDb.prepare("SELECT body FROM events WHERE id=?").get(v1.event_id) as { body: string }).body);
+  store.commit([{ kind: "derive", project_id: pid, session_id: null, target_id: null, body: { ...v1body, points: v1body.points.slice(0, 1), sessions: ["sess-B"] } }], () => {});
+  refinesBy(store, pid, e1, e2, "sess-D", "conflicts"); // 另一会话改判：当前依赖里不再有 A
+  const pin = pinPreviousKnowledge(store, "th000001");
+  assert.equal(pin.points, 2);
+  const v3 = store.project().themes.get("th000001")!.knowledge!;
+  assert.equal(v3.pinned, true);
+  const v3body = JSON.parse((store.workDb.prepare("SELECT body FROM events WHERE id=?").get(v3.event_id) as { body: string }).body);
+  assert.ok(v3body.sessions.includes("sess-A"), "钉回事件的会话取当前与旧版并集");
+  assert.ok(v3body.sessions.includes("sess-B") && v3body.sessions.includes("sess-C"));
+  purge(store, d, "sess-A", { dropBackups: false });
+  assert.deepEqual(derivesOf(store).filter((b) => b.scrubbed !== true && (b.points ?? []).length >= 2), [], "V1 和照搬它要点的钉回版 V3 都依赖会话 A，都要抹");
+  assert.ok(derivesOf(store).some((b) => (b.points ?? []).length === 1), "V2 不依赖 A，保留");
+  assert.ok(store.project().themes.get("th000001")!.dirty || store.project().themes.get("th000001")!.knowledge!.points.length === 1);
+  store.close();
+});
+
+test("exp4 旧库里已有的钉回版（会话只有当前的）清除时按 pinned 链闭包一起抹", () => {
+  const { d, store, put, k, pid } = sessionStore();
+  const e1 = put("坑甲 来自会话 B", "sess-B");
+  const e2 = put("坑乙 来自会话 C", "sess-C");
+  refinesBy(store, pid, e1, e2, "sess-A");
+  k.theme("th000001", "两条", e1, e2);
+  k.publishAll();
+  const v1 = store.project().themes.get("th000001")!.knowledge!;
+  const v1body = JSON.parse((store.workDb.prepare("SELECT body FROM events WHERE id=?").get(v1.event_id) as { body: string }).body);
+  assert.ok(v1body.sessions.includes("sess-A"), "夹具：V1 依赖会话 A");
+  store.commit([{ kind: "derive", project_id: pid, session_id: null, target_id: null, body: { ...v1body, points: v1body.points.slice(0, 1), sessions: ["sess-B"] } }], () => {});
+  // 单 41 写下的旧形态：钉回事件只带当前会话
+  store.commit([{ kind: "derive", project_id: pid, session_id: null, target_id: null, body: { ...v1body, sessions: ["sess-B"], pinned: v1.event_id } }], () => {});
+  purge(store, d, "sess-A", { dropBackups: false });
+  const left = derivesOf(store);
+  assert.equal(left.length, 3);
+  assert.equal(left.filter((b) => b.scrubbed === true).length, 2, "V1 和只带当前会话的旧形态钉回版 V3 都被抹成空骨架");
+  assert.ok(left.every((b) => b.pinned === undefined || b.scrubbed !== true), "被抹的版本不再带钉回标记");
+  assert.equal(left.filter((b) => (b.points ?? []).length > 0).length, 1, "只剩不依赖 A 的 V2");
+  store.close();
+});
+
+test("exp5 search --scene：全局主题不把别的项目的要点带进来；成员归档后重算前也不列已失效要点", () => {
+  const store = new Store(":memory:", ":memory:");
+  const k = mk(store);
+  const g1 = k.put("全局规则 一", { kind: "rule", global: true, scenes: ["review"] });
+  const g2 = k.put("全局规则 二", { kind: "rule", global: true });
+  const betaPid = store.ensureProject("beta");
+  const other = store.remember(betaPid, null, false, { kind: "pitfall", text: "beta 的坑 review 用", scenes: ["review"], confirmed: true, origin: "manual", basis: "user_directive", evidence: [], source });
+  k.theme("th000001", "混合主题", g1, g2, other);
+  k.publishAll();
+  const alphaOnly = (id: string | null) => id === null || id === k.pid;
+  const hit = themesOfScenes(store.project(), ["review"], alphaOnly);
+  assert.deepEqual(hit.map((x) => [x.theme.id, x.points]), [["th000001", 1]], "只数范围内的全局要点，beta 的要点不算");
+  store.lifecycle("archive", g1, null);
+  assert.equal(themesOfScenes(store.project(), ["review"], alphaOnly).length, 0, "引用的条目归档后，标脏未重算也不列");
+  store.close();
+});
+
+test("exp5 撤销生成上一版的批量运行后，钉回它的版本跟着失效", () => {
+  const store = new Store(":memory:", ":memory:");
+  const k = mk(store);
+  const a = k.put("坑甲 一");
+  const b = k.put("坑乙 二");
+  k.theme("th000001", "两条", a, b);
+  const RUN = "knowledge-20261203120000-aa01";
+  publishKnowledge(store, "th000001", { fence: () => {}, run: RUN });
+  const v1 = store.project().themes.get("th000001")!.knowledge!;
+  const v1body = JSON.parse((store.workDb.prepare("SELECT body FROM events WHERE id=?").get(v1.event_id) as { body: string }).body);
+  const { run: _run, ...noRun } = v1body;
+  store.commit([{ kind: "derive", project_id: k.pid, session_id: null, target_id: null, body: { ...noRun, points: noRun.points.slice(0, 1) } }], () => {});
+  pinPreviousKnowledge(store, "th000001");
+  assert.equal(store.project().themes.get("th000001")!.knowledge!.pinned, true);
+  store.commit([{ kind: "revert", project_id: null, session_id: null, target_id: null, body: { run: RUN, reason: "夹具" } }], () => {});
+  const t = store.project().themes.get("th000001")!;
+  assert.equal(t.knowledge!.pinned, false, "指向被撤销版本的钉回事件不再生效");
+  store.close();
+});
+
+test("次要 1 跨段的要点归到更窄的段：全局规则与项目坑合成的要点不出现在“全局规则（子代理也要看）”下", () => {
+  const store = new Store(":memory:", ":memory:");
+  const k = mk(store);
+  const g = k.put("本地测试别用 pkill", { kind: "rule", global: true, forWorkers: true });
+  const p = k.put("项目坑 本地测试别用 pkill（仅本项目）");
+  k.theme("th000001", "pkill", g, p);
+  k.duplicate(p, g);
+  k.publishAll();
+  const out = brief(store, alpha, "alpha", true);
+  const lines = out.split("\n");
+  const proj = lines.findIndex((l) => l.startsWith("alpha 的坑与规则"));
+  const glob = lines.findIndex((l) => l.startsWith("全局规则（子代理也要看）"));
+  const at = lines.findIndex((l) => l.includes("（主题 th000001）"));
+  if (at >= 0) assert.ok(proj >= 0 && at > proj, "要点在项目段里");
+  assert.ok(glob < 0 || at < 0 || at > glob);
+  store.close();
 });

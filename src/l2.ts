@@ -354,7 +354,7 @@ export interface Theme {
   member_sessions: string[];
   knowledge: ThemeKnowledge | null;
   /** 上一版：当前版之前最近一个要点不同的版本（ab knowledge revert 钉回它；inbox 的增删要点数跟它比）。没有为 null。 */
-  previous: { event_id: string; seq: number; ts: string; points: KnowledgePoint[] } | null;
+  previous: { event_id: string; seq: number; ts: string; points: KnowledgePoint[]; sessions: string[] } | null;
   /** 没有知识（有成员时）、成员集合或任一成员 fp 和依据快照不同、重复分组变了；成员全空时只有残留的非空知识才算。 */
   dirty: boolean;
 }
@@ -744,17 +744,25 @@ export function duplicatePairs(memberIds: readonly string[], relations: readonly
  */
 interface DeriveRow { id: string; seq: number; ts: string; body: DeriveBody }
 
-function knowledgeOf(events: DeriveRow[]): { knowledge: ThemeKnowledge; previous: Theme["previous"] } | null {
+function knowledgeOf(all: DeriveRow[]): { knowledge: ThemeKnowledge; previous: Theme["previous"] } | null {
+  // 有效事件：钉回事件指向的源版本已被撤销（不在前面的有效事件里）就跳过它，和核对事件的 of 对称
+  const ids = new Set<string>();
+  const events = all.filter((e) => {
+    if (e.body.pinned !== undefined && !ids.has(e.body.pinned)) return false;
+    ids.add(e.id);
+    return true;
+  });
   const versions = events.filter((e) => e.body.points !== null);
   const version = versions[versions.length - 1];
   if (!version) return null;
   const check = [...events].reverse().find((e) => e.seq > version.seq && e.body.points === null && e.body.of === version.id);
   const current = check ?? version;
   const now = JSON.stringify(version.body.points);
-  const before = [...versions.slice(0, -1)].reverse().find((e) => JSON.stringify(e.body.points) !== now);
+  // 上一版不取清除留下的空骨架和 0 要点版：钉回它们会把有成员的主题钉成 0 要点
+  const before = [...versions.slice(0, -1)].reverse().find((e) => e.body.scrubbed !== true && e.body.points!.length > 0 && JSON.stringify(e.body.points) !== now);
   return {
     knowledge: { event_id: version.id, seq: version.seq, ts: version.ts, pinned: version.body.pinned !== undefined, points: version.body.points!, basis: current.body.basis, groups: current.body.groups },
-    previous: before ? { event_id: before.id, seq: before.seq, ts: before.ts, points: before.body.points! } : null,
+    previous: before ? { event_id: before.id, seq: before.seq, ts: before.ts, points: before.body.points!, sessions: before.body.sessions } : null,
   };
 }
 

@@ -7,6 +7,7 @@
  * - 常驻 → 按需 衰减降级：cite 开启时，按零采纳窗口将机器确认的条目标为按需。
  * - 草稿超期归档：未确认抽取草稿满 14 天，从未交付或采纳，且没有独立印证或代码证据。
  */
+import type { DatabaseSync } from "node:sqlite";
 import { ownClock } from "./expiry.ts";
 import type { ArchiveBody, ConfirmBody, Proposition, TagBody } from "./l2.ts";
 import { KIND_LABEL, short } from "./present.ts";
@@ -135,7 +136,8 @@ export function countActiveRedlines(props: Iterable<Proposition>): number {
   return n;
 }
 
-export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: boolean } = {}): LifecycleReport {
+/** fence：写事务里验租（同 publishKnowledge），被接管的旧进程抛错、整笔回滚，不写 archive / confirm / tag。 */
+export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: boolean; fence?: (tx: DatabaseSync) => void } = {}): LifecycleReport {
   const now = opts.now ?? new Date();
   const dryRun = opts.dryRun === true;
   const proj = store.project();
@@ -271,7 +273,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
   }
 
   if (!dryRun && appends.length > 0) {
-    store.commit(appends, () => {});
+    store.commit(appends, (tx) => opts.fence?.(tx));
   }
   return report;
 }

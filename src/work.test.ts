@@ -1337,12 +1337,14 @@ test("ab-3 跨仓锚点：全局条与外部项目条可入队并按锚点所在
   // verifyQueuedForProject 消费 alpha 跨仓入队（即使条目不属于 alpha）
   const chat = verifierChat({ verdict: "verified", evidence: [{ path: "store.ts", line_start: 1, line_end: 1, quote: "VEC_MIN_SIM = 0.45" }] });
   const { verifyQueuedForProject } = await import("./work.ts");
+  const holder1 = intake.acquireLease(e.store.workDb, new Date())!; // 核验每条后验租：要持真实租约
   const res = await verifyQueuedForProject(
     { store: e.store, chat: { chat, model: "fake-verify" }, now: () => new Date() },
     { name: "alpha", path: e.repo, trunk: "HEAD" },
     head,
-    "holder-1",
+    holder1,
   );
+  intake.releaseLease(e.store.workDb, holder1);
   assert.equal(res.verified, 2);
   assert.equal(intake.queuedReverify(e.store.workDb).size, 0);
   assert.equal(e.store.project().props.get(crossProj)!.confirmed, false, "决定不自动转正");
