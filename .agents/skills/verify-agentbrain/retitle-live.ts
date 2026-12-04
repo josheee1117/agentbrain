@@ -2,7 +2,9 @@
  * ab knowledge --retitle 的真实端到端（单 63）：正式库只读复制一份到临时目录，写 knowledge.json（真标题模型，经 Magpie 网关），然后
  *   1 retitle --limit N → 2 search / brief / get 看新标题 → 3 ab revert <run> 后 N 个主题标题全部回到原来
  *   → 4 再跑 retitle 到同一批 → 5 归档 5 个主题的各一个成员，ab work --drain，量"提交到新版可读"的耗时（plan §3.5：P95 ≤ 10 分钟）
- *   → 6 ab status 新行 → 7 全量 944 主题的调用数和 token 估算。
+ *   → 6 清除（单 65）：清掉一个被改过标题的主题的成员会话（库函数 purge，CLI 要人在终端确认），ab get 和运行报告都不能留下它的新标题
+ *   → 7 ab status 新行 → 8 全量 944 主题的调用数和 token 估算。
+ * 单 65 的检查点：失败/丢弃时退出码非 0（1）；撤销后要点还在（2）；ab inbox 的知识更新不因纯改标题变化（3）；清除后 ab get 和运行报告无残留（4、5）。
  * 用法：node --experimental-strip-types .agents/skills/verify-agentbrain/retitle-live.ts --evidence <目录> [--source ~/.agentbrain] [--limit 20] [--drain-themes 5]
  * 退出码：0 通过；1 失败；75 blocked（网关不通或钥匙串没有密钥，不降级成假模型）。不碰 ~/.agentbrain（只读复制）。
  */
@@ -15,6 +17,7 @@ import { parseArgs } from "node:util";
 import assert from "node:assert/strict";
 
 import { Store } from "../../../src/store.ts";
+import { purge } from "../../../src/admin.ts";
 
 const { values } = parseArgs({ options: { evidence: { type: "string" }, source: { type: "string" }, limit: { type: "string", default: "20" }, "drain-themes": { type: "string", default: "5" }, "drain-timeout-min": { type: "string", default: "30" } } });
 const EV = resolve(values.evidence ?? join(tmpdir(), "retitle-live-evidence"));
@@ -75,9 +78,21 @@ const note = (s: string): void => { notes.push(s); console.log(s); };
 // ---- 1 retitle --limit N
 const themesBefore = withStore((s) => [...s.project().themes.values()].filter((t) => t.members.length && t.knowledge && t.knowledge.points.length).length);
 note(`副本里有知识的主题 ${themesBefore} 个`);
+/** ab inbox 的知识更新：不看标题（标题本来会变），看每个主题的新旧要点数；纯改标题不能让它变。 */
+const inboxUpdates = (log: string): string => {
+  const r = ab(["inbox", "--all", "--json"], log);
+  assert.equal(r.code, 0, `ab inbox 退出码 ${r.code}: ${r.err}`);
+  const updates = ((JSON.parse(r.out) as { knowledge_updates?: { theme: string; points: number; added: number; removed: number; created: boolean; pinned: boolean }[] }).knowledge_updates ?? []);
+  return JSON.stringify(updates.map((u) => [u.theme, u.points, u.added, u.removed, u.created, u.pinned]));
+};
+const inboxBefore = inboxUpdates("1-inbox-before");
 const first = ab(["knowledge", "--retitle", "--limit", String(LIMIT), "--json"], "1-retitle");
-assert.equal(first.code, 0, `retitle 退出码 ${first.code}: ${first.err}`);
-const report1 = JSON.parse(first.out) as { run: string; changed: number; same: number; failed: number; calls: number; tokens: number; wallMs: number; selected: number; concurrency: number };
+const report1 = JSON.parse(first.out) as { run: string; changed: number; same: number; failed: number; stale: number; calls: number; tokens: number; wallMs: number; selected: number; concurrency: number };
+// 检查点 1：有模型失败或丢弃的主题时退出码非 0，全成功时为 0（真模型偶发失败不算验证失败，但退出码必须和报告对得上）
+assert.equal(first.code, report1.failed > 0 || report1.stale > 0 ? 1 : 0, `retitle 退出码 ${first.code} 和报告（失败 ${report1.failed}、丢弃 ${report1.stale}）对不上: ${first.err}`);
+// 检查点 3：纯改标题不让 ab inbox 的知识更新变化（不刷屏、不把已有知识报成新建）
+assert.equal(inboxUpdates("1-inbox-after"), inboxBefore, "改标题之后 ab inbox 的知识更新变了");
+note(`ab inbox 知识更新在改 ${report1.changed} 个标题前后一致（1-inbox-before/after.txt）`);
 const readReport = (run: string): string => readFileSync(join(HOME_COPY, "runs", `${run}.json`), "utf8");
 const logged1 = JSON.parse(readReport(report1.run)) as { themes: { theme: string; old: string; title: string | null; outcome: string }[] };
 const changed1 = logged1.themes.filter((t) => t.outcome === "changed");
@@ -119,14 +134,17 @@ const rev = ab(["revert", report1.run], "3-revert");
 assert.equal(rev.code, 0, rev.err);
 const afterRevert = titlesOf(batch);
 const mismatched = batch.filter((id) => afterRevert[id] !== originals[id]);
+// 检查点 2：撤销只改标题的运行，要点还在（标题事件不复制也不带走要点）
+const pointsAfterRevert = withStore((s) => batch.filter((id) => (s.project().themes.get(id)!.knowledge?.points.length ?? 0) === 0));
+assert.deepEqual(pointsAfterRevert, [], `撤销改标题的运行后 ${pointsAfterRevert.length} 个主题没有了知识要点`);
 writeFileSync(join(EV, "3-revert-compare.json"), JSON.stringify(batch.map((id) => ({ theme: id, original: originals[id], afterRevert: afterRevert[id], same: afterRevert[id] === originals[id] })), null, 2));
 assert.deepEqual(mismatched, [], `撤销后 ${mismatched.length} 个主题标题没回到原来`);
 note(`ab revert ${report1.run} 后 ${batch.length} 个主题标题全部回到原来（3-revert-compare.json）`);
 
 // ---- 4 再跑到同一批
 const second = ab(["knowledge", "--retitle", "--limit", String(LIMIT), "--json"], "4-retitle-again");
-assert.equal(second.code, 0, second.err);
-const report2 = JSON.parse(second.out) as { run: string; changed: number; failed: number; wallMs: number; calls: number; tokens: number };
+const report2 = JSON.parse(second.out) as { run: string; changed: number; failed: number; stale: number; wallMs: number; calls: number; tokens: number };
+assert.equal(second.code, report2.failed > 0 || report2.stale > 0 ? 1 : 0, `再跑的退出码 ${second.code} 和报告对不上: ${second.err}`);
 const logged2 = JSON.parse(readReport(report2.run)) as { themes: { theme: string; old: string; outcome: string }[] };
 const sameBatch = logged2.themes.map((t) => t.theme).filter((id) => batch.includes(id)).length;
 note(`再跑 ${report2.run}：新标题 ${report2.changed}，失败 ${report2.failed}，其中 ${sameBatch}/${logged2.themes.length} 个在上一批里，调用 ${report2.calls}，token ${report2.tokens}，墙钟 ${(report2.wallMs / 1000).toFixed(0)}s`);
@@ -191,13 +209,37 @@ const titledCount = latencies.filter((l) => l.titled).length;
 note(`其中带模型标题的新版 ${titledCount}/${picked.length}（其余是标题模型失败、照常出了原句版）`);
 assert.ok(titledCount >= 1, "至少一个主题带新标题");
 
-// ---- 6 status
+// ---- 6 清除（单 65）：清掉一个改过标题的主题里某个成员的会话，ab get 和运行报告都不能留下新标题
+{
+  const candidate = logged2.themes.find((t) => t.outcome === "changed" && !picked.some((p) => p.theme === t.theme));
+  assert.ok(candidate, "再跑那批里要有一个没被第 5 步动过的改过标题的主题");
+  const info = withStore((s) => {
+    const P = s.project();
+    const th = P.themes.get(candidate.theme)!;
+    const newTitle = th.title;
+    const session = th.members.map((m) => P.props.get(m)!.session_id).find((x): x is string => typeof x === "string") ?? null;
+    return { newTitle, session };
+  });
+  assert.ok(info.session, "这个主题的成员里要有带会话的");
+  const runFile2 = join(HOME_COPY, "runs", `${report2.run}.json`);
+  assert.ok(readFileSync(runFile2, "utf8").includes(info.newTitle), "清除前运行报告里有这个新标题（夹具）");
+  withStore((s) => purge(s, HOME_COPY, info.session!, { dropBackups: true }));
+  const afterGet = ab(["get", candidate.theme], "6-get-after-purge");
+  // 检查点 4：清除后 ab get 不再显示读着被清内容写出来的新标题
+  assert.ok(!afterGet.out.includes(info.newTitle), `清除后 ab get 还显示新标题「${info.newTitle}」`);
+  // 检查点 5：清除后改标题的运行报告里也没有它（old、title、reason 和问题行）
+  const reportAfter = readFileSync(runFile2, "utf8");
+  assert.ok(!reportAfter.includes(info.newTitle), `清除后运行报告 ${report2.run} 里还留着新标题「${info.newTitle}」`);
+  note(`清除会话 ${info.session!.slice(0, 8)} 后：ab get ${candidate.theme} 和运行报告 ${report2.run} 都没有新标题「${info.newTitle}」（6-get-after-purge.txt）`);
+}
+
+// ---- 7 status
 const st = ab(["status"], "6-status");
 const line = st.out.split("\n").find((l) => l.startsWith("知识标题:"));
 assert.ok(line, "ab status 有知识标题行");
 note(`ab status: ${line}`);
 
-// ---- 7 全量估算
+// ---- 8 全量估算
 const perCall = report1.calls ? report1.tokens / report1.calls : 0;
 const perThemeS = report1.wallMs / 1000 / Math.max(1, report1.selected);
 const total = themesBefore;

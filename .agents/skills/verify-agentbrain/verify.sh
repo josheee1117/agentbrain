@@ -120,9 +120,10 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     # knowledge-cli.test.ts 真跑 ab 子进程：relate --backfill → themes --backfill → knowledge --build → ab get 主题 → 改标签后 ab work --drain 只写核对事件 → ab revert
     step knowledge node --test src/knowledge.test.ts src/knowledge-cli.test.ts
     # 单 63：主题标题跟着成员走。retitle.test.ts 覆盖排空里出新版换标题、只写核对不调模型、写前复核丢弃、模型失败照常出原句版、排空截止不发起新调用、
-    # --retitle 写新版/重跑跳过/撤销回原标题/并发与失租、ab knowledge revert 钉回标题（假模型只放在边界）；consolidate.test.ts 固定提示词指纹；
+    # --retitle 写核对形状的标题事件/重跑跳过/撤销回原标题/并发与失租、ab knowledge revert 钉回标题（假模型只放在边界）；
+    # retitle-review.test.ts（单 65）：撤销后要点不残留、钉回标记不丢、收件箱不刷屏、清除后标题和运行报告无残留、失败有据可查退出码非 0、记当日用量；consolidate.test.ts 固定提示词指纹；
     # retitle-cli.test.ts 真跑 ab 子进程（本机假网关）：--retitle → search / get 显示新标题 → status 新行 → ab revert 回到原标题。真模型端到端见 `verify.sh retitle-live`
-    step retitle node --test src/retitle.test.ts src/retitle-cli.test.ts src/consolidate.test.ts
+    step retitle node --test src/retitle.test.ts src/retitle-review.test.ts src/retitle-cli.test.ts src/consolidate.test.ts
     # 单 44（修单 35/36 复审与 B2 向内审查）：多目标题复核结论保留目标、交叉改判降 unsure、备用渠道溯源、回填失租记账、撤销建题运行回到待判、主题回填与知识构建失租仍写报告、
     # 核对事件绑定被核对版本（revert 后不嫁接旧版）、覆盖校验、预演报错不留临时快照（真实 CLI 看 TMPDIR）、knowledge --build 不查钥匙串（真实 CLI + 记录用的 security 桩）
     # B3：清除反查。会话 C 判关系并建主题、知识版本引用 a、b：清除 C 后两端 relate 理由、主题标题、知识原句都抹空，主题标脏后重算；清除 A 后 a 的正文、知识里 a 的原句、runs 报告里 a 的内容都没了；
