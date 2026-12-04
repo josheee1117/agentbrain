@@ -162,9 +162,12 @@ export function agyDiscover(roots: AgyRoot[], now: Date, known: (id: string) => 
   conversations: AgyConversation[];
   conflicts: { id: string; roots: string[] }[];
   problems: { root: string; kind: "no_summaries" | "missing_meta" | "unreadable"; count?: number; summariesUnreadable?: boolean }[];
+  /** 摘要库有这一行但工作区为空（IDE 没开工作区）：合法状态，不是问题，只供 status 计数。 */
+  noWorkspace: { root: string; count: number }[];
 } {
   const all: AgyConversation[] = [];
   const problems: ReturnType<typeof agyDiscover>["problems"] = [];
+  const noWorkspace: ReturnType<typeof agyDiscover>["noWorkspace"] = [];
   const providers = join(homedir(), ".t3/userdata/providers/antigravity");
   try {
     const st = statSync(providers);
@@ -213,20 +216,23 @@ export function agyDiscover(roots: AgyRoot[], now: Date, known: (id: string) => 
     if (!rows && !summariesUnreadable && (logs.length || !unreadable)) problems.push({ root: root.root, kind: logs.length ? "missing_meta" : "no_summaries", count: logs.length });
     const metadata = new Map(rows?.flatMap((row) => typeof row.conversation_id === "string" ? [[row.conversation_id, row] as const] : []) ?? []);
     let missingMeta = 0;
+    let withoutWorkspace = 0;
     for (const log of logs) {
       const row = metadata.get(log.id);
       const cwd = row ? workspaceCwd(row.workspace_uris) : null;
-      if (!cwd) missingMeta++;
+      if (!row) missingMeta++;
+      else if (!cwd) withoutWorkspace++;
       const modified = row ? Date.parse(String(row.last_modified_time)) : NaN;
       all.push({ id: log.id, cwd, parent: typeof row?.parent_conversation_id === "string" && row.parent_conversation_id ? row.parent_conversation_id : null,
         transcript: log.transcript, modifiedAt: Number.isFinite(modified) ? modified : log.mtime, root });
     }
     if (rows && missingMeta) problems.push({ root: root.root, kind: "missing_meta", count: missingMeta });
+    if (withoutWorkspace) noWorkspace.push({ root: root.root, count: withoutWorkspace });
   }
   const byId = new Map<string, string[]>();
   for (const c of all) byId.set(c.id, [...(byId.get(c.id) ?? []), c.root.root]);
   const conflicts = [...byId].flatMap(([id, paths]) => paths.length > 1 ? [{ id, roots: paths }] : []);
   const conflictIds = new Set(conflicts.map((c) => c.id));
   const since = now.getTime() - 7 * 86_400_000;
-  return { conversations: all.filter((c) => !conflictIds.has(c.id) && (known(c.id) || c.modifiedAt >= since)), conflicts, problems };
+  return { conversations: all.filter((c) => !conflictIds.has(c.id) && (known(c.id) || c.modifiedAt >= since)), conflicts, problems, noWorkspace };
 }

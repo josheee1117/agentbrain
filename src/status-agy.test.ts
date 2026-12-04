@@ -91,11 +91,28 @@ test("agy status 空实例、缺元数据、坏库和权限拒绝分别注明，
   const out = statusReport(f.store, f.context);
   assert.match(out, /^agy CLI: 日志 0（可抽 0），已登记 0，只靠 sweep，尚无对话$/m);
   assert.match(out, /^agy IDE: 日志 1（可抽 0），已登记 0，只靠 sweep，缺元数据$/m);
+  assert.doesNotMatch(todo(out), /agy IDE/, "缺元数据用户处理不了，只在明细行里");
   assert.match(out, /^agy T3 60c7502f: 日志 1（可抽 0），已登记 0，只靠 sweep，无法读取$/m);
   assert.match(out, /^agy T3 ac0a3dfd: 日志 无法读取（可抽 0），已登记 0，只靠 sweep，无法读取$/m);
-  assert.match(todo(out), /agy IDE.*缺元数据/);
   assert.match(todo(out), /agy T3 60c7502f.*摘要库无法读取/);
   assert.match(todo(out), /agy T3 ac0a3dfd.*1 份完整日志无法读取/);
+});
+
+test("agy status 无工作区的对话只在明细行计数，不进要处理，也不算可抽", (t) => {
+  const f = fixture(t);
+  for (const id of ["no-ws-1", "no-ws-2", "registered"]) f.log(f.apps[1], id);
+  const db = new DatabaseSync(join(f.apps[1], "conversation_summaries.db"));
+  db.exec("CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, parent_conversation_id TEXT, last_modified_time TEXT)");
+  const insert = db.prepare("INSERT INTO conversation_summaries VALUES(?,?,?,?)");
+  const at = new Date().toISOString();
+  insert.run("no-ws-1", "[]", "", at);
+  insert.run("no-ws-2", "[]", "", at);
+  insert.run("registered", JSON.stringify([pathToFileURL(f.repo).href]), "", at);
+  db.close();
+  const out = statusReport(f.store, f.context);
+  assert.match(out, /^agy IDE: 日志 3（可抽 1），已登记 0，只靠 sweep，无工作区 2$/m);
+  assert.doesNotMatch(todo(out), /无工作区|缺元数据/);
+  assert.match(todo(out), /agy IDE：可抽取主会话 1/);
 });
 
 test("agy status 未安装 CLI、IDE 不显示，共享插件不冒充安装，空实例仍显示尚无对话", (t) => {
@@ -140,8 +157,8 @@ test("agy status 已删 cwd 不崩且排除可抽数，未登记目录另计", (
   f.summaries(f.apps[1], [{ id: "deleted", cwd: deleted }, { id: "unregistered", cwd: unregistered }, { id: "registered" }]);
   assert.throws(() => resolveProject(deleted), { code: "ENOENT" });
   const out = statusReport(f.store, f.context);
-  assert.match(out, /^agy IDE: 日志 3（可抽 1），已登记 0，只靠 sweep$/m);
-  assert.match(todo(out), /agy IDE.*目录已删 1/);
+  assert.match(out, /^agy IDE: 日志 3（可抽 1），已登记 0，只靠 sweep，目录已删 1$/m);
+  assert.doesNotMatch(todo(out), /目录已删/, "目录已删用户处理不了，只在明细行里");
   assert.match(todo(out), /agy IDE.*未登记项目 1/);
   assert.match(statusReport(f.store, { ...f.context, cwd: deleted }), /^目录: 未登记目录$/m);
 });
@@ -156,8 +173,8 @@ test("agy status cwd 父路径是文件时计目录已删，当前目录异常�
   f.log(f.apps[1], "registered");
   f.summaries(f.apps[1], [{ id: "notdir", cwd }, { id: "registered" }]);
   const out = statusReport(f.store, f.context);
-  assert.match(out, /^agy IDE: 日志 2（可抽 1），已登记 0，只靠 sweep$/m);
-  assert.match(todo(out), /agy IDE：目录已删 1 个主会话，不可抽取/);
+  assert.match(out, /^agy IDE: 日志 2（可抽 1），已登记 0，只靠 sweep，目录已删 1$/m);
+  assert.doesNotMatch(todo(out), /目录已删/);
   assert.doesNotMatch(todo(out), /agy IDE：未登记项目/);
   assert.match(statusReport(f.store, { ...f.context, cwd }), /^目录: 未登记目录$/m);
 });

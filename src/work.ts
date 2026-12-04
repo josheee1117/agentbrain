@@ -2129,15 +2129,15 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
   }
   try {
     if (!opts.dryRun) ensureRelateWatermark(deps.store);
-    const agy = opts.drainOnly ? { conversations: [], conflicts: [], problems: [] } : agyDiscover(agyRoots(), deps.now(), (id) => intake.knownSession(db, "agy", id));
+    const agy = opts.drainOnly ? { conversations: [], conflicts: [], problems: [], noWorkspace: [] } : agyDiscover(agyRoots(), deps.now(), (id) => intake.knownSession(db, "agy", id));
     const conflictIds = new Set(agy.conflicts.map((c) => c.id));
     for (const c of agy.conflicts) report.problems.push(`agy 会话 ${c.id} 在多处有完整日志，已跳过：${c.roots.join("，")}`);
+    // 缺元数据、无工作区、尚无摘要库都不是用户能处理的出错，只在 status 的 agy 明细行里看；这里只报无法读取
     for (const p of agy.problems) {
-      let detail = p.kind === "no_summaries" ? "0 对话，尚无摘要库" : p.kind === "missing_meta" ? `缺会话元数据（${p.count} 份完整日志）` : "无法读取";
-      if (p.kind === "unreadable") {
-        if (p.count) detail += `（${p.count} 份完整日志）`;
-        if (p.summariesUnreadable) detail += "，摘要库无法读取";
-      }
+      if (p.kind !== "unreadable") continue;
+      let detail = "无法读取";
+      if (p.count) detail += `（${p.count} 份完整日志）`;
+      if (p.summariesUnreadable) detail += "，摘要库无法读取";
       report.problems.push(`agy ${p.root}：${detail}`);
     }
     if (opts.sweep && !opts.dryRun) {

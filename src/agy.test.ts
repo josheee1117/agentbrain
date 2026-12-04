@@ -344,9 +344,9 @@ test("ab doctor 按 agy 根显示日志、可抽数和插件来源", () => {
   const abHome = join(home, "ab-doctor");
   const cli = join(import.meta.dirname, "cli.ts");
   const doctor = () => spawnSync(process.execPath, [cli, "doctor"], { cwd: repo, env: { ...process.env, AB_HOME: abHome, AGENTBRAIN_HOME: abHome, AB_REGISTRY: join(home, "repos"), HOME: home }, encoding: "utf8" }).stdout;
-  assert.match(doctor(), /^agy CLI: 日志 [0-9]+（可抽 [0-9]+），已登记 0，只靠 sweep，无法读取$/m);
+  assert.match(doctor(), /^agy CLI: 日志 [0-9]+（可抽 [0-9]+），已登记 0，只靠 sweep(，目录已删 [0-9]+)?，无法读取$/m);
   const plugin = join(home, ".gemini/config/plugins/agentbrain");
   mkdirSync(plugin, { recursive: true });
   writeFileSync(join(plugin, "hooks.json"), "{}");
-  assert.match(doctor(), /^agy CLI: 日志 [0-9]+（可抽 [0-9]+），已登记 0，插件在位，无法读取$/m);
+  assert.match(doctor(), /^agy CLI: 日志 [0-9]+（可抽 [0-9]+），已登记 0，插件在位(，目录已删 [0-9]+)?，无法读取$/m);
 });

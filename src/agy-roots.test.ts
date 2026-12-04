@@ -93,6 +93,20 @@ test("agy 空实例和缺元数据分别报告，缺元数据保留日志但不�
   assert.deepEqual(intake.sessions(f.store.workDb), []);
 });
 
+test("agy 有摘要行但没有工作区是合法状态：不算问题、单独计数；没有摘要行仍报缺元数据；sweep 出错明细不含这两类", async (t) => {
+  const f = fixture(t);
+  f.log(f.apps[1], "no-workspace");
+  f.log(f.apps[1], "no-row");
+  f.summaries(f.apps[1], [{ id: "no-workspace", workspace: "[]" }]);
+  const result = agyDiscover(agyRoots(), f.now, () => false);
+  assert.deepEqual(result.problems.filter((p) => p.root === f.apps[1]).map((p) => [p.kind, p.count]), [["missing_meta", 1]]);
+  assert.deepEqual(result.noWorkspace, [{ root: f.apps[1], count: 1 }]);
+  assert.equal(result.conversations.length, 2);
+  const report = await runWork(f.deps, { sweep: false, dryRun: true });
+  assert.deepEqual(report.problems, [], "sweep 不再把缺元数据和无工作区当出错明细");
+  assert.equal(scan(f.deps), 0);
+});
+
 test("agy 坏库、无权限报告无法读取，不影响其他根且不丢日志计数", (t) => {
   const f = fixture(t);
   f.log(f.apps[0], "healthy");

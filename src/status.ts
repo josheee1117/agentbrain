@@ -18,6 +18,10 @@ export interface AgyRootStatus {
   logs: number;
   extractable: number;
   registered: number;
+  /** 目录已删的主会话数（不可抽取，用户处理不了）。 */
+  deleted: number;
+  /** 摘要行有但没有工作区的对话数（合法状态）。 */
+  noWorkspace: number;
   source: "sweep" | "plugin";
   problem?: "no_summaries" | "missing_meta" | "unreadable" | "conflict";
 }
@@ -46,10 +50,10 @@ function agyStatus(store: Store, ctx: StatusContext): { lines: string[]; todo: s
   const plugins = [join(ctx.userHome, ".gemini"), ...roots.filter((root) => root.kind === "t3").map((root) => root.root)];
   for (const root of plugins) todo.push(...agyLegacyHookWarning(join(root, "config/plugins/agentbrain/hooks.json")));
   const labels = new Map(roots.map((r) => [r.root, r.kind === "t3" ? `T3 ${r.instance!.slice(0, 8)}` : r.kind.toUpperCase()]));
+  // 要处理只放用户能动手的：无法读取、冲突。缺元数据、无工作区、目录已删都只在下面的明细行里。
   for (const p of discovered.problems) {
-    if (p.kind === "no_summaries") continue;
-    const detail = p.kind === "missing_meta" ? `${p.count ?? 0} 份日志缺元数据，无法确认工作目录`
-      : [p.count ? `${p.count} 份完整日志无法读取` : "", p.summariesUnreadable ? "摘要库无法读取" : ""].filter(Boolean).join("，") || "应用目录无法读取";
+    if (p.kind !== "unreadable") continue;
+    const detail = [p.count ? `${p.count} 份完整日志无法读取` : "", p.summariesUnreadable ? "摘要库无法读取" : ""].filter(Boolean).join("，") || "应用目录无法读取";
     todo.push(`agy ${labels.get(p.root) ?? p.root}：${detail}`);
   }
   const statuses = roots.map((root): AgyRootStatus => {
@@ -75,7 +79,6 @@ function agyStatus(store: Store, ctx: StatusContext): { lines: string[]; todo: s
         if (c.modifiedAt >= ctx.now.getTime() - 7 * 86_400_000) hasRecentExtractable = true;
       } else unregistered++;
     }
-    if (deleted) todo.push(`agy ${label}：目录已删 ${deleted} 个主会话，不可抽取`);
     if (cwdUnreadable) todo.push(`agy ${label}：工作目录无法读取 ${cwdUnreadable} 个主会话，不可抽取`);
     if (unregistered) todo.push(`agy ${label}：未登记项目 ${unregistered} 个主会话，不可抽取`);
     const registered = sessions.filter((s) => s.transcript?.startsWith(root.brain + sep)).length;
@@ -85,11 +88,12 @@ function agyStatus(store: Store, ctx: StatusContext): { lines: string[]; todo: s
       ?? problems.find((p) => p.kind === "missing_meta")?.kind
       ?? (discovered.conflicts.some((c) => c.roots.includes(root.root)) ? "conflict" : problems[0]?.kind);
     const pluginHome = root.kind === "t3" ? root.root : join(ctx.userHome, ".gemini");
-    return { label, logs: conversations.length, extractable, registered,
+    const noWorkspace = discovered.noWorkspace.find((n) => n.root === root.root)?.count ?? 0;
+    return { label, logs: conversations.length, extractable, registered, deleted, noWorkspace,
       source: existsSync(join(pluginHome, "config/plugins/agentbrain/hooks.json")) ? "plugin" : "sweep", problem };
   });
   const problems = { no_summaries: "尚无对话", missing_meta: "缺元数据", unreadable: "无法读取", conflict: "冲突" };
-  return { todo, lines: statuses.map((s) => `agy ${s.label}: 日志 ${s.problem === "unreadable" && !s.logs ? "无法读取" : s.logs}（可抽 ${s.extractable}），已登记 ${s.registered}，${s.source === "plugin" ? "插件在位" : "只靠 sweep"}${s.problem ? `，${problems[s.problem]}` : !s.logs ? "，尚无对话" : ""}`) };
+  return { todo, lines: statuses.map((s) => `agy ${s.label}: 日志 ${s.problem === "unreadable" && !s.logs ? "无法读取" : s.logs}（可抽 ${s.extractable}），已登记 ${s.registered}，${s.source === "plugin" ? "插件在位" : "只靠 sweep"}${s.deleted ? `，目录已删 ${s.deleted}` : ""}${s.noWorkspace ? `，无工作区 ${s.noWorkspace}` : ""}${s.problem ? `，${problems[s.problem]}` : !s.logs ? "，尚无对话" : ""}`) };
 }
 
 /** 最近一次备份超过这么久就列进"要处理"（自动备份每天一次，两天没有说明巡检没在跑）。 */
