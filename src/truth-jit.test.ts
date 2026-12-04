@@ -102,6 +102,35 @@ test("Truth Maintenance：ab relate --coexist / --refines 解除误报冲突且�
   assert.doesNotMatch(getOut.stdout, /冲突（关系判定）/);
 });
 
+test("用户标了共存再确认纠正条，旧条留着；创建时写下的替代（收口提炼、ab correct）也一样，没标共存的照常替代", () => {
+  const abHome = join(dir, "coexist-correct-home");
+  mkdirSync(abHome, { recursive: true });
+  const s = new Store(join(abHome, "store.db"), join(abHome, "index.db"));
+  const pid = s.ensureProject("alpha");
+  const plan = s.remember(pid, "s", false, { kind: "decision", text: "规则文件按分层加单一来源重构", confirmed: false, source: src });
+  const mech = s.remember(pid, "s", false, { kind: "decision", text: "共用规则由托管块写进各客户端文件", confirmed: false, supersedes: plan, source: src });
+  const hourly = s.remember(pid, "s", false, { kind: "decision", text: "补漏任务每小时扫描", confirmed: false, source: src });
+  const fourHourly = s.remember(pid, "s", false, { kind: "decision", text: "补漏任务每 4 小时扫描", confirmed: false, supersedes: hourly, source: src });
+  s.close();
+
+  const r = runCli(abHome, "relate", mech.slice(0, 8), plan.slice(0, 8), "--coexist", "--reason", "落地机制和方案互补");
+  assert.equal(r.status, 0, r.stderr);
+  for (const id of [mech, fourHourly]) {
+    const c = runCli(abHome, "confirm", id.slice(0, 8));
+    assert.equal(c.status, 0, c.stderr);
+  }
+
+  const check = new Store(join(abHome, "store.db"), join(abHome, "index.db"));
+  try {
+    const props = check.project().props;
+    assert.equal(props.get(plan)!.state, "active", "用户标了共存，确认新条不能顶掉旧条");
+    assert.deepEqual(props.get(plan)!.pending_corrections, [], "共存后也不再挂成待确认纠正");
+    assert.equal(props.get(hourly)!.state, "superseded", "没标共存的纠正确认后照常替代");
+  } finally {
+    check.close();
+  }
+});
+
 test("Progressive Disclosure：--on-demand 移出被动 brief、专属性优先截 8 条 + 按需触发器，--noise 识别零引用高注入规则", () => {
   const abHome = join(dir, "jit-home");
   mkdirSync(abHome, { recursive: true });

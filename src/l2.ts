@@ -1046,11 +1046,15 @@ export function fold(rows: EventRow[]): Projection {
     target.expired = ab?.reason === "expired";
     target.merged_into = ab?.reason === "duplicate" ? (ab.into ?? null) : null;
   }
-  // 模型建议的替代只认这一对的最新判定：之后被重判成别的关系、或被用户裁决过，建议作废
+  // 替代只认这一对的最新判定：模型建议的替代之后被重判成别的关系、或被用户裁决过，建议作废；
+  // 创建时写下的替代（收口提炼、ab correct）被用户标成共存或细化，同样作废
   for (const p of props.values()) {
-    if (!p.supersedes_by_relate) continue;
-    const last = pairs.get(pairKey(p.id, p.supersedes!));
-    if (last && last.source === "relate" && last.outcome === "supersedes" && last.from === p.id) continue;
+    if (!p.supersedes) continue;
+    const last = pairs.get(pairKey(p.id, p.supersedes));
+    const keep = p.supersedes_by_relate
+      ? last?.source === "relate" && last.outcome === "supersedes" && last.from === p.id
+      : !(last?.source === "user" && (last.outcome === "unrelated" || last.outcome === "refines"));
+    if (keep) continue;
     p.supersedes = undefined;
     p.supersedes_by_relate = false;
   }
