@@ -811,15 +811,96 @@ async function cmdPickTitle(): Promise<void> {
   finishStep(`pick-title ${v.variant}`, t0);
 }
 
+// ---------------------------------------------------------------- 5c filter-keypoints
+
+const FK_SYSTEM = `你是评委。给你若干成员的"适用条件"和"文本"（只有这两样，没有详情），和一组关键点。逐个关键点判断：仅凭所引成员的条件和文本，能不能得出这个关键点（关键点的实质内容都能在这两样里找到才算 supported；需要详情、背景或自己的知识补充才能得出的，不算）。
+只输出 JSON：{"results":[{"index":1,"supported":true,"reason":"一句话"}]}，每个关键点一项，index 从 1 起。`;
+interface KpJudge {
+  results: { index: number; supported: boolean; reason: string }[];
+}
+interface KpValidity {
+  /** qid → 每个关键点：两家都 supported 才有效；null = 有一家调用失败（按无效处理并计数）。 */
+  [qid: string]: { valid: boolean; failed: boolean; judges: Record<string, { supported: boolean; reason: string } | null> }[];
+}
+const kpValidityPath = (): string => join(OUT, "keypoint-validity.json");
+const fkKey = (qid: string, judge: string): string => `fk|${PARAMS}|${qid}|${judge}`;
+
+async function cmdFilterKeypoints(): Promise<void> {
+  const sample = loadSample();
+  const qs = loadQuestions();
+  const cache = new Cache("filter-keypoints");
+  const t0 = Date.now();
+  await pool(qs.flatMap((q) => JUDGES.map((j) => ({ q, j }))), async ({ q, j }) => {
+    const cited = [...new Set(q.keyPoints.flatMap((k) => k.cites))];
+    const labels = labelsFor(cited);
+    const members = cited
+      .map((id) => {
+        const m = sample.members[id]!;
+        return `[${labels.get(id)}] 适用条件：${m.trigger ?? "（无）"}\n  文本：${m.text}`;
+      })
+      .join("\n\n");
+    const kps = q.keyPoints.map((k, i) => `${i + 1}. ${k.point}（引用：${k.cites.map((c) => labels.get(c)).join("、")}）`).join("\n");
+    await callJson<KpJudge>(
+      cache,
+      `filter-keypoints/${j.name}`,
+      fkKey(q.qid, j.name),
+      j,
+      [
+        { role: "system", content: FK_SYSTEM },
+        { role: "user", content: `【成员】\n${members}\n\n【关键点】\n${kps}` },
+      ],
+      (raw) => {
+        const r = (raw as { results?: unknown }).results;
+        if (!Array.isArray(r) || r.length !== q.keyPoints.length) return bad(`results 要 ${q.keyPoints.length} 项`);
+        const out: KpJudge["results"] = [];
+        for (let i = 0; i < r.length; i++) {
+          const x = r[i] as { supported?: unknown; reason?: unknown };
+          if (typeof x?.supported !== "boolean") return bad("supported 不是布尔值");
+          out.push({ index: i + 1, supported: x.supported, reason: String(x.reason ?? "") });
+        }
+        return { results: out };
+      },
+    );
+  });
+  const validity: KpValidity = {};
+  let total = 0, valid = 0, failed = 0, disagree = 0;
+  const lines: string[] = [];
+  for (const q of qs) {
+    const a = cache.get(fkKey(q.qid, JA));
+    const b = cache.get(fkKey(q.qid, JB));
+    validity[q.qid] = q.keyPoints.map((k, i) => {
+      const ja = a?.ok ? (a.value as KpJudge).results[i]! : null;
+      const jb = b?.ok ? (b.value as KpJudge).results[i]! : null;
+      total++;
+      const f = !ja || !jb;
+      if (f) failed++;
+      const v = !f && ja!.supported && jb!.supported;
+      if (v) valid++;
+      if (!f && ja!.supported !== jb!.supported) {
+        disagree++;
+        lines.push(`${q.qid} 关键点${i + 1}：${q.keyPoints[i]!.point}`);
+      }
+      return { valid: v, failed: f, judges: { [JA]: ja ? { supported: ja.supported, reason: ja.reason } : null, [JB]: jb ? { supported: jb.supported, reason: jb.reason } : null } };
+    });
+  }
+  writeJson(kpValidityPath(), validity);
+  console.log(`keypoint-validity.json：关键点 ${total} 个，有效（两家都 supported）${valid} 个，两家分歧 ${disagree} 个，评委失败 ${failed} 个`);
+  finishStep("filter-keypoints", t0);
+}
+
 // ---------------------------------------------------------------- 6 judge-themes
 
 const JUDGE_GROUP_SYSTEM = `你是评委，评估一组记忆条目和它们的标题。
-问题 1（same）：这些成员讲的是不是同一件事？"是"= 围绕同一个具体问题/决定/规则，读一个就能当另一个的补充；"部分"= 有明显交集但还夹着不属于同一件事的成员；"拼凑"= 成员之间只是话题沾边，实质是几件不同的事被放在一起。只有 1 个成员时填"是"。
+问题 1（same）：成员是不是在处理同一个问题或同一项任务？判据写死如下：
+- "是"：所有成员都在处理同一个问题或同一项任务；讲的是它的不同方面（原因、排查、修法、验收、注意事项）、互相补充，也算"是"。
+- "部分"：多数成员处理同一个问题，但至少有一条讲的是另一个问题（只是系统、关键词或场景相同）。
+- "拼凑"：没有共同的问题，只是碰巧涉及同一个系统或词。
+只有 1 个成员时填"是"。
 问题 2（titleCovers）：标题是否覆盖了每一个成员的实质内容？只要有成员讲的核心内容在标题里完全看不出来，就是 false；uncovered 列出没被覆盖的成员编号。
 只输出 JSON：{"same":"是|部分|拼凑","sameReason":"一两句","titleCovers":true,"uncovered":["M2"],"titleReason":"一两句"}`;
 
 const JUDGE_PAIR_SYSTEM = `你是评委。给你同一主题下拆出的两组记忆条目（A 组、B 组）。判断这两组其实是不是在讲同一件事（即不该拆开，应该合成一组）。
-"同一件事"= 围绕同一个具体问题/决定/规则，拆开后读者要两边都读才完整；讲的是相邻但不同的事则不是。
+判据：两组处理的是同一个问题或同一项任务（哪怕讲的是它的不同方面：原因、排查、修法、验收、注意事项），就算同一件事、拆过头了；只是系统、关键词或场景相同、处理的是不同问题，则不是。
 只输出 JSON：{"sameThing":true,"reason":"一两句"}`;
 
 export interface GroupJudge {
@@ -852,7 +933,7 @@ async function cmdJudgeThemes(): Promise<void> {
           await callJson<GroupJudge>(
             cache,
             `judge-themes/${j.name}`,
-            `group|${v.variant}|${st.id}|${gi}|${j.name}`,
+            `group2|${v.variant}|${st.id}|${gi}|${j.name}`,
             j,
             [
               { role: "system", content: JUDGE_GROUP_SYSTEM },
@@ -880,7 +961,7 @@ async function cmdJudgeThemes(): Promise<void> {
             await callJson<PairJudge>(
               cache,
               `judge-themes-pair/${j.name}`,
-              `pair|${v.variant}|${st.id}|${a}-${b}|${j.name}`,
+              `pair2|${v.variant}|${st.id}|${a}-${b}|${j.name}`,
               j,
               [
                 { role: "system", content: JUDGE_PAIR_SYSTEM },
@@ -986,11 +1067,20 @@ function cmdReport(): void {
   const sample = loadSample();
   const qf = existsSync(join(OUT, "questions.json")) ? loadQuestionsFile() : null;
   const qs = qf?.questions ?? [];
+  const validity: KpValidity | null = existsSync(kpValidityPath()) ? readJson<KpValidity>(kpValidityPath()) : null;
+  type PQV = { qid: string; type: QType; origType: QType; themeId: string; ctx: Ctx; full: Record<string, boolean | null>; both: boolean | null; nValid: number };
+  const perVariantQV: Record<string, PQV[]> = {};
   const perVariantQ: Record<string, { qid: string; type: QType; themeId: string; ctx: Ctx; full: Record<string, boolean | null>; both: boolean | null }[]> = {};
   const json: Record<string, unknown> = {};
   const md: string[] = [];
   const dis: Disagree[] = [];
   const rows: Record<string, Record<string, string>> = {};
+  if (validity) for (const q of qs) q.keyPoints.forEach((k, i) => {
+    const e = validity[q.qid]![i]!;
+    const x = e.judges[JA];
+    const y = e.judges[JB];
+    if (x && y && x.supported !== y.supported) dis.push({ metric: "有效关键点（filter-keypoints）", item: `题 ${q.qid} 关键点${i + 1}：${k.point}`, detail: [`${JA}：${x.supported ? "supported" : "不支持"}——${x.reason}`, `${JB}：${y.supported ? "supported" : "不支持"}——${y.reason}`] });
+  });
 
   for (const name of names) {
     const vp = join(OUT, `variant-${name}.json`);
@@ -1010,8 +1100,8 @@ function cmdReport(): void {
       if (!th) continue;
       th.groups.forEach((g, gi) => {
         groups++;
-        const a = gj.get(`group|${name}|${st.id}|${gi}|${JA}`);
-        const b = gj.get(`group|${name}|${st.id}|${gi}|${JB}`);
+        const a = gj.get(`group2|${name}|${st.id}|${gi}|${JA}`);
+        const b = gj.get(`group2|${name}|${st.id}|${gi}|${JB}`);
         for (const [x, jn] of [[a, JA], [b, JB]] as const) {
           if (x?.ok) {
             const val = x.value as GroupJudge;
@@ -1043,8 +1133,8 @@ function cmdReport(): void {
       for (let a = 0; a < th.groups.length; a++) {
         for (let b = a + 1; b < th.groups.length; b++) {
           t3.pairs++;
-          const x = gj.get(`pair|${name}|${st.id}|${a}-${b}|${JA}`);
-          const y = gj.get(`pair|${name}|${st.id}|${a}-${b}|${JB}`);
+          const x = gj.get(`pair2|${name}|${st.id}|${a}-${b}|${JA}`);
+          const y = gj.get(`pair2|${name}|${st.id}|${a}-${b}|${JB}`);
           for (const [z, jn] of [[x, JA], [y, JB]] as const) if (z?.ok) t3.per[jn]![(z.value as PairJudge).sameThing ? "y" : "n"]++;
           if (!x?.ok || !y?.ok) {
             t3.fail++;
@@ -1061,10 +1151,29 @@ function cmdReport(): void {
       }
     }
     const t1w = (jn: string, k: string): string => pct(t1.per[jn]![k]!, t1.per[jn]!.n!);
-    r["T1 同一件事（两家一致为是）"] = pct(t1.bothYes, t1.judged);
-    r["T1 两家一致为部分 / 拼凑"] = `${pct(t1.bothPart, t1.judged)} / ${pct(t1.bothMix, t1.judged)}`;
+    r["T1 新口径 同一件事（两家一致为是）"] = pct(t1.bothYes, t1.judged);
+    r["T1 新口径 两家一致为部分 / 拼凑"] = `${pct(t1.bothPart, t1.judged)} / ${pct(t1.bothMix, t1.judged)}`;
     r[`T1 ${JA} 是/部分/拼凑`] = `${t1w(JA, "是")} / ${t1w(JA, "部分")} / ${t1w(JA, "拼凑")}`;
     r[`T1 ${JB} 是/部分/拼凑`] = `${t1w(JB, "是")} / ${t1w(JB, "部分")} / ${t1w(JB, "拼凑")}`;
+    {
+      // 旧口径（缓存键 group|）的 T1，只作对照
+      const o = { n: 0, yes: 0, part: 0, mix: 0, agree: 0 };
+      for (const st of sample.themes) (v.themes[st.id]?.groups ?? []).forEach((_, gi) => {
+        const a = gj.get(`group|${name}|${st.id}|${gi}|${JA}`);
+        const b = gj.get(`group|${name}|${st.id}|${gi}|${JB}`);
+        if (!a?.ok || !b?.ok) return;
+        o.n++;
+        const x = (a.value as GroupJudge).same;
+        const y = (b.value as GroupJudge).same;
+        if (x === y) {
+          o.agree++;
+          if (x === "是") o.yes++;
+          else if (x === "部分") o.part++;
+          else o.mix++;
+        }
+      });
+      if (o.n) r["T1 旧口径（两家一致为 是 / 部分 / 拼凑；两家一致率）"] = `${pct(o.yes, o.n)} / ${pct(o.part, o.n)} / ${pct(o.mix, o.n)}；一致率 ${pct(o.agree, o.n)}`;
+    }
     r["T1 两家一致率 / 失败组数"] = `${pct(t1.agree, t1.judged)} / ${t1.fail}（组数 ${groups}）`;
     r["T2 标题覆盖（两家一致为覆盖）"] = pct(t2.both, t2.judged);
     r[`T2 ${JA} / ${JB} 各自`] = `${pct(t2.per[JA]!.y, t2.per[JA]!.y + t2.per[JA]!.n)} / ${pct(t2.per[JB]!.y, t2.per[JB]!.y + t2.per[JB]!.n)}`;
@@ -1141,6 +1250,54 @@ function cmdReport(): void {
     }
     detail.G1 = { cells: g1c, perQ };
     perVariantQ[name] = perQ;
+    // ---- G1 有效关键点口径：只看两家都判 supported 的关键点是否都答到；用已有的逐关键点评判结果重算
+    if (validity) {
+      const perQV: PQV[] = [];
+      let excluded = 0, reclassed = 0;
+      for (const q of qs) {
+        const vs = validity[q.qid]!;
+        const idx = q.keyPoints.map((_, i) => i).filter((i) => vs[i]!.valid);
+        if (!idx.length) {
+          if (name === names[0]) excluded++;
+          continue;
+        }
+        let eff: QType = q.type;
+        if (q.type === "cross" && new Set(idx.flatMap((i) => q.keyPoints[i]!.cites)).size < 2) {
+          eff = "single";
+          reclassed++;
+        }
+        for (const ctx of CTXS) {
+          const a = ac.get(answerKey(name, ctx, q.qid));
+          const full: Record<string, boolean | null> = { [JA]: null, [JB]: null };
+          if (a?.ok) for (const jn of [JA, JB]) {
+            const c = ja.get(jaKey(name, ctx, q.qid, jn));
+            full[jn] = c?.ok ? idx.every((i) => (c.value as AnswerJudge).results[i]!.covered) : null;
+          }
+          perQV.push({ qid: q.qid, type: eff, origType: q.type, themeId: q.themeId, ctx, full, both: full[JA] !== null && full[JB] !== null ? full[JA]! && full[JB]! : null, nValid: idx.length });
+        }
+      }
+      perVariantQV[name] = perQV;
+      for (const ctx of CTXS) {
+        for (const t of ["cross", "single", "all"]) {
+          const xs = perQV.filter((p) => p.ctx === ctx && (t === "all" || p.type === t));
+          const judged = xs.filter((p) => p.both !== null);
+          const lab = `G1有效 ${cn[ctx]}·${tn[t]}`;
+          r[`${lab} 答全率（两家都判答全）`] = pct(judged.filter((p) => p.both).length, judged.length);
+          const per = (jn: string): string => pct(xs.filter((p) => p.full[jn]).length, xs.filter((p) => p.full[jn] !== null).length);
+          r[`${lab} ${JA} / ${JB} 各自`] = `${per(JA)} / ${per(JB)}；两家一致率 ${pct(judged.filter((p) => p.full[JA] === p.full[JB]).length, judged.length)}；无结果 ${xs.length - judged.length}`;
+        }
+        const byTheme = new Map<string, number[]>();
+        for (const p of perQV.filter((p) => p.ctx === ctx && p.both !== null)) byTheme.set(p.themeId, [...(byTheme.get(p.themeId) ?? []), p.both ? 1 : 0]);
+        const sc = [...byTheme.values()].map((a) => a.reduce((s, x) => s + x, 0) / a.length);
+        r[`G1有效 ${cn[ctx]}·按主题去重（全部题答全的主题数）`] = `${pct(sc.filter((x) => x === 1).length, sc.length)}（分母：有结果的主题 ${sc.length} 个）`;
+      }
+      const flat = qs.flatMap((q) => validity[q.qid]!);
+      const nv = flat.filter((k) => k.valid).length;
+      r["有效关键点比例"] = pct(nv, flat.length);
+      r["有效口径：被剔除题数（有效关键点为 0）/ 跨条目改算单条目题数"] = `${qs.filter((q) => !validity[q.qid]!.some((k) => k.valid)).length} / ${reclassed}（共 ${qs.length} 题；分母 = 剔除后留下 ${qs.length - qs.filter((q) => !validity[q.qid]!.some((k) => k.valid)).length} 题）`;
+      void excluded;
+    }
+
 
     // ---- pick-title
     if (qf) {
@@ -1248,57 +1405,64 @@ function cmdReport(): void {
     const g2 = names.map((n) => (json[n] as { G2: { chars: number } }).G2.chars);
     md.push(``, `G2 相对 ${names[0]}：${names.map((n, i) => `${n} ${((g2[i]! / g2[0]!) * 100).toFixed(1)}%`).join("，")}`);
   }
-  // 多版本：逐题 / 按主题去重的胜负（相对第一个版本）
+  // 多版本：逐题 / 按主题去重的胜负（相对第一个版本）；门槛看"有效关键点"那套
   if (names.length > 1) {
-    md.push(``, `## G1 胜负（相对 ${names[0]}，只比两个版本都有评判结果的题；主题去重 = 同一主题多题只算一次，主题得分取该主题题的答全比例）`, ``);
-    for (const n of names.slice(1)) {
-      for (const ctx of CTXS) {
-        const A = perVariantQ[names[0]!]!.filter((p) => p.ctx === ctx);
-        const B = perVariantQ[n]!.filter((p) => p.ctx === ctx);
-        let win = 0, loss = 0, tie = 0;
-        const ta = new Map<string, number[]>(), tb = new Map<string, number[]>();
-        A.forEach((a, i) => {
-          const b = B[i]!;
-          if (a.both === null || b.both === null) return;
-          if (b.both && !a.both) win++;
-          else if (a.both && !b.both) loss++;
-          else tie++;
-          ta.set(a.themeId, [...(ta.get(a.themeId) ?? []), a.both ? 1 : 0]);
-          tb.set(a.themeId, [...(tb.get(a.themeId) ?? []), b.both ? 1 : 0]);
-        });
-        let tw = 0, tl = 0, tt = 0;
-        for (const [id, xs] of ta) {
-          const m = (a: number[]) => a.reduce((s, x) => s + x, 0) / a.length;
-          const d = m(tb.get(id)!) - m(xs);
-          if (d > 0) tw++;
-          else if (d < 0) tl++;
-          else tt++;
+    for (const [setName, src] of [["有效关键点", perVariantQV], ["全部关键点", perVariantQ]] as [string, Record<string, { qid: string; themeId: string; ctx: Ctx; both: boolean | null }[]>][]) {
+      if (!Object.keys(src).length) continue;
+      md.push(``, `## G1 胜负·${setName}（相对 ${names[0]}，只比两个版本都有评判结果的题；主题去重 = 同一主题多题只算一次，主题得分取该主题题的答全比例）`, ``);
+      for (const n of names.slice(1)) {
+        for (const ctx of CTXS) {
+          const A = src[names[0]!]!.filter((p) => p.ctx === ctx);
+          const bm = new Map(src[n]!.filter((p) => p.ctx === ctx).map((p) => [p.qid, p]));
+          let win = 0, loss = 0, tie = 0;
+          const ta = new Map<string, number[]>(), tb = new Map<string, number[]>();
+          for (const a of A) {
+            const b = bm.get(a.qid);
+            if (!b || a.both === null || b.both === null) continue;
+            if (b.both && !a.both) win++;
+            else if (a.both && !b.both) loss++;
+            else tie++;
+            ta.set(a.themeId, [...(ta.get(a.themeId) ?? []), a.both ? 1 : 0]);
+            tb.set(a.themeId, [...(tb.get(a.themeId) ?? []), b.both ? 1 : 0]);
+          }
+          let tw = 0, tl = 0, tt = 0;
+          for (const [id, xs] of ta) {
+            const m = (a: number[]) => a.reduce((s, x) => s + x, 0) / a.length;
+            const d = m(tb.get(id)!) - m(xs);
+            if (d > 0) tw++;
+            else if (d < 0) tl++;
+            else tt++;
+          }
+          md.push(`- ${n} vs ${names[0]}，${cn[ctx]}：逐题 胜 ${win} / 负 ${loss} / 平 ${tie}；按主题去重 胜 ${tw} / 负 ${tl} / 平 ${tt}（${ta.size} 个主题）`);
         }
-        md.push(`- ${n} vs ${names[0]}，${cn[ctx]}：逐题 胜 ${win} / 负 ${loss} / 平 ${tie}；按主题去重 胜 ${tw} / 负 ${tl} / 平 ${tt}（${ta.size} 个主题）`);
       }
     }
   }
   // 逐题结果（✓ 答全 ✗ 没答全 ? 无结果；两个字符依次是两位评委）
   md.push(``, `## G1 逐题结果（评委顺序：${JA}、${JB}；✓ 答全，✗ 没答全，? 无结果）`, ``);
-  md.push(`| 题 | 类型 | 主题 | 题目 | ${names.flatMap((n) => CTXS.map((c) => `${n}·${cn[c]}`)).join(" | ")} |`, `|---|---|---|---|${names.flatMap(() => CTXS.map(() => "---")).join("|")}|`);
+  md.push(`| 题 | 类型 | 主题 | 题目 | ${names.flatMap((n) => CTXS.map((c) => `${n}·${cn[c]}`)).join(" | ")} | ${names.flatMap((n) => CTXS.map((c) => `${n}·${cn[c]}·有效`)).join(" | ")} |`, `|---|---|---|---|${names.flatMap(() => [...CTXS, ...CTXS].map(() => "---")).join("|")}|`);
   for (const q of qs) {
     const cells = names.flatMap((n) => CTXS.map((c) => {
       const p = perVariantQ[n]?.find((x) => x.qid === q.qid && x.ctx === c);
       return p ? `${mark2(p.full[JA]!)}${mark2(p.full[JB]!)}` : "";
     }));
-    md.push(`| ${q.qid} | ${q.type} | ${short(q.themeId)} | ${q.question.replace(/\|/g, "/").slice(0, 50)} | ${cells.join(" | ")} |`);
+    const vcells = names.flatMap((n) => CTXS.map((c) => {
+      const p = perVariantQV[n]?.find((x) => x.qid === q.qid && x.ctx === c);
+      return p ? `${mark2(p.full[JA]!)}${mark2(p.full[JB]!)}` : "剔除";
+    }));
+    md.push(`| ${q.qid} | ${q.type}${validity && perVariantQV[names[0]!]?.find((x) => x.qid === q.qid)?.type !== q.type ? "→" + (perVariantQV[names[0]!]?.find((x) => x.qid === q.qid)?.type ?? "剔除") : ""} | ${short(q.themeId)} | ${q.question.replace(/\|/g, "/").slice(0, 50)} | ${cells.join(" | ")} | ${vcells.join(" | ")} |`);
   }
   md.push(``, `## 门槛（plan-c 第 3 节，全部为试行；分母见上表各行括号）`, ``,
     `- T1 是 ≥85%、拼凑 0；T2 ≥85%；T3 ≤5%（分母：有两家评判的 group / 组对）`,
     `- S2 两家都判不忠实 0 条、任一家 ≤3%（分母：两家都评了的要点）`,
-    `- G1（试行）：跨条目题——截断组（600 字）归纳版比原句版高 ≥10 个百分点，全文组不低于原句版；单条目题——两组都不低于原句版。分母：两家都评了的题，分题型、分截断/全文各报。原句版全文组跨条目答全率用来核对天花板（见下）；G2 ≤原句版 60%（样本 50 主题要点正文总字数）`,
+    `- G1（试行）：跨条目题——截断组（600 字）归纳版比原句版高 ≥10 个百分点，全文组不低于原句版；单条目题——两组都不低于原句版。门槛判定用"有效关键点"那套（两家评委都判能从所引成员 text+trigger 得出的关键点；有效关键点为 0 的题剔除，跨条目题有效关键点只引用 1 个成员改算单条目）；"全部关键点"那套并列报。分母：两家都评了的题，分题型、分截断/全文各报。原句版全文组跨条目答全率用来核对天花板（见下）；G2 ≤原句版 60%（样本 50 主题要点正文总字数）`,
     `- pick-title 新标题不比旧标题差（分母：两家都评了的题，每题 5 个候选）`, ``);
   if (qf) {
     const gens = new Map<string, number>();
     for (const q of qf.questions) gens.set(q.generator ?? "?", (gens.get(q.generator ?? "?") ?? 0) + 1);
     md.push(``, `出题模型：${[...gens].map(([g, n]) => `${g} ${n} 题`).join("，")}`);
   }
-  md.push(``, `原句版全文组跨条目答全率（天花板核对）：${names.map((n) => `${n} ${rows[n]!["G1 全文·跨条目 答全率（两家都判答全）"]}`).join("；")}`);
+  md.push(``, `原句版全文组跨条目答全率（天花板核对）：全部关键点口径 ${names.map((n) => `${n} ${rows[n]!["G1 全文·跨条目 答全率（两家都判答全）"]}`).join("；")}；有效关键点口径 ${names.map((n) => `${n} ${rows[n]!["G1有效 全文·跨条目 答全率（两家都判答全）"] ?? "n/a"}`).join("；")}`);
   if (qf) md.push(``, `出题跳过的主题（超时/失败，未重试，已换主题）：${qf.failed.length ? qf.failed.map((x) => x.replace(/^(cross|single)\|th/, "$1 ")).join("，") : "无"}`);
   md.push(``, `## 调用成本`, ``, `| 步骤 | 评委/模型 | 调用次数（含重试） | token | 失败 | 本次运行耗时 |`, `|---|---|---|---|---|---|`, ...costRows);
   md.push(``, `## 两家评委不一致的条目（供主会话裁决）`, ``);
@@ -1341,6 +1505,9 @@ switch (sub) {
     break;
   case "judge-answers":
     await cmdJudgeAnswers();
+    break;
+  case "filter-keypoints":
+    await cmdFilterKeypoints();
     break;
   case "pick-title":
     await cmdPickTitle();
