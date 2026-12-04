@@ -211,15 +211,19 @@ assert.ok(titledCount >= 1, "至少一个主题带新标题");
 
 // ---- 6 清除（单 65）：清掉一个改过标题的主题里某个成员的会话，ab get 和运行报告都不能留下新标题
 {
-  const candidate = logged2.themes.find((t) => t.outcome === "changed" && !picked.some((p) => p.theme === t.theme));
-  assert.ok(candidate, "再跑那批里要有一个没被第 5 步动过的改过标题的主题");
-  const info = withStore((s) => {
+  const pool = logged2.themes.filter((t) => t.outcome === "changed" && !picked.some((p) => p.theme === t.theme)).map((t) => t.theme);
+  const found = withStore((s) => {
     const P = s.project();
-    const th = P.themes.get(candidate.theme)!;
-    const newTitle = th.title;
-    const session = th.members.map((m) => P.props.get(m)!.session_id).find((x): x is string => typeof x === "string") ?? null;
-    return { newTitle, session };
+    for (const id of pool) {
+      const th = P.themes.get(id)!;
+      const session = th.members.map((m) => P.props.get(m)!.session_id ?? P.props.get(m)!.source.session_id).find((x): x is string => typeof x === "string");
+      if (session) return { id, newTitle: th.title, session };
+    }
+    return null;
   });
+  assert.ok(found, "再跑那批里要有一个没被第 5 步动过、成员带会话的改过标题的主题");
+  const candidate = { theme: found.id };
+  const info = { newTitle: found.newTitle, session: found.session as string | null };
   assert.ok(info.session, "这个主题的成员里要有带会话的");
   const runFile2 = join(HOME_COPY, "runs", `${report2.run}.json`);
   assert.ok(readFileSync(runFile2, "utf8").includes(info.newTitle), "清除前运行报告里有这个新标题（夹具）");
