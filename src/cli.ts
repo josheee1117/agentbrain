@@ -45,7 +45,7 @@ import { sanitize } from "./sanitize.ts";
 import { cleanTranscript, hasBriefInjected, isWorkerPrompt, isWorkerTranscript, sessionDeliveryProgress, workerIdentity } from "./transcript.ts";
 import { opencodeId, opencodeSession } from "./opencode.ts";
 import { agyLocate, agySessionId } from "./agy.ts";
-import { applyActions, candidateInput, connectPanel, loadReport, planAll, runPanel, saveReport, undoRun, type RunReport } from "./curate.ts";
+import { applyActions, candidateInput, connectPanel, loadReport, planAll, reviewedIds, runPanel, saveReport, undoRun, type RunReport } from "./curate.ts";
 import { REVIEWER_ENV } from "./clireviewer.ts";
 import { MAX_CONCURRENCY, resolveConcurrency } from "./ordered-pool.ts";
 import { addTopicMark, listTopicRuns, newTopicRun, saveTopicReport, topicChatFor, topicEnabled, TOPIC_IDLE_MS, topicReportDir, undoTopicRun } from "./topic.ts";
@@ -2646,10 +2646,11 @@ const USAGE = `用法:
   ab setup --notes [--dry-run] [--adopt]  安装/更新宿主指令文件里的 agentbrain 托管块（写前备份，先打印 diff）
   ab setup --remove-notes [--dry-run]     只删托管块
                                     上手向导：快模型、按宿主的审稿人（默认 Claude Haiku max）、主审稿配置、key 进钥匙串、接哪些宿主、连通测试；可重复运行
-  ab curate [--apply] [--host claude|codex|pi|opencode|agy] [--limit N] [--concurrency 1-8] | ab curate --undo <run>
+  ab curate [--apply] [--host claude|codex|pi|opencode|agy] [--limit N] [--concurrency 1-8] [--skip-run <run>]... | ab curate --undo <run>
                                     审稿（review.json：primary 一位主审 / panel 投票+仲裁；成员可以是 API，也可以是宿主命令行 claude -p / codex exec / pi -p）按《好记忆的标准》审已生效的未确认条目，给出归档建议
                                     只手动跑；自动抽取和 agent 自记的条目直接生效（未确认），不靠它转正
                                     默认 dry-run 只写报告（~/.agentbrain/curate/）；--apply 才写库，只动未确认条目，用户确认过的不动；--undo 整次撤销
+                                    --skip-run <run>（可重复）：跳过那次运行审过的候选和它改写新建的条目，只审之后新抽进来的
                                     --concurrency N：同时审 N 批、每家审稿人同时 N 个请求（上限 8；不给保持同时 2 批、每家 1 个）；--apply 的写入仍按批次顺序
                                     --host：只审该宿主会话抽出的未确认条目，用 review.json hostReviewers 里给它配的审稿人（用该宿主自己的额度）
   ab work [--session <host>:<id> [--redo]] [--sweep] [--drain] [--dry-run]
@@ -2666,12 +2667,13 @@ const USAGE = `用法:
 async function cmdCurate(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
-    options: { apply: { type: "boolean", default: false }, host: { type: "string" }, limit: { type: "string" }, concurrency: { type: "string" }, undo: { type: "string" } },
+    options: { apply: { type: "boolean", default: false }, host: { type: "string" }, limit: { type: "string" }, concurrency: { type: "string" }, undo: { type: "string" }, "skip-run": { type: "string", multiple: true } },
     strict: true,
   });
   const root = home();
   if (values.undo) {
     if (values.concurrency !== undefined) die("--concurrency 只用于审稿，--undo 不接受");
+    if (values["skip-run"]) die("--skip-run 只用于审稿，--undo 不接受");
     const report = loadReport(root, values.undo);
     const store = open();
     try {
@@ -2692,16 +2694,25 @@ async function cmdCurate(argv: string[]): Promise<void> {
     : configForHost(loaded, (values.host as "claude" | "codex" | "pi" | undefined) ?? null);
   const wantApply = values.apply;
   const concurrency = concurrencyFlag(values.concurrency);
+  const reviewed = reviewedIds((values["skip-run"] ?? []).map((r) => {
+    try {
+      return loadReport(root, r);
+    } catch {
+      return die(`找不到审稿报告 ${r}（ab curate --apply 打印的运行名，报告在 ${root}/curate/ 下）`);
+    }
+  }));
   const store = open();
   const run = `curate-${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`;
   try {
     const props = store.project().props;
     const names = namesOf(store);
     const cap = values.limit ? Math.max(1, Number(values.limit) || 1) : cfg.batchSize * cfg.maxBatches;
-    const pending = [...props.values()].filter((p) => p.state === "active" && !p.confirmed && (!onlyHost || p.source.host === onlyHost)).sort((a, b) => a.seq - b.seq);
+    const unconfirmed = [...props.values()].filter((p) => p.state === "active" && !p.confirmed && (!onlyHost || p.source.host === onlyHost)).sort((a, b) => a.seq - b.seq);
+    const pending = unconfirmed.filter((p) => !reviewed.has(p.id));
+    const skipped = unconfirmed.length - pending.length ? `（--skip-run 跳过已审 ${unconfirmed.length - pending.length} 条）` : "";
     const cands = pending.slice(0, cap);
     if (!cands.length) {
-      console.log("没有未确认的有效条目，没有要审的。");
+      console.log(`没有未确认的有效条目，没有要审的${skipped}。`);
       return;
     }
     // 不给 --concurrency 保持原样（同时 2 批、每家同时 1 个请求）；给了就批数和每家同时在途的请求数都跟着走
@@ -2746,7 +2757,7 @@ async function cmdCurate(argv: string[]): Promise<void> {
     const cost = stats.reduce((n, s) => n + (s.costUsd ?? 0), 0);
     console.log(
       [
-        `${new Date().toISOString()} ${apply ? "已执行" : "dry-run（没写库）"}：${cands.length} 条候选`,
+        `${new Date().toISOString()} ${apply ? "已执行" : "dry-run（没写库）"}：${cands.length} 条候选${skipped}`,
         `  沉淀 ${count("promote")}，改写 ${count("rewrite")}，并入 ${count("merge")}，丢弃 ${count("discard")}，跳过 ${count("skip")}`,
         cfg.mode === "primary" ? `  主审 ${cfg.primary} 定结论 ${routes.filter((r) => r === "primary").length}，未决 ${routes.filter((r) => r === "undecided").length}${advisors.length ? `（参考意见：${advisors.join("、")}）` : ""}` : `  三票一致 ${routes.filter((r) => r === "unanimous").length}，仲裁 ${arb}（其中只定写法 ${routes.filter((r) => r === "arbiter_wording").length}），未决 ${routes.filter((r) => r === "undecided").length}`,
         `  调用 ${stats.length} 次，失败 ${stats.filter((s) => !s.ok).length}，token ${stats.reduce((n, s) => n + s.tokens, 0)}${cost ? `，费用约 $${cost.toFixed(4)}` : ""}`,

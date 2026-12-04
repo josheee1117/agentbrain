@@ -234,6 +234,11 @@ export function loadReport(home: string, run: string): RunReport {
   return JSON.parse(readFileSync(join(reportDir(home), `${run.replace(/\.json$/, "")}.json`), "utf8")) as RunReport;
 }
 
+/** 这些运行审过的条目：审过的候选，加上改写新建的条目。--skip-run 据此跳过，第二轮只审之后新抽进来的。 */
+export function reviewedIds(reports: RunReport[]): Set<string> {
+  return new Set(reports.flatMap((r) => [...r.results.map((x) => x.id), ...r.applied.flatMap((a) => (a.created ? [a.created] : []))]));
+}
+
 export function planAll(results: CurateResult[], props: Map<string, Proposition>): Action[] {
   return results.map((r) => planAction(props.get(r.id)!, r, props));
 }

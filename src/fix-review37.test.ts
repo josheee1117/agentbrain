@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -666,4 +666,29 @@ test("单 39 次要 3：wallMs 从入口开始计，含向量同步和规划", a
   const deps = { ...e.deps(scripted({})), embedder: slowEmbed };
   const report = await runRelateBackfill(deps, { dryRun: false, home: e.dir, project: "alpha", concurrency: 1 });
   assert.ok(report.wallMs >= 5000, `wallMs=${report.wallMs}`);
+});
+
+test("curate --skip-run：跳过那次运行审过的候选和它改写新建的条目；报告不存在直接报错", async () => {
+  const home = join(base, `h${n++}`);
+  const tmp = join(base, `tmp${n++}`);
+  mkdirSync(home);
+  mkdirSync(tmp);
+  const s = new Store(join(home, "store.db"), join(home, "index.db"));
+  const pid = s.ensureProject("alpha");
+  const reviewed = s.remember(pid, null, false, { kind: "note", text: "甲", confirmed: false, origin: "extract", basis: "agent_inference", evidence: [], source });
+  const rewritten = s.remember(pid, null, false, { kind: "note", text: "乙", confirmed: false, origin: "extract", basis: "agent_inference", evidence: [], source });
+  s.close();
+  // 主审连不上就停在"审稿团连不上"：走到这一步说明还有候选要审
+  writeFileSync(join(home, "review.json"), JSON.stringify({ mode: "primary", primary: "m", panel: [{ name: "m", baseUrl: "http://127.0.0.1:9", model: "x", keyService: "ab-test-no-such-key" }] }));
+  mkdirSync(join(home, "curate"));
+  writeFileSync(join(home, "curate", "curate-r1.json"), JSON.stringify({ run: "curate-r1", results: [{ id: reviewed }], applied: [{ op: "rewrite", id: reviewed, events: [], created: rewritten }] }));
+  const all = await ab(home, tmp, ["curate"]);
+  assert.equal(all.code, 1);
+  assert.match(all.err, /审稿团连不上/, "不跳过时两条都是候选");
+  const skip = await ab(home, tmp, ["curate", "--skip-run", "curate-r1"]);
+  assert.equal(skip.code, 0, skip.err);
+  assert.match(skip.out, /没有要审的（--skip-run 跳过已审 2 条）/);
+  const missing = await ab(home, tmp, ["curate", "--skip-run", "curate-nope"]);
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /找不到审稿报告 curate-nope/);
 });
