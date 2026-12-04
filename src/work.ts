@@ -133,7 +133,7 @@ export interface WorkReport {
   theme: { judged: number; created: number; joined: number; left: number; errors: number };
   /**
    * 知识版本（B2，原句；配了标题模型时出新版前调一次它改标题）：出新版的主题数、只写核对事件的主题数、没过校验的主题数、
-   * 换了新标题的次数、标题模型失败的次数（照常写了原句版）、调模型期间依据变了被丢弃重来的次数。
+   * 标题模型成功给出标题并写进版本的次数、标题模型失败的次数（照常写了原句版）、调模型期间依据变了被丢弃重来的次数。
    */
   knowledge: { derived: number; checked: number; rejected: number; retitled: number; titleFailed: number; stale: number };
   dry: { session: string; windows: number; chars: number }[];
@@ -1749,7 +1749,7 @@ async function knowledgePass(deps: WorkDeps, report: WorkReport, holder: string,
     }
     const published = publishKnowledge(deps.store, theme.id, { fence: (tx) => holdsLease(tx, holder, deps.now()), ...(title ? { title } : {}) });
     if (published.outcome === "version") report.knowledge.derived++;
-    if (published.outcome === "version" && title && "value" in title.change && title.change.value !== theme.title) report.knowledge.retitled++;
+    if (published.outcome === "version" && title && "value" in title.change) report.knowledge.retitled++;
     if (published.outcome === "version" && title && "failed" in title.change) report.knowledge.titleFailed++;
     if (published.outcome === "check") report.knowledge.checked++;
     if (published.outcome === "stale") report.knowledge.stale++;

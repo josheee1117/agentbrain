@@ -156,17 +156,18 @@ test("② 出新版时标题换成模型给的；③ 只写核对事件时不调
   e.store.close();
 });
 
-test("② 成员变了出新版再换一次标题；模型给出和现标题相同的标题不写 title 字段", async () => {
+test("② 成员变了出新版再调一次；模型给出和现标题相同的标题也记在版本上（title_by 是凭证），计一次", async () => {
   const e = env();
   const ids = e.mailbox(["e6", "0e", "8c"]);
   const t = fakeTitler({ name: (c) => (c.startsWith("新·") ? c : `新·${c}`) });
   await runWorkDrain(e.deps(t.titler), DRAIN);
   const mail = e.byTitle(`新·${MAIL}`);
   e.store.lifecycle("archive", ids.get("8c")!, null, {});
-  await runWorkDrain(e.deps(t.titler), DRAIN);
+  const report = await runWorkDrain(e.deps(t.titler), DRAIN);
   assert.equal(e.store.project().themes.get(mail.id)!.title, `新·${MAIL}`);
   const last = e.derives().at(-1)!;
-  assert.ok(last.points !== null && !("title" in last), "标题没变就不写 title，也不计一次改标题");
+  assert.ok(last.points !== null && last.title === `新·${MAIL}` && last.title_by?.model === "fake-title");
+  assert.ok(report.knowledge.retitled >= 1);
   e.store.close();
 });
 

@@ -174,13 +174,14 @@ function planOne(proj: Projection, themeId: string, run: string | undefined, cha
   const check = checkCoverage(draft.points, theme.members.map((id) => proj.props.get(id)!));
   if (!check.ok) return { append: null, result: { outcome: "rejected", points: 0, missing: check.missing } };
   if (snapshot && !sameDraft(draft, snapshot)) return { append: null, result: { outcome: "stale", points: 0, missing: [] }, draft };
-  const newTitle = change && "value" in change && change.value !== theme.title ? change : undefined;
-  const unchanged = theme.knowledge !== null && samePoints(theme.knowledge.points, draft.points) && newTitle === undefined;
+  const titled = change && "value" in change ? change : undefined;
+  // 要点相同且标题相同才算核对；标题变了算新版。模型成功给出的标题即使和现标题一样也记在版本上（title_by 是"这个模型管过这个标题"的凭证，状态行的失败率分母也是调用数）
+  const unchanged = theme.knowledge !== null && samePoints(theme.knowledge.points, draft.points) && (titled === undefined || titled.value === theme.title);
   const body: DeriveBody = {
     theme: themeId, mode: "verbatim", points: unchanged ? null : draft.points, basis: draft.basis, groups: draft.groups, sessions: draft.sessions, check,
     // 核对事件记下它核对的是哪一版：那一版之后被 ab revert 撤销时，这条核对不能挂到更早的版本上
     ...(unchanged ? { of: theme.knowledge!.event_id } : {}),
-    ...(newTitle && "value" in newTitle ? { title: newTitle.value, title_by: newTitle.by } : {}),
+    ...(titled && !unchanged ? { title: titled.value, title_by: titled.by } : {}),
     ...(change && "failed" in change ? { title_failed: true as const } : {}),
     ...(run ? { run } : {}),
   };
