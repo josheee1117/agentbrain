@@ -859,7 +859,7 @@ async function searchByQuery(scope: SearchScope, query: string, values: { kind?:
     console.log(`更多（第 ${SEARCH_FULL_ROWS + 1}–${SEARCH_FULL_ROWS + more.length} 名）:`);
     for (const h of more) {
       const p = props.get(h.id);
-      console.log(`  [${short(h.id)}] ${p ? SCOPE_LABEL(p, names) : "未知"} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}${hitMark(h)}${p ? linkState(p) : ""}: ${firstLine(p ? p.text : h.text, SEARCH_BRIEF_CHARS)}`);
+      console.log(`  [${short(h.id)}] ${p ? SCOPE_LABEL(p, names) : "未知"} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}${hitMark(h)}${p ? linkState(p) : ""}${p ? disputed(p) : ""}: ${firstLine(p ? p.text : h.text, SEARCH_BRIEF_CHARS)}`);
     }
   }
   if (hits.length) console.log(SEARCH_EXPAND_HINT);
@@ -870,7 +870,7 @@ async function searchByQuery(scope: SearchScope, query: string, values: { kind?:
       console.log("其他项目里相近的：");
       for (const h of cross.hits) {
         const p = props.get(h.id);
-        console.log(`[${short(h.id)}] ${names.get(h.project_id) ?? "未知项目"} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}: ${firstLine(p ? p.text : h.text, SEARCH_BRIEF_CHARS)}（${h.similarity.toFixed(2)}）`);
+        console.log(`[${short(h.id)}] ${names.get(h.project_id) ?? "未知项目"} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}${p ? disputed(p) : ""}: ${firstLine(p ? p.text : h.text, SEARCH_BRIEF_CHARS)}（${h.similarity.toFixed(2)}）`);
       }
     }
     if (cross.pending > 0) console.log(`另有 ${cross.pending} 条其他项目的记忆还没算向量，可能漏`);

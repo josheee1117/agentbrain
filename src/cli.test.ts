@@ -766,6 +766,22 @@ test("search 结果行不带 why（§8.11.4 2026-12-01），正文用投影里�
   assert.match(s.out, /alpha 决定\[用户确认\]\[字面\+相似 1\.00\]: 发布流程改为周四冻结\n/);
 });
 
+test("search 第 9–16 名的一行版也带冲突标记：冲突留在行内，不只前 8 条有（单 62）", async () => {
+  const { own, store, put, relate } = await linkFixtureStore("search-rank-disputed");
+  const other = put("限流阈值按租户单独配置");
+  const ids = Array.from({ length: 12 }, (_, i) => put(`灰度开关第${i + 1}号规定`));
+  for (const id of ids) relate(id, "conflicts", other);
+  store.close();
+  const s = ab(["search", "灰度开关"], alpha, own);
+  assert.equal(s.code, 0, s.err);
+  const lines = s.out.split("\n");
+  const head = lines.findIndex((l) => l === "更多（第 9–12 名）:");
+  assert.ok(head > 0, s.out);
+  const brief = lines.slice(head + 1).filter((l) => /^  \[[0-9a-f]{8}\]/.test(l));
+  assert.equal(brief.length, 4, s.out);
+  for (const l of brief) assert.match(l, new RegExp(`（与 \\[${other.slice(0, 8)}\\] 冲突）: `), l);
+});
+
 test("search 前 8 条一行完整正文，第 9–16 名一行截断，再往后不出，结尾提示逐级展开", async () => {
   const { own, store, put } = await linkFixtureStore("search-rank-16");
   const long = "，后面还有很长很长的一段说明文字用来检查一行显示会截断而不是整段铺开".repeat(3);

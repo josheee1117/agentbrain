@@ -211,7 +211,6 @@ export function pinPreviousKnowledge(store: Store, themeId: string, opts: { fenc
     if (!theme.previous) throw new Error(`主题 ${themeId} 没有可回退的上一版（只有一版，或各版要点都一样）`);
     const members = theme.members.map((id) => proj.props.get(id)!);
     const memberIds = new Set(theme.members);
-    if (members.length > 0 && theme.previous.points.length === 0) throw new Error(`主题 ${themeId} 的上一版是 0 个要点的空版本，不能钉回；等后台按现在的成员重算`);
     const gone = [...new Set(theme.previous.points.flatMap((pt) => pt.cites))].filter((id) => !memberIds.has(id));
     if (gone.length) throw new Error(`上一版引用了已经不是成员的条目 ${gone.map(short).join("、")}，不能钉回；等后台按现在的成员重算`);
     const check = checkCoverage(theme.previous.points, members);

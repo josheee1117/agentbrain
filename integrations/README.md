@@ -49,7 +49,7 @@ Claude Code、Codex、Pi、opencode 和 agy 在用户发消息时调用 `ab reca
 
 `ab capture --hook` 从 stdin 读宿主给的 `session_id`、`transcript_path`、`cwd`、`hook_event_name`，只把这几个坐标写进 `~/.agentbrain/store.db`，成功时无输出。四端钩子内部异常记入账本，宿主继续执行。transcript 路径必须在该宿主自己的会话目录下（`~/.claude/projects`、`~/.codex/sessions`、`~/.codex/archived_sessions`、`~/.pi/agent/sessions`、agy 的 `brain/<id>/.system_generated/logs/transcript_full.jsonl`；opencode 写 `opencode://session/<id>`），否则不登记，防止借它把任意文件送出本机。2026-10-12 在 Linux box 上测 30 次，单次耗时（含 Node 启动）p50 120 ms、最大 155 ms。
 
-`ab work --sweep` 做三件事：处理静置 30 分钟或已结束的会话；扫描近 7 天的会话目录，补登记 hook 没生效的会话（Claude Code、Codex、Pi 扫文件，opencode 读它的 SQLite；只补 cwd 在已登记项目里的）；按仓库代码核验未确认的坑和事实（每次最多 3 条）。hook 拉起的分离进程即使被宿主杀掉，定时任务也会接上（租约 10 分钟过期后可被接管）。
+`ab work --sweep` 做三件事：处理静置 30 分钟或已结束的会话；扫描近 7 天的会话目录，补登记 hook 没生效的会话（Claude Code、Codex、Pi 扫文件，opencode 读它的 SQLite；只补 cwd 在已登记项目里的）；按仓库代码核验未确认的坑和事实（巡检每轮最多 10 条；`ab verify --changed --run` 当场最多 3 条）。hook 拉起的分离进程即使被宿主杀掉，定时任务也会接上（租约 10 分钟过期后可被接管）。
 
 到期未确认的条目**不再**由 sweep 自动归档：pitfall 和 note 90 天，decision 和 rule 180 天，期间被注入过的从最近一次注入重新计时。到期的只进 `ab review` 清单，归档要显式跑 `ab review --archive <id…>` 或 `ab review --archive --all`，用 `ab archive --reactivate <id>` 可以撤回。`ab status` 里的"到期待复审"就是这个清单的条数。
 
