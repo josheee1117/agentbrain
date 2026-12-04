@@ -1742,7 +1742,9 @@ async function knowledgePass(deps: WorkDeps, report: WorkReport, holder: string,
         result.capped = true;
         continue;
       }
+      const stats0 = { ...titler.stats };
       const titled = await titler.title(work.title, work.members.map(memberOf));
+      intake.spend(deps.store.workDb, deps.now(), titler.stats.calls - stats0.calls, titler.stats.tokens - stats0.tokens); // 只记录，不拦截
       holdsLease(deps.store.workDb, holder, deps.now());
       if (titled.ok) title = { change: { value: titled.value, by: titler.by }, snapshot: work.snapshot };
       else title = { change: { failed: true }, snapshot: work.snapshot };

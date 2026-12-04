@@ -1781,7 +1781,8 @@ async function cmdKnowledgeRetitle(parsed: { concurrency?: number; project?: str
       const { themes, ...summary } = report;
       console.log(JSON.stringify(summary));
     } else console.log(formatRetitle(report, opts.dryRun));
-    if (report.busy || report.errors > 0) process.exitCode = 1;
+    // 模型失败的主题、调用期间成员变了被丢弃的主题都没处理成：驱动脚本靠退出码判断
+    if (report.busy || report.errors > 0 || report.failed > 0 || report.stale > 0) process.exitCode = 1;
   } catch (e) {
     console.error(e instanceof Error ? e.message : String(e));
     process.exitCode = 1;
