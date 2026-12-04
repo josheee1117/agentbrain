@@ -345,7 +345,7 @@ test("⑦ ab knowledge revert 把上一版的标题一起钉回；上一版没�
   e.publish("th000001"); // v1：没有标题
   const c = e.put("c");
   e.member(c, "th000001", "join");
-  e.publish("th000001", { change: { value: "标题乙", by: { model: "m", prompt_version: "p" } }, snapshot: { basis: titleWork(e.store.project(), "th000001")!.snapshot.basis, groups: [] } }); // v2：标题乙
+  e.publish("th000001", { change: { value: "标题乙", by: { model: "m", prompt_version: "p" } }, snapshot: { basis: titleWork(e.store.project(), "th000001")!.snapshot.basis, groups: [], titleSessions: [] } }); // v2：标题乙
   assert.equal(e.title("th000001"), "标题乙");
   pinPreviousKnowledge(e.store, "th000001");
   const pin = e.derives().at(-1)!;
@@ -355,14 +355,14 @@ test("⑦ ab knowledge revert 把上一版的标题一起钉回；上一版没�
   // 上一版有标题：钉回带上
   const d = e.put("d");
   e.member(d, "th000001", "join");
-  const snap = () => ({ basis: titleWork(e.store.project(), "th000001")!.snapshot.basis, groups: [] as string[] });
+  const snap = () => ({ basis: titleWork(e.store.project(), "th000001")!.snapshot.basis, groups: [] as string[], titleSessions: [] as string[] });
   e.publish("th000001", { change: { value: "标题丙", by: { model: "m", prompt_version: "p" } }, snapshot: snap() }); // v4：标题丙（dirty 由新成员 d 引起）
   const e2 = e.put("e");
   e.member(e2, "th000001", "join");
   e.publish("th000001", { change: { value: "标题丁", by: { model: "m", prompt_version: "p" } }, snapshot: snap() });
   assert.equal(e.title("th000001"), "标题丁");
   pinPreviousKnowledge(e.store, "th000001");
-  assert.equal(e.derives().at(-1)!.title, "标题丙");
+  assert.ok(!("title" in e.derives().at(-1)!), "标题不复制到钉回事件上，沿着 pinned 取那一版现在有效的标题");
   assert.equal(e.title("th000001"), "标题丙");
   e.store.close();
 });

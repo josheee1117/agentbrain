@@ -7,7 +7,7 @@
  */
 import * as intake from "./intake.ts";
 import type { Theme } from "./l2.ts";
-import { deriveVerbatim, knowledgeTodo, publishKnowledge, publishRetitle, type KnowledgeOutcome, type KnowledgeResult } from "./knowledge.ts";
+import { deriveVerbatim, knowledgeTodo, publishKnowledge, publishRetitle, type KnowledgeOutcome, type KnowledgeResult, type TitleChange } from "./knowledge.ts";
 import { memberOf } from "./consolidate.ts";
 import type { Titler } from "./retitle.ts";
 import { newRunId, runFile, saveRunReport } from "./runs.ts";
@@ -77,7 +77,8 @@ function recordResult(report: KnowledgeBuildReport, themeId: string, title: stri
     report.rejected++;
     report.errors++;
     report.problems.push(`[${themeId}] 校验没过，没写新版: ${result.missing.slice(0, 3).join("；")}`);
-  } else if (result.outcome !== "stale") {
+  } else {
+    // --build 不带标题快照，publishKnowledge 不会返回 stale；这里只剩 version 和 check
     if (result.outcome === "version") report.versions++;
     else report.checks++;
     report.points += result.points;
@@ -249,12 +250,14 @@ export async function runKnowledgeRetitle(deps: Pick<WorkDeps, "store" | "now" |
       while (!stopped && next < chosen.length) {
         const theme = chosen[next++];
         let basis: Record<string, string>;
+        let titleSessions: string[];
         let members;
         try {
           holdsLease(store.workDb, holder, deps.now());
           const proj = store.project();
           const fresh = proj.themes.get(theme.id)!;
           basis = deriveVerbatim(fresh, proj).basis;
+          titleSessions = fresh.title_sessions;
           members = fresh.members.map((id) => memberOf(proj.props.get(id)!));
         } catch (e) {
           if (!(e instanceof LeaseLostError)) throw e;
@@ -264,14 +267,15 @@ export async function runKnowledgeRetitle(deps: Pick<WorkDeps, "store" | "now" |
         const titled = await titler.title(theme.title, members, { attempts: 2 });
         if (stopped) return; // 已失租：这个结果丢弃
         try {
-          if (!titled.ok) {
+          holdsLease(store.workDb, holder, deps.now());
+          // 模型失败也写一条 title_failed 的事件（不带标题）：ab status 看得见，重跑会重试
+          const change: TitleChange = titled.ok ? { value: titled.value, by: titler.by } : { failed: true };
+          const r = publishRetitle(store, theme.id, change, { fence: (tx) => holdsLease(tx, holder, deps.now()), run, basis, titleSessions });
+          if (r.outcome === "stale") log(theme, "stale", titled.ok ? titled.value : null);
+          else if (!titled.ok) {
             log(theme, "failed", null, titled.reason);
             if (report.failed <= RETITLE_FAIL_NOTES) report.problems.push(`[${theme.id}] 标题模型失败，跳过: ${titled.reason}`);
-            continue;
-          }
-          holdsLease(store.workDb, holder, deps.now());
-          const r = publishRetitle(store, theme.id, { value: titled.value, by: titler.by }, { fence: (tx) => holdsLease(tx, holder, deps.now()), run, basis });
-          log(theme, r.outcome === "version" ? "changed" : r.outcome === "stale" ? "stale" : "same", titled.value);
+          } else log(theme, r.outcome === "version" ? "changed" : "same", titled.value);
           holdsLease(store.workDb, holder, deps.now());
         } catch (e) {
           if (!(e instanceof LeaseLostError)) throw e;
@@ -287,7 +291,9 @@ export async function runKnowledgeRetitle(deps: Pick<WorkDeps, "store" | "now" |
     report.wallMs = Date.now() - started;
     report.calls = titler.stats.calls - stats0.calls;
     report.tokens = titler.stats.tokens - stats0.tokens;
-    if (report.run && report.changed) {
+    if (report.calls > 0) intake.spend(store.workDb, deps.now(), report.calls, report.tokens); // 只记录，和其他后台模型调用一致
+    // 新标题、同名成功、模型失败都写了带运行 id 的事件：有报告，也能整次撤销
+    if (report.run && report.changed + report.same + report.failed > 0) {
       saveRunReport(opts.home, report.run, report);
       report.file = runFile(opts.home, report.run);
     }
@@ -303,7 +309,7 @@ export function formatRetitle(r: RetitleReport, dryRun: boolean): string {
   return [
     `运行 ${r.run}：待改 ${r.pending} 个主题（已改过跳过 ${r.skipped}），这次处理 ${r.selected} 个，新标题 ${r.changed}、标题没变 ${r.same}、模型失败 ${r.failed}、调用期间成员变了丢弃 ${r.stale}，出错 ${r.errors}`,
     `模型调用 ${r.calls} 次（含重试），token ${r.tokens}，并发 ${r.concurrency}，墙钟 ${(r.wallMs / 1000).toFixed(0)} 秒`,
-    ...(r.changed ? [...(r.file ? [`逐主题结果：${r.file}`] : []), `整次撤销：ab revert ${r.run}`] : ["本次没写任何事件，没有可撤销的运行。"]),
+    ...(r.changed + r.same + r.failed > 0 ? [...(r.file ? [`逐主题结果：${r.file}`] : []), `整次撤销：ab revert ${r.run}`] : ["本次没写任何事件，没有可撤销的运行。"]),
     ...r.problems.map((p) => `问题：${p}`),
   ].join("\n");
 }

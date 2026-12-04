@@ -161,6 +161,8 @@ export type TitleChange = { value: string; by: { model: string; prompt_version: 
 export interface DraftSnapshot {
   basis: Record<string, string>;
   groups: string[];
+  /** 调模型时那个现标题的来源事件的 sessions（Theme.title_sessions）：模型读着它写新标题，新事件的依赖要并进去，清除才追得到后代标题。 */
+  titleSessions: string[];
 }
 
 const sameDraft = (draft: VerbatimDraft, snap: DraftSnapshot): boolean =>
@@ -178,7 +180,8 @@ function planOne(proj: Projection, themeId: string, run: string | undefined, cha
   // 要点相同且标题相同才算核对；标题变了算新版。模型成功给出的标题即使和现标题一样也记在版本上（title_by 是"这个模型管过这个标题"的凭证，状态行的失败率分母也是调用数）
   const unchanged = theme.knowledge !== null && samePoints(theme.knowledge.points, draft.points) && (titled === undefined || titled.value === theme.title);
   const body: DeriveBody = {
-    theme: themeId, mode: "verbatim", points: unchanged ? null : draft.points, basis: draft.basis, groups: draft.groups, sessions: draft.sessions, check,
+    theme: themeId, mode: "verbatim", points: unchanged ? null : draft.points, basis: draft.basis, groups: draft.groups,
+    sessions: titled && snapshot ? [...new Set([...draft.sessions, ...snapshot.titleSessions])].sort() : draft.sessions, check,
     // 核对事件记下它核对的是哪一版：那一版之后被 ab revert 撤销时，这条核对不能挂到更早的版本上
     ...(unchanged ? { of: theme.knowledge!.event_id } : {}),
     ...(titled && !unchanged ? { title: titled.value, title_by: titled.by } : {}),
@@ -200,7 +203,7 @@ export function titleWork(proj: Projection, themeId: string): { title: string; m
   const planned = planOne(proj, themeId, undefined);
   if (planned.result.outcome !== "version" || !planned.draft) return null;
   const theme = proj.themes.get(themeId)!;
-  return { title: theme.title, members: theme.members.map((id) => proj.props.get(id)!), snapshot: { basis: planned.draft.basis, groups: planned.draft.groups } };
+  return { title: theme.title, members: theme.members.map((id) => proj.props.get(id)!), snapshot: { basis: planned.draft.basis, groups: planned.draft.groups, titleSessions: theme.title_sessions } };
 }
 
 /**
@@ -220,16 +223,18 @@ export function publishKnowledge(store: Store, themeId: string, opts: { fence: (
 }
 
 /**
- * 只换标题：对已有知识的主题写一版 derive（要点、basis、groups 照抄当前版，title 换新，带运行 id）。
- * 现标题已经是新标题就什么都不写（返回 "clean"）；主题没有知识或没有成员也不写。
- * `basis` 是调模型时成员的 { id → fp }：写前复核，和事务里现在的成员对不上就丢掉这次结果（返回 "stale"，那个主题会标脏，排空里再改标题）。
+ * 只换标题：对已有知识的主题写一条核对形状的事件（points 为 null、of 指向当前知识版本，basis / groups 照当前版），带 title / title_by；
+ * 要点、时间、钉回标记都留在版本上，所以版本被撤销或清除时这条标题跟着失效，不会把已撤销的要点留下。
+ * 模型成功但标题和现标题相同也写（带 title_by，是"这个模型管过这个标题"的凭证，重跑据此跳过）；模型失败写 title_failed（不带标题，重跑会重试）。
+ * 主题没有知识或没有成员不写。`basis` 是调模型时成员的 { id → fp }：写前复核，和事务里现在的成员对不上就丢掉这次结果（"stale"）。
+ * `titleSessions` 是调模型时现标题来源事件的 sessions，并进新事件的 sessions。返回 "version"（标题变了）、"check"（写了但标题没变或失败）、"clean"（没写）、"stale"。
  */
-export function publishRetitle(store: Store, themeId: string, change: { value: string; by: { model: string; prompt_version: string } }, opts: { fence: (tx: DatabaseSync) => void; run: string; basis: Record<string, string> }): KnowledgeResult {
+export function publishRetitle(store: Store, themeId: string, change: TitleChange, opts: { fence: (tx: DatabaseSync) => void; run: string; basis: Record<string, string>; titleSessions: string[] }): KnowledgeResult {
   let result: KnowledgeResult = { outcome: "clean", points: 0, missing: [] };
   store.commitFrom((proj) => {
     const theme = proj.themes.get(themeId);
     const k = theme?.knowledge;
-    if (!theme || !k || k.points.length === 0 || theme.members.length === 0 || theme.title === change.value) return [];
+    if (!theme || !k || k.points.length === 0 || theme.members.length === 0) return [];
     const draft = deriveVerbatim(theme, proj);
     if (JSON.stringify(draft.basis) !== JSON.stringify(opts.basis)) {
       result = { outcome: "stale", points: 0, missing: [] };
@@ -237,10 +242,11 @@ export function publishRetitle(store: Store, themeId: string, change: { value: s
     }
     const check = checkCoverage(k.points, theme.members.map((id) => proj.props.get(id)!));
     const body: DeriveBody = {
-      theme: themeId, mode: "verbatim", points: k.points, basis: k.basis, groups: k.groups, sessions: draft.sessions, check,
-      title: change.value, title_by: change.by, run: opts.run,
+      theme: themeId, mode: "verbatim", points: null, of: k.event_id, basis: k.basis, groups: k.groups, check, run: opts.run,
+      sessions: "value" in change ? [...new Set([...draft.sessions, ...opts.titleSessions])].sort() : draft.sessions,
+      ...("value" in change ? { title: change.value, title_by: change.by } : { title_failed: true as const }),
     };
-    result = { outcome: "version", points: k.points.length, missing: [] };
+    result = { outcome: "value" in change && change.value !== theme.title ? "version" : "check", points: k.points.length, missing: [] };
     return [{ kind: "derive", project_id: theme.project_id, session_id: null, target_id: null, body }];
   }, (tx) => opts.fence(tx));
   return result;
@@ -278,9 +284,7 @@ export function pinPreviousKnowledge(store: Store, themeId: string, opts: { fenc
       // 钉回的要点来自旧版，旧版依赖的会话也要带上：清除反查靠它找到钉回版
       sessions: [...new Set([...draft.sessions, ...theme.previous.sessions])].sort(),
       pinned: theme.previous.event_id,
-      // 上一版有标题就一起钉回；没有就不带（Theme.title 取钉回那一版的标题，见 l2.ts titleOf）
-      ...(theme.previous.title !== undefined ? { title: theme.previous.title } : {}),
-      ...(theme.previous.title_by ? { title_by: theme.previous.title_by } : {}),
+      // 标题不复制：Theme.title 沿着 pinned 取钉回那一版现在有效的标题（版本自己的或它上面只改标题的事件，见 l2.ts titleOf）
       ...(opts.run ? { run: opts.run } : {}),
     };
     result = { event_id: theme.previous.event_id, points: theme.previous.points.length, missing: check.missing };
