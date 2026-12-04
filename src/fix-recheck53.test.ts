@@ -86,7 +86,7 @@ test("阻断 2：scrubRunReport 对 verdicts 行主语或目标是被清条目�
     { subject: "other1", target: "cleared1", outcome: "refines", reason: "R_目标被清" },
     { subject: "other1", target: "other2", outcome: "refines", reason: "R_无关" },
   ] };
-  const k = scrubRunReport(report, { relateHits: [], props: new Set(["cleared1"]), titleThemes: new Set(), problemIds: new Set() });
+  const k = scrubRunReport(report, { relateHits: [], props: new Set(["cleared1"]), titleThemes: new Set(), problemIds: new Set(), retitleThemes: new Set() });
   assert.equal(k, 2);
   assert.deepEqual(report.verdicts.map((v) => v.reason), ["", "", "R_无关"]);
 });

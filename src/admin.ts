@@ -27,17 +27,24 @@ export interface ReportTargets {
   titleThemes: ReadonlySet<string>;
   /** 问题清单里提到这些 id（取前 8 位）的整句换成固定说明。 */
   problemIds: ReadonlySet<string>;
+  /**
+   * 归属或知识版本被动过的主题（清除反查算出的 themes）：ab knowledge --retitle 的运行报告里这些主题的 old / title / reason 和问题行都是模型读着被清内容写的
+   * （创建者没被清、建主题标题还在时 titleThemes 不含它们），整行抹掉。
+   */
+  retitleThemes: ReadonlySet<string>;
 }
 
 /**
  * 批量运行报告（runs/<run>.json）里抹掉清除涉及的内容，返回改掉的字段数：
  * - 关系判定行（subject、target、outcome、reason）：和被抹的 relate 事件按运行号、主语、目标、结论对上，或主语、目标本身是被清条目，理由置空；
  * - 主题标题行（id 或 theme 加 title）：主题是标题被动过的那些，换成固定标题；
- * - problems：提到被清条目或这些主题的整句换成固定说明。
+ * - problems：提到被清条目或这些主题的整句换成固定说明；
+ * - 改标题的运行报告（retitle-*）：受影响主题的 old、title、reason 抹掉，提到它们的问题行也抹。
  */
 export function scrubRunReport(report: unknown, t: ReportTargets): number {
   const run = report !== null && typeof report === "object" && typeof (report as { run?: unknown }).run === "string" ? (report as { run: string }).run : null;
   const hits = new Set(run === null ? [] : t.relateHits.filter((h) => h.run === run).map((h) => `${h.subject}|${h.target}|${h.outcome}`));
+  const retitleRun = run !== null && run.startsWith("retitle-");
   const walk = (node: unknown): number => {
     if (Array.isArray(node)) return node.reduce((n: number, x) => n + walk(x), 0);
     if (node === null || typeof node !== "object") return 0;
@@ -53,10 +60,23 @@ export function scrubRunReport(report: unknown, t: ReportTargets): number {
       o.title = PURGED_THEME_TITLE;
       n++;
     }
+    if (retitleRun && typeof o.theme === "string" && t.retitleThemes.has(o.theme)) {
+      for (const key of ["old", "title"]) {
+        if (typeof o[key] === "string" && o[key] !== PURGED_THEME_TITLE) {
+          o[key] = PURGED_THEME_TITLE;
+          n++;
+        }
+      }
+      if (typeof o.reason === "string" && o.reason !== "" && typeof o.subject !== "string") {
+        o.reason = "";
+        n++;
+      }
+    }
+    const problemIds = retitleRun ? new Set([...t.problemIds, ...t.retitleThemes]) : t.problemIds;
     for (const [k, v] of Object.entries(o)) {
       if (k === "problems" && Array.isArray(v)) {
         v.forEach((line, i) => {
-          if (typeof line === "string" && line !== PROBLEM_PURGED && [...t.problemIds].some((id) => line.includes(id.slice(0, 8)))) {
+          if (typeof line === "string" && line !== PROBLEM_PURGED && [...problemIds].some((id) => line.includes(id.slice(0, 8)))) {
             v[i] = PROBLEM_PURGED;
             n++;
           }
@@ -418,8 +438,8 @@ export function purge(store: Store, home: string, sessionId: string, opts: { dro
   const dbs = files.filter((f) => !own.has(f) && !/-(wal|shm)$/.test(f) && isSqlite(f));
   const created = themesCreatedForCleared(files, home, new Set(result.props));
   const titleThemes = new Set([...result.titleThemes, ...created]);
-  const targets: ReportTargets = { relateHits: result.relateHits, props: new Set(result.props), titleThemes, problemIds: new Set([...result.props, ...titleThemes]) };
   const scanned: PurgeResult = { ...result, themes: [...new Set([...result.themes, ...created])] };
+  const targets: ReportTargets = { relateHits: result.relateHits, props: new Set(result.props), titleThemes, problemIds: new Set([...result.props, ...titleThemes]), retitleThemes: new Set(scanned.themes) };
 
   add("看板 view.html", () => removeViewFile(home));
   add("备份与库副本", () => scanBackupDbs(dbs, sessionId, opts.dropBackups));
