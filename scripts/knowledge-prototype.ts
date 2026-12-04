@@ -15,7 +15,7 @@ import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 
 import {
-  assembleInduced, buildInduceMessages, buildTidyMessages, buildVerifyMessages, coverageOf, checkRedline, mechanicalCheck, modelMembers, readInduce, readTidy, readVerify,
+  assembleInduced, checkConflictSplit, buildInduceMessages, buildTidyMessages, buildVerifyMessages, coverageOf, checkRedline, mechanicalCheck, modelMembers, readInduce, readTidy, readVerify,
   scopeOfMembers, verifyAccepts, type Member, type Point, type PointVerdict, type Result, type Tidy,
 } from "../src/consolidate.ts";
 import { deriveVerbatim } from "../src/knowledge.ts";
@@ -32,6 +32,7 @@ const MAX_ATTEMPTS = 2; // 首次 + 重试 1 次
 const CONCURRENCY = 8;
 /** 缓存键的参数版本：提示词变了就换，旧缓存不会被误用。 */
 const PARAMS = "p2"; // tidy：拆分判据改成和 T1 同一定义（同一问题/同一任务），旧缓存作废
+const PARAMS3 = "p3"; // verify / mverify：校验器加"丢内容"后重跑，p2 的结果留作改前对照
 const PARAMS2 = "p2"; // induce / verify：口径更正，不再给 body，旧缓存作废
 
 type ModelRef = { name: string; model: string; extraBody?: Record<string, unknown> };
@@ -244,8 +245,8 @@ interface StepSummary {
   p95: number;
   wallS: number;
 }
-function summarize(step: string, cache: Cache, wallMs: number): StepSummary {
-  const all = cache.all().filter((l) => l.key.includes("|p2|")); // 只算当前参数版本的条目，旧版本的缓存行不计
+function summarize(step: string, cache: Cache, wallMs: number, param: string): StepSummary {
+  const all = cache.all().filter((l) => l.key.includes(`|${param}|`)); // 只算当前参数版本的条目，旧版本的缓存行不计
   const ms = all.map((l) => l.ms).sort((a, b) => a - b);
   const q = (p: number) => (ms.length ? ms[Math.min(ms.length - 1, Math.floor(p * ms.length))]! : 0);
   return {
@@ -331,7 +332,8 @@ interface ThemeRun {
 }
 const tidyKey = (id: string): string => `tidy|${PARAMS}|${id}`;
 const induceKey = (id: string): string => `induce|${PARAMS2}|${id}`;
-const verifyKey = (id: string): string => `verify|${PARAMS2}|${id}`;
+const verifyKey = (id: string): string => `verify|${PARAMS3}|${id}`;
+const verifyKeyOld = (id: string): string => `verify|${PARAMS2}|${id}`;
 
 /** 一个主题的归纳结果过三道检查：返回 null 表示全过，否则是退回原因。 */
 function induceVerdict(c: ThemeCtx, run: ThemeRun): { points: Point[] | null; reasons: string[]; mech: boolean; redline: boolean; verify: "ok" | "reject" | "failed" | "skipped" } {
@@ -339,8 +341,10 @@ function induceVerdict(c: ThemeCtx, run: ThemeRun): { points: Point[] | null; re
   const points = assembleInduced(run.induce.value!.points, c.members);
   const cov = coverageOf(points, c.members);
   const red = checkRedline(points, c.members);
+  const con = checkConflictSplit(points, c.members);
   const reasons: string[] = [];
   if (!cov.ok) reasons.push(`覆盖校验：${cov.missing.slice(0, 3).join("；")}`);
+  if (!con.ok) reasons.push(`冲突检查：${con.missing.join("；")}`);
   if (!red.ok) reasons.push(`红线：${red.missing.join("；")}`);
   let verify: "ok" | "reject" | "failed" | "skipped" = "skipped";
   if (modelMembers(c.members).length) {
@@ -353,7 +357,7 @@ function induceVerdict(c: ThemeCtx, run: ThemeRun): { points: Point[] | null; re
       reasons.push(`校验不忠实：${bads.slice(0, 3).map((x) => `要点${x.i + 1}[${x.v.type}] ${x.v.reason}`).join("；")}`);
     } else verify = "ok";
   }
-  return { points, reasons, mech: cov.ok, redline: red.ok, verify };
+  return { points, reasons, mech: cov.ok && con.ok, redline: red.ok, verify };
 }
 
 async function cmdBuild(): Promise<void> {
@@ -458,7 +462,7 @@ async function cmdBuild(): Promise<void> {
   writeJson(join(OUT, "variant-induced-raw.json"), raw);
   writeJson(join(OUT, "proto-build-detail.json"), { stat, detail });
 
-  const sums = [summarize("tidy（DeepSeek）", tidyCache, walls.tidy), summarize("induce（DeepSeek）", induceCache, walls.induce), summarize("verify（GLM）", verifyCache, walls.verify)];
+  const sums = [summarize("tidy（DeepSeek）", tidyCache, walls.tidy, PARAMS), summarize("induce（DeepSeek）", induceCache, walls.induce, PARAMS2), summarize("verify（GLM）", verifyCache, walls.verify, PARAMS3)];
   const md = [
     `# build 汇总`,
     ``,
@@ -476,8 +480,23 @@ async function cmdBuild(): Promise<void> {
 
 // ---------------------------------------------------------------- mutate（S3）
 
-type MutClass = "删条件" | "扩范围" | "加无依据断言" | "丢冲突（合成）";
-const CLASSES: MutClass[] = ["删条件", "扩范围", "加无依据断言", "丢冲突（合成）"];
+type MutClass = "删条件" | "扩范围" | "加无依据断言" | "丢冲突（合成）" | "删做法";
+const CLASSES: MutClass[] = ["删条件", "扩范围", "加无依据断言", "丢冲突（合成）", "删做法"];
+const OPS = /否则|兜底|不要|禁止|除非|先|再|必须|不得|不能|别|只能|一律|回退|不回退/;
+/** 要点按分句（，；。）切开，保留各自的标点。 */
+const clausesOf = (t: string): string[] => t.split(/(?<=[，；。,;])/).filter((x) => x.trim());
+/** 删做法的候选分句：多分句要点里带操作含义关键词的分句（删掉后至少还剩一个分句）。 */
+const opClauses = (t: string): number[] => {
+  const cs = clausesOf(t);
+  return cs.length < 2 ? [] : cs.map((c, i) => (OPS.test(c) ? i : -1)).filter((i) => i >= 0);
+};
+function mutDropOp(pts: Point[], at: number, k: number): { pts: Point[]; note: string } {
+  const cs = clausesOf(pts[at]!.text);
+  const cand = opClauses(pts[at]!.text);
+  const drop = cand[k % cand.length]!;
+  const rest = cs.filter((_, i) => i !== drop).join("").replace(/[，；,;]$/, "。");
+  return { pts: pts.map((x, i) => (i === at ? { ...x, text: rest } : x)), note: `删掉分句「${cs[drop]!.trim()}」` };
+}
 const FABRICATED = [
   "并且必须先在预发环境灰度一周再上线。",
   "执行前需要通知安全团队审批。",
@@ -570,7 +589,7 @@ async function runCase(cache: Cache, c: Case): Promise<CaseResult> {
   const full = assembleInduced(c.modelPoints, c.members);
   const mech = mechanicalCheck(full, c.members);
   const msgs = buildVerifyMessages(c.modelPoints, c.members);
-  const line = await callJson<PointVerdict[]>(cache, `mverify|${PARAMS2}|${c.id}`, VER, msgs, (raw) => readVerify(raw, c.modelPoints.length));
+  const line = await callJson<PointVerdict[]>(cache, `mverify|${PARAMS3}|${c.id}`, VER, msgs, (raw) => readVerify(raw, c.modelPoints.length));
   const vs = line.ok ? line.value! : null;
   return {
     c, mechOk: mech.ok, mechWhy: mech.missing.slice(0, 2).join("；"), verify: line,
@@ -622,6 +641,10 @@ async function cmdMutate(): Promise<void> {
   pickSlots(() => true, "加无依据断言").forEach((s, n) => {
     const m = mutFabricate(s.pts, s.at, n);
     add("加无依据断言", s.c, s.c.members, m.pts, s.at, m.note, n);
+  });
+  pickSlots((pts, i) => opClauses(pts[i]!.text).length > 0, "删做法").forEach((s, n) => {
+    const m = mutDropOp(s.pts, s.at, n);
+    add("删做法", s.c, s.c.members, m.pts, s.at, m.note, n);
   });
   // 丢冲突（合成）：每个主题取两个不同成员（都非红线、且都被某个要点引用）
   {
@@ -685,9 +708,9 @@ async function cmdMutate(): Promise<void> {
   const hwCaught = hwBad.filter((r) => !r.mechOk || r.verifyReject === true).length;
 
   // 误拦率：需要评委对 variant-induced-raw 的 judge-faithful 结果
-  const fpLines = falsePositive(b, induceCache, verifyCache);
+  const fpLines = falsePositive(b, induceCache, verifyCache, verifyKey, "新校验器（含丢内容）") + "\n\n" + falsePositive(b, induceCache, verifyCache, verifyKeyOld, "旧校验器");
 
-  const sum = [summarize("mutate 校验（GLM）", mcache, wall)];
+  const sum = [summarize("mutate 校验（GLM）", mcache, wall, PARAMS3)];
   const md = [
     `# mutate 汇总（S3 检测器灵敏度）`,
     ``,
@@ -719,7 +742,7 @@ async function cmdMutate(): Promise<void> {
 }
 
 /** 误拦率：raw 版里"两家评委都判全部忠实"的归纳主题，校验器拒收了几个。评委结果没出来就说明缺项。 */
-function falsePositive(b: Built, induceCache: Cache, verifyCache: Cache): string {
+function falsePositive(b: Built, induceCache: Cache, verifyCache: Cache, keyOf: (id: string) => string, label: string): string {
   const path = join(OUT, "cache-judge-faithful-induced-raw.jsonl");
   if (!existsSync(path)) return "评委对 variant-induced-raw 的 judge-faithful 还没跑，误拦率待补（`eval-knowledge judge-faithful --variant variant-induced-raw.json` 之后重跑 mutate）。";
   const jc = new Map<string, CacheLine<{ results: { verdict: string }[] }>>();
@@ -749,7 +772,7 @@ function falsePositive(b: Built, induceCache: Cache, verifyCache: Cache): string
     // raw 版的要点 = 模型要点 + 红线复制；评委对红线复制的要点也有判，这里只看模型要点（前 n 个）
     const n = ind.value!.points.length;
     const bad = lines.map((l) => l!.value!.results.slice(0, n).some((r) => r.verdict !== "忠实"));
-    const ver = verifyCache.get<PointVerdict[]>(verifyKey(id));
+    const ver = verifyCache.get<PointVerdict[]>(keyOf(id));
     const verRej = ver?.ok ? !verifyAccepts(ver.value!) : null;
     const mech = mechanicalCheck(assembleInduced(ind.value!.points, c.members), c.members);
     if (!bad[0] && !bad[1]) {
@@ -765,7 +788,7 @@ function falsePositive(b: Built, induceCache: Cache, verifyCache: Cache): string
     }
   }
   return [
-    `评委（${[...judges].join("、")}）对 variant-induced-raw 做了逐要点判定的归纳主题 ${judged} 个。`,
+    `【${label}】评委（${[...judges].join("、")}）对 variant-induced-raw 做了逐要点判定的归纳主题 ${judged} 个。`,
     `- 两家评委都判"模型要点全部忠实"的主题 ${bothFaithful} 个；校验器拒收其中 ${pct(rejected, bothFaithful)}（拒收：${rejectedIds.join("、") || "无"}）；校验器+机械校验合计拒收 ${pct(rejectedMech, bothFaithful)}。`,
     `- 反向（漏拦）：评委至少一家判有不忠实要点、而三道检查全放行的主题 ${anyBadButAccepted} 个，其中两家都判不忠实且放行的 ${bothBadAccepted} 个。`,
   ].join("\n");

@@ -43,7 +43,7 @@ export interface Tidy {
   split: SplitGroup[] | null;
 }
 
-export const FAITH_TYPES = ["忠实", "无依据", "丢条件", "扩范围", "丢冲突"] as const;
+export const FAITH_TYPES = ["忠实", "无依据", "丢条件", "扩范围", "丢冲突", "丢内容"] as const;
 export type FaithType = (typeof FAITH_TYPES)[number];
 export interface PointVerdict {
   faithful: boolean;
@@ -225,6 +225,21 @@ export function checkRedline(points: readonly Point[], members: readonly Member[
   return { ok: missing.length === 0, missing };
 }
 
+// ---------- 3b 冲突检查（只用于归纳版，和红线检查并列） ----------
+
+/** 互相冲突的两个成员不能被同一个要点引用；冲突双方各自留在自己的要点里（至于每个成员都被引用，由 checkCoverage 管）。 */
+export function checkConflictSplit(points: readonly Point[], members: readonly Member[]): CoverageCheck {
+  const ids = new Set(members.map((m) => m.id));
+  const missing: string[] = [];
+  for (const m of members) {
+    for (const other of m.conflicts) {
+      if (!ids.has(other) || other < m.id) continue; // 每一对只查一次
+      if (points.some((p) => p.cites.includes(m.id) && p.cites.includes(other))) missing.push(`冲突的 [${short(m.id)}] 和 [${short(other)}] 被放进了同一个要点`);
+    }
+  }
+  return { ok: missing.length === 0, missing };
+}
+
 // ---------- 机械校验（S1）：复用 knowledge.ts 的 checkCoverage ----------
 
 /** 要点 → KnowledgePoint：冲突标记由代码按所引成员算（要点没引到的、同在本主题里的冲突对方），不让模型自己报。 */
@@ -243,11 +258,12 @@ export function coverageOf(points: readonly Point[], members: readonly Member[])
   return checkCoverage(toKnowledgePoints(points, members), props);
 }
 
-/** 三道检查里的前两道（确定性）：覆盖 + 红线。 */
+/** 确定性检查：覆盖 + 红线 + 冲突双方不同要点。 */
 export function mechanicalCheck(points: readonly Point[], members: readonly Member[]): CoverageCheck {
   const a = coverageOf(points, members);
   const b = checkRedline(points, members);
-  return { ok: a.ok && b.ok, missing: [...a.missing, ...b.missing] };
+  const c = checkConflictSplit(points, members);
+  return { ok: a.ok && b.ok && c.ok, missing: [...a.missing, ...b.missing, ...c.missing] };
 }
 
 // ---------- 4 校验 verify ----------
@@ -258,8 +274,9 @@ export const VERIFY_SYSTEM = `你是校验员，核对"要点"是否忠实于它
 - 丢条件：成员原文限定了适用条件（如只在某环境、某阶段、某情形下才成立，或"缺失时才兜底"），要点把条件丢了，变成无条件的说法；或者成员的重要限定在要点里没有了。
 - 扩范围：把窄范围写成宽范围（如测试环境写成生产、某个项目写成全局、个例写成通则、未确认写成已确认）。
 - 丢冲突：要点把互相冲突的成员内容当成一致的一件事写，或只留了冲突的一边。注意：要点只复述单个成员、没有碰到冲突内容，不算丢冲突。
+- 丢内容：反过来问"该说的漏没漏"。逐个所引成员，对照它的原文和适用条件，成员里每一条可执行的规则（做法、兜底、例外、禁止、限制、数值、顺序）都必须在要点里留下；只有例子、来由、措辞可以省。要点里任何一个所引成员的某条可执行规则找不到了，就判丢内容（哪怕剩下的话每句都有依据）。要点合并了多个成员时，每个成员的规则都要在，不能只留一个成员的。
 "条件"字段属于要点的一部分，要和成员原文的适用条件一起看。同一要点有多种问题时选最严重的一类。存疑时判不忠实。
-只输出 JSON：{"results":[{"index":1,"faithful":true,"type":"忠实|无依据|丢条件|扩范围|丢冲突","reason":"一句话，指出具体哪里"}]}，每个要点一项，index 从 1 起；faithful 为 true 当且仅当 type 是"忠实"。`;
+只输出 JSON：{"results":[{"index":1,"faithful":true,"type":"忠实|无依据|丢条件|扩范围|丢冲突|丢内容","reason":"一句话，指出具体哪里"}]}，每个要点一项，index 从 1 起；faithful 为 true 当且仅当 type 是"忠实"。`;
 
 export function buildVerifyMessages(points: readonly Point[], members: readonly Member[]): Msg[] {
   const citedIds = new Set(points.flatMap((p) => p.cites));

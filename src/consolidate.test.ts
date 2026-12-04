@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  assembleInduced, buildInduceMessages, buildTidyMessages, buildVerifyMessages, checkRedline, mechanicalCheck, parseInduce, parseTidy, parseVerify, readInduce,
+  assembleInduced, checkConflictSplit, buildInduceMessages, buildTidyMessages, buildVerifyMessages, checkRedline, mechanicalCheck, parseInduce, parseTidy, parseVerify, readInduce,
   readTidy, verifyAccepts, MAX_TITLE, type Member, type Point,
 } from "./consolidate.ts";
 
@@ -115,12 +115,15 @@ test("覆盖校验：成员没被引用、条件没进要点、引用不是成�
   assert.match(mechanicalCheck(ghost, members).missing.join(), /不是当前成员/);
 });
 
-test("覆盖校验：冲突双方分在两个要点时由代码补冲突标记；合并进一个要点也过", () => {
+test("覆盖校验：冲突双方分在两个要点时由代码补冲突标记；合并进一个要点现在不过（冲突检查）", () => {
   const X = mem("xxxxxxxx-1", { conflicts: ["yyyyyyyy-2"] });
   const Y = mem("yyyyyyyy-2", { conflicts: ["xxxxxxxx-1"] });
   const apart: Point[] = [{ text: "x", cites: [X.id], conditions: [], scope: null }, { text: "y", cites: [Y.id], conditions: [], scope: null }];
   assert.equal(mechanicalCheck(apart, [X, Y]).ok, true);
-  assert.equal(mechanicalCheck([{ text: "x和y", cites: [X.id, Y.id], conditions: [], scope: null }], [X, Y]).ok, true);
+  const merged = mechanicalCheck([{ text: "x和y", cites: [X.id, Y.id], conditions: [], scope: null }], [X, Y]);
+  assert.equal(merged.ok, false);
+  assert.match(merged.missing.join(), /同一个要点/);
+  assert.equal(checkConflictSplit(apart, [X, Y]).ok, true);
   assert.equal(mechanicalCheck([apart[0]!], [X, Y]).ok, false, "冲突的另一边没留下");
 });
 
@@ -132,6 +135,7 @@ test("verify：解析逐要点结果，数量、闭集、faithful 与 type 一�
   assert.equal(verifyAccepts(parseVerify({ results: [ok.results[0]] }, 1)!), true);
   assert.equal(parseVerify(ok, 3), null, "数量不对");
   assert.equal(parseVerify("坏", 1), null);
+  assert.equal(parseVerify({ results: [{ faithful: false, type: "丢内容", reason: "缺兜底" }] }, 1)?.[0]?.type, "丢内容");
   assert.equal(parseVerify({ results: [{ faithful: true, type: "还行", reason: "" }] }, 1), null, "type 不在闭集");
   assert.equal(parseVerify({ results: [{ faithful: true, type: "丢条件", reason: "" }] }, 1), null, "faithful 与 type 矛盾");
   assert.equal(parseVerify({ results: [{ faithful: "是", type: "忠实", reason: "" }] }, 1), null, "faithful 不是布尔");
