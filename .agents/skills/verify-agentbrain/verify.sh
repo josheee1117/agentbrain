@@ -119,6 +119,10 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     # B2：标脏与原句知识。knowledge.test.ts 覆盖生成、条件覆盖校验拒收坏输出、早停与新版、六类变化追踪、排空循环里的位置、批量命令与撤销（假模型、零模型调用）；
     # knowledge-cli.test.ts 真跑 ab 子进程：relate --backfill → themes --backfill → knowledge --build → ab get 主题 → 改标签后 ab work --drain 只写核对事件 → ab revert
     step knowledge node --test src/knowledge.test.ts src/knowledge-cli.test.ts
+    # 单 63：主题标题跟着成员走。retitle.test.ts 覆盖排空里出新版换标题、只写核对不调模型、写前复核丢弃、模型失败照常出原句版、排空截止不发起新调用、
+    # --retitle 写新版/重跑跳过/撤销回原标题/并发与失租、ab knowledge revert 钉回标题（假模型只放在边界）；consolidate.test.ts 固定提示词指纹；
+    # retitle-cli.test.ts 真跑 ab 子进程（本机假网关）：--retitle → search / get 显示新标题 → status 新行 → ab revert 回到原标题。真模型端到端见 `verify.sh retitle-live`
+    step retitle node --test src/retitle.test.ts src/retitle-cli.test.ts src/consolidate.test.ts
     # 单 44（修单 35/36 复审与 B2 向内审查）：多目标题复核结论保留目标、交叉改判降 unsure、备用渠道溯源、回填失租记账、撤销建题运行回到待判、主题回填与知识构建失租仍写报告、
     # 核对事件绑定被核对版本（revert 后不嫁接旧版）、覆盖校验、预演报错不留临时快照（真实 CLI 看 TMPDIR）、knowledge --build 不查钥匙串（真实 CLI + 记录用的 security 桩）
     # B3：清除反查。会话 C 判关系并建主题、知识版本引用 a、b：清除 C 后两端 relate 理由、主题标题、知识原句都抹空，主题标脏后重算；清除 A 后 a 的正文、知识里 a 的原句、runs 报告里 a 的内容都没了；
@@ -805,8 +809,18 @@ import('$ROOT/src/store.ts').then(({ Store }) => {
     tail -8 "$EV/team.log"
     emit team "$([ $c = 0 ] && echo pass || echo fail)" "$EV/team.log"
     exit $c ;;
+  retitle-live)
+    # 单 63 真实端到端：正式库只读复制 → ab knowledge --retitle（真标题模型，经 Magpie 网关）→ search/get 新标题 → ab revert → 再跑 → 改 5 个主题成员 ab work --drain 量耗时 → status → 全量估算。
+    # 网关不通或钥匙串没有密钥记 blocked（退出码 75），不降级成假模型。会花真实模型额度，墙钟约半小时。
+    shift || true
+    mkdir -p "$EV/retitle-live"
+    if [ $DRY = 1 ]; then emit retitle-live dry-run "node --experimental-strip-types .agents/skills/verify-agentbrain/retitle-live.ts --evidence $EV/retitle-live $*"; exit 0; fi
+    node --experimental-strip-types .agents/skills/verify-agentbrain/retitle-live.ts --evidence "$EV/retitle-live" "$@" >"$EV/retitle-live.log" 2>&1; c=$?
+    tail -12 "$EV/retitle-live.log"
+    emit retitle-live "$([ $c = 0 ] && echo pass || { [ $c = 75 ] && echo blocked || echo fail; })" "$EV/retitle-live.log"
+    exit $([ $c = 75 ] && echo 0 || echo $c) ;;
   cleanup)
     # kills nothing by name; only removes scratch dirs this script created. Evidence kept.
     [ -f "${TMPDIR:-/tmp}/verify-agentbrain.scratch" ] && { d=$(cat "${TMPDIR:-/tmp}/verify-agentbrain.scratch"); [ $DRY = 1 ] && emit cleanup dry-run "rm -r $d" || { rm -rf "$d"; rm "${TMPDIR:-/tmp}/verify-agentbrain.scratch"; emit cleanup pass "removed $d"; }; } || emit cleanup pass nothing-to-clean ;;
-  *) echo "usage: verify.sh doctor|run|hosts [claude codex pi opencode]|team [pi codex claude]|cleanup [--dry-run]" >&2; exit 2 ;;
+  *) echo "usage: verify.sh doctor|run|hosts [claude codex pi opencode]|team [pi codex claude]|retitle-live [--limit N]|cleanup [--dry-run]" >&2; exit 2 ;;
 esac

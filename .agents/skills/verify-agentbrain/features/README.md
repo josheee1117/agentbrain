@@ -18,6 +18,7 @@
 | recall-hook | [recall-hook.md](recall-hook.md) | 首轮偏好和引用说明，后续条件触发，五宿主钩子合同。 |
 | opencode-host | [opencode-host.md](opencode-host.md) | OpenCode 宿主接入、v2 插件召回、SQLite 会话捕获与子代理隔离 |
 | agy-host | [agy-host.md](agy-host.md) | Antigravity 宿主三处接入（CLI、IDE、T3 动态实例）：完整日志发现与 sweep、摘要副本只读、冲突跳过、去噪与分处诊断（含插件状态） |
+| 知识层与主题标题 | [knowledge.md](knowledge.md) | 主题知识版本（原句）、排空里按成员重写主题标题、`ab knowledge --retitle` 批量改标题与整次撤销、`ab knowledge revert` 钉回标题、清除反查抹标题、`ab status` 知识标题行 |
 | work | [work.md](work.md) | 后台抽取、单实例租约、代码核验、跨会话印证、引用对账与生命周期。 |
 | curate / review | [curate.md](curate.md) | 未确认条目审稿建议、审稿回滚、worker 原话审计与到期复审；旧候选区条目只读对照 |
 | view | [view.md](view.md) | 手动生成本地 HTML 记忆看板（概览、关联图、注入/引用统计） |
