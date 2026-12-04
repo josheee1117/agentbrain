@@ -282,8 +282,10 @@ export function statusReport(store: Store, ctx: StatusContext): string {
     const conflicts = proj.conflict_pairs.length;
     const stale = all.filter(p => p.state === "active" && staleWarning(p)).length;
     const due = reviewList(all, store.usage(), ctx.now, sourceClock()).length;
+    const titling = titleStats(proj.titling, ctx.now);
     const todo = [
       hookErrorWarning(ctx),
+      titling.failRate !== null && titling.failRate > TITLE_FAIL_RATE_MAX ? `标题模型失败率 ${Math.round(titling.failRate * 100)}%（${titling.failed}/${titling.changed + titling.failed}，近 7 天）：检查 ${"knowledge.json"} 的模型和网关，失败的主题标题还是旧的` : "",
       ...agy.todo,
       schema.readOnly ? `库版本 ${schema.version} 比代码支持的 ${schema.supported} 新：这份代码只能读不能写，先更新 ab 的代码` : "",
       proj.unknown ? `库里有 ${proj.unknown} 条这份代码不认识的事件，它们没有生效：更新 ab 的代码` : "",
@@ -318,6 +320,7 @@ export function statusReport(store: Store, ctx: StatusContext): string {
         `opencode: ${opencode}`,
         ...agy.lines,
         `清单: ${problems.length ? problems.join("；") : "全部可解析"}`,
+        `知识标题: 近 7 天改标题 ${titling.changed} 次，标题失败 ${titling.failed} 次`,
         ...sedimentLines(store, ctx.chatConfig, ctx.now),
         ...probLines,
         ...orphanLines,
@@ -325,6 +328,19 @@ export function statusReport(store: Store, ctx: StatusContext): string {
       ].join("\n")
     );
   }
+}
+
+/** 标题模型失败率超过这个值（且样本 ≥ TITLE_FAIL_MIN_CALLS）就列进"要处理"。 */
+const TITLE_FAIL_RATE_MAX = 0.2;
+const TITLE_FAIL_MIN_CALLS = 10;
+
+/** 近 7 天改标题几次、标题失败几次（投影里没被撤销、没被清除的版本）；失败率 = M/(N+M)，N+M 不到 10 次不算。 */
+export function titleStats(titling: readonly { ts: string; failed: boolean }[], now: Date): { changed: number; failed: number; failRate: number | null } {
+  const since = new Date(now.getTime() - 7 * 86_400_000).toISOString();
+  const recent = titling.filter((t) => t.ts >= since);
+  const failed = recent.filter((t) => t.failed).length;
+  const changed = recent.length - failed;
+  return { changed, failed, failRate: recent.length >= TITLE_FAIL_MIN_CALLS ? failed / recent.length : null };
 }
 
 /** 失败窗口只看近 7 天：老失败会被 30 天保留期清掉之前一直挂着，状态栏不该常亮警告。 */

@@ -24,7 +24,8 @@ import { allowedTranscript } from "./transcript-file.ts";
 import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
 import { formatSceneBackfill, runSceneBackfill } from "./scene-backfill.ts";
 import { formatThemeBackfill, planThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
-import { formatKnowledgeBuild, planKnowledgeBuild, runKnowledgeBuild } from "./knowledge-build.ts";
+import { formatKnowledgeBuild, formatRetitle, planKnowledgeBuild, runKnowledgeBuild, runKnowledgeRetitle } from "./knowledge-build.ts";
+import { createTitler } from "./retitle.ts";
 import { pinPreviousKnowledge } from "./knowledge.ts";
 import { formatKnowledgeUpdates, themeLine as themeRow, themesOfHits, themesOfScenes } from "./knowledge-read.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
@@ -1710,14 +1711,16 @@ async function cmdThemes(argv: string[]): Promise<void> {
   }
 }
 
-const KNOWLEDGE_USAGE = "用法: ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json] | ab knowledge revert <主题 id 前缀>";
+const KNOWLEDGE_USAGE = "用法: ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json] | ab knowledge --retitle [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json] | ab knowledge revert <主题 id 前缀>";
 
 /** ab knowledge 的参数校验：非法输入在这里一次拒掉，之后相信合同。 */
-function parseKnowledgeArgs(argv: string[]): { project?: string; limit?: number; dryRun: boolean; json: boolean } {
+function parseKnowledgeArgs(argv: string[]): { retitle: boolean; concurrency?: number; project?: string; limit?: number; dryRun: boolean; json: boolean } {
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
       build: { type: "boolean", default: false },
+      retitle: { type: "boolean", default: false },
+      concurrency: { type: "string" },
       project: { type: "string" },
       limit: { type: "string" },
       "dry-run": { type: "boolean", default: false },
@@ -1726,17 +1729,21 @@ function parseKnowledgeArgs(argv: string[]): { project?: string; limit?: number;
     strict: true,
     allowPositionals: true,
   });
-  if (!values.build || positionals.length) die(KNOWLEDGE_USAGE);
+  if (values.build === values.retitle || positionals.length) die(KNOWLEDGE_USAGE);
   const limit = values.limit === undefined ? undefined : Number(values.limit);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
-  return { project: values.project, limit, dryRun: values["dry-run"] === true, json: values.json === true };
+  const concurrency = values.concurrency === undefined ? undefined : Number(values.concurrency);
+  if (concurrency !== undefined && (!values.retitle || !Number.isInteger(concurrency) || concurrency < 1)) die("--concurrency 只能和 --retitle 一起用，且必须是正整数");
+  return { retitle: values.retitle === true, concurrency, project: values.project, limit, dryRun: values["dry-run"] === true, json: values.json === true };
 }
 
 /** ab knowledge --build：存量主题的原句知识批量生成（B2）。零模型，derive 事件带运行 id，ab revert 整次撤销。 */
-function cmdKnowledge(argv: string[]): void {
+async function cmdKnowledge(argv: string[]): Promise<void> {
   if (argv[0] === "revert") return cmdKnowledgeRevert(argv.slice(1));
-  const { json, ...parsed } = parseKnowledgeArgs(argv);
-  const opts = { ...parsed, home: home() };
+  const { json, retitle, ...parsed } = parseKnowledgeArgs(argv);
+  if (retitle) return cmdKnowledgeRetitle(parsed, json);
+  const { concurrency: _unused, ...rest } = parsed;
+  const opts = { ...rest, home: home() };
   // 预演只算计划：读快照，不创建、不迁移真实库
   const handle = opts.dryRun ? openReadOnlySnapshot(home(), "ab-knowledge-ro-") : null;
   const store = handle?.store ?? open();
@@ -1752,6 +1759,30 @@ function cmdKnowledge(argv: string[]): void {
     if (report.busy || report.errors > 0) process.exitCode = 1; // 驱动脚本靠退出码判断有没有主题没处理成
   } catch (e) {
     // 不能在这里 die()：process.exit 会跳过 finally，预演的只读快照就留在系统临时目录里
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exitCode = 1;
+  } finally {
+    if (handle) handle.cleanup();
+    else store.close();
+  }
+}
+
+/** ab knowledge --retitle（单 63）：对已有知识的主题调标题模型换标题，并发调用、逐主题串行提交，derive 事件带运行 id，ab revert 整次撤销。 */
+async function cmdKnowledgeRetitle(parsed: { concurrency?: number; project?: string; limit?: number; dryRun: boolean }, json: boolean): Promise<void> {
+  const titler = createTitler(home());
+  if (titler === null) die(`没有 ${join(home(), "knowledge.json")}：先配置标题模型（baseUrl、model、keyService，可选 extraBody、timeoutMs、concurrency）`);
+  if ("error" in titler) die(titler.error);
+  const opts = { ...parsed, home: home() };
+  const handle = opts.dryRun ? openReadOnlySnapshot(home(), "ab-knowledge-ro-") : null;
+  const store = handle?.store ?? open();
+  try {
+    const report = await runKnowledgeRetitle({ store, now: () => new Date(), afterRelease: () => kickIfPending(store), titler }, opts);
+    if (json) {
+      const { themes, ...summary } = report;
+      console.log(JSON.stringify(summary));
+    } else console.log(formatRetitle(report, opts.dryRun));
+    if (report.busy || report.errors > 0) process.exitCode = 1;
+  } catch (e) {
     console.error(e instanceof Error ? e.message : String(e));
     process.exitCode = 1;
   } finally {
@@ -2214,6 +2245,12 @@ function captureManually(input: string, values: { transcript?: string; cwd?: str
   }
 }
 
+/** 排空里改标题用的模型：没有 knowledge.json 就是不改标题；配置坏了或没有密钥报在排空问题里。 */
+function titlerDeps(): Pick<WorkDeps, "titler" | "titlerError"> {
+  const t = createTitler(home());
+  return t === null ? {} : "error" in t ? { titlerError: t.error } : { titler: t };
+}
+
 function workDeps(store: Store, afterRelease?: () => void): WorkDeps {
   const cfg = loadChatConfig(home());
   // 主渠道与备用渠道串成一条链；备用渠道读不到 key 就跳过它（chatChain 负责）
@@ -2230,6 +2267,7 @@ function workDeps(store: Store, afterRelease?: () => void): WorkDeps {
     afterRelease,
     debugDir: process.env.AB_DEBUG === "1" ? join(home(), "debug") : undefined,
     // 话题结束时一步式沉淀（§8.6）：extract.json "topic": true 才开（默认关）
+    ...titlerDeps(),
     ...(topicEnabled(home()) ? { topic: { run: newTopicRun(new Date()), chatFor: topicChatFor(home()), save: (r) => void saveTopicReport(home(), r) } } : {}),
   };
 }
@@ -2317,7 +2355,7 @@ async function cmdWork(argv: string[]): Promise<void> {
         Object.values(r.relate).some(Boolean) ? `关系判定: 重复 ${r.relate.duplicate}（两端有已确认条目的只标疑似重复，不并入），补充 ${r.relate.refines}，替代 ${r.relate.supersedes}，冲突 ${r.relate.conflicts}，无关 ${r.relate.unrelated}，拿不准 ${r.relate.unsure}，并入后跨会话印证转正 ${r.relate.corroborated}，出错 ${r.relate.errors}` : "",
         r.recheck.asked ? `关系复核（duplicate / supersedes 写前单对再问）: ${formatRecheck(r.recheck)}，其中复核调用失败 ${r.recheck.failed} 次` : "",
         Object.values(r.theme).some(Boolean) ? `主题归属: 判过 ${r.theme.judged} 条，新建主题 ${r.theme.created} 个，加入 ${r.theme.joined} 次，退出 ${r.theme.left} 次，出错 ${r.theme.errors}` : "",
-        Object.values(r.knowledge).some(Boolean) ? `知识版本: 新版 ${r.knowledge.derived} 个主题，只核对 ${r.knowledge.checked} 个，校验没过 ${r.knowledge.rejected} 个` : "",
+        Object.values(r.knowledge).some(Boolean) ? `知识版本: 新版 ${r.knowledge.derived} 个主题，只核对 ${r.knowledge.checked} 个，校验没过 ${r.knowledge.rejected} 个${r.knowledge.retitled || r.knowledge.titleFailed || r.knowledge.stale ? `；换标题 ${r.knowledge.retitled} 次，标题模型失败 ${r.knowledge.titleFailed} 次，调用期间成员变了丢弃 ${r.knowledge.stale} 次` : ""}` : "",
         r.drain ? `排空: ${r.drain.rounds} 轮，${{ empty: "没有待判了", capped: "撞上墙钟上限，标记留着等下次", errors: "判定出错，标记留着等下次" }[r.drain.outcome]}` : "",
         (values.sweep || Object.values(r.verify).some(Boolean)) ? `代码核验: 转正 ${r.verify.verified}，与代码不符 ${r.verify.contradicted}，代码无法核验 ${r.verify.not_verifiable}，证据不足 ${r.verify.inconclusive}，出错 ${r.verify.errors}` : "",
         r.lifecycle
@@ -2616,6 +2654,8 @@ const USAGE = `用法:
                                     存量主题归属回填：给已判过关系的 active 条目判属于哪些主题（一条可属多个；没有讲同一件事的邻居就不入主题）；join / leave 事件带运行 id，逐条结论写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待判数与预计调用次数，不调模型；有一批模型没判成退出码为 1
   ab knowledge revert <主题 id 前缀>
                                     把该主题钉回上一版知识（写一个 derive 事件），直到它的依据（成员或成员内容）下次变化时后台自动重算；不是永久钉住；上一版引用了已退出的条目时拒绝
+  ab knowledge --retitle [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json]
+                                    用 <home>/knowledge.json 配的标题模型，给已有知识的主题按全部成员重写标题（并发调用，逐主题提交）；写带运行 id 的新版，ab revert <run> 整次撤销，重跑跳过已改过的
   ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json]
                                     存量主题的原句知识批量生成：给脏主题（没有知识、成员或成员内容变了）用成员原句生成要点（引用、适用条件、场景、冲突），不调模型；内容没变只写核对事件；derive 事件带运行 id，逐主题结果写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待处理主题数；有主题没过校验退出码为 1。后台排空自己维护新增主题的知识，存量主题（批量运行建立、从没有过知识）留给本命令
   ab revert <run> [--dry-run] [--reason <文字>]
@@ -2844,7 +2884,7 @@ async function main(): Promise<void> {
     if (cmd === "revert") return cmdRevert(rest);
     if (cmd === "scenes") return await cmdScenes(rest);
     if (cmd === "themes") return await cmdThemes(rest);
-    if (cmd === "knowledge") return cmdKnowledge(rest);
+    if (cmd === "knowledge") return await cmdKnowledge(rest);
     if (cmd === "guidance") return cmdGuidance(rest);
     if (cmd === "audit") return cmdAudit(rest);
     if (cmd === "status" || cmd === "doctor") return cmdStatus(rest);

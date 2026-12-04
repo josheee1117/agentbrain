@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { Store } from "./store.ts";
 import { backup, purge, restore } from "./admin.ts";
 import { relateInput, type DeriveBody, type MemberBody, type RelateBody, type RememberBody } from "./l2.ts";
-import { backgroundKnowledgeTodo, publishKnowledge } from "./knowledge.ts";
+import { backgroundKnowledgeTodo, publishKnowledge, titleWork } from "./knowledge.ts";
 import { PURGED_THEME_TITLE } from "./purge-scope.ts";
 import { revertRun } from "./runs.ts";
 
@@ -256,4 +256,31 @@ test("真实 ab purge（伪终端里输入会话 id 确认）：事件、ab get�
   const get = spawnSync(process.execPath, [CLI, "get", "th000001"], { env, encoding: "utf8" });
   assert.ok(get.stdout.includes("主题") && !get.stdout.includes("SENT_标题") && !get.stdout.includes("原句 甲"), get.stdout);
   assert.ok(!readFileSync(report, "utf8").includes(TITLE));
+});
+
+test("清除会话后，由它的成员生成的标题消失，标题回落到更早的未清除版本；清除后的投影和事件里没有残留", () => {
+  const e = env();
+  const by = { model: "m", prompt_version: "p" };
+  const b = e.put("sess-B", B_TEXT);
+  e.member(b, "th000001", null, { title: "建主题时的标题" });
+  const retitle = (value: string) => {
+    const w = titleWork(e.store.project(), "th000001")!;
+    publishKnowledge(e.store, "th000001", { fence: () => {}, title: { change: { value, by }, snapshot: w.snapshot } });
+  };
+  retitle("早标题_只依赖乙"); // v1：成员只有 b，依赖会话只有 B
+  const a = e.put("sess-A", A_TEXT);
+  e.member(a, "th000001", null, { peer: true });
+  retitle("SENT_新标题_含甲的内容"); // v2：成员有 a，依赖会话含 A
+  assert.equal(e.store.project().themes.get("th000001")!.title, "SENT_新标题_含甲的内容");
+  assert.equal(e.residue("SENT_新标题", "derive"), 1);
+
+  purge(e.store, e.dir, "sess-A", { dropBackups: false });
+
+  assert.equal(e.residue("SENT_新标题"), 0, "标题字段随版本一起抹了");
+  const P = e.store.project();
+  const t = P.themes.get("th000001")!;
+  assert.equal(t.title, "早标题_只依赖乙", "回落到更早的未清除版本");
+  assert.deepEqual(P.titling.length, 1, "被抹版本不再算改标题");
+  assert.ok(e.derives().some((d) => d.scrubbed === true && !("title" in d) && !("title_by" in d)));
+  e.store.close();
 });

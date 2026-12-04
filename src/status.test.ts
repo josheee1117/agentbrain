@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store, SCHEMA_VERSION } from "./store.ts";
-import type { RememberBody } from "./l2.ts";
+import type { DeriveBody, RememberBody } from "./l2.ts";
 import { fmtCounts, statusReport, type StatusContext } from "./status.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-status-")));
@@ -160,4 +160,31 @@ test("§12.6.7 T5：失败窗口列出时间、宿主、错误码和原因；孤
   assert.match(out, /^孤立项目 4 个（库里有、清单里没有，改名或删除了？）: o1 0 条、o2 0 条、o3 0 条、o4 0 条$/m);
   assert.doesNotMatch(out, /^孤立项目: /m);
   s.close();
+});
+
+function deriveWith(s: Store, over: Partial<DeriveBody>): void {
+  s.commit([{ kind: "derive", project_id: null, session_id: null, target_id: null, body: { theme: "th000001", mode: "verbatim", points: [], basis: {}, groups: [], sessions: [], check: { ok: true, missing: [] }, ...over } }], () => {});
+}
+const by = { model: "m", prompt_version: "p" };
+
+test("知识标题行：近 7 天改标题 N 次、标题失败 M 次；7 天前的不算；失败率 >20% 且 N+M ≥ 10 才进要处理", () => {
+  const s = new Store(":memory:", ":memory:");
+  assert.match(statusReport(s, ctx()), /^知识标题: 近 7 天改标题 0 次，标题失败 0 次$/m);
+  for (let i = 0; i < 8; i++) deriveWith(s, { title: `标题${i}`, title_by: by });
+  for (let i = 0; i < 2; i++) deriveWith(s, { title_failed: true });
+  let out = statusReport(s, ctx());
+  assert.match(out, /^知识标题: 近 7 天改标题 8 次，标题失败 2 次$/m);
+  assert.doesNotMatch(out, /标题模型失败率/, "失败率正好 20%，不超过");
+  deriveWith(s, { title_failed: true });
+  out = statusReport(s, ctx());
+  assert.match(out, /要处理（\d+ 项）:[\s\S]*标题模型失败率 27%（3\/11，近 7 天）/);
+  assert.match(statusReport(s, ctx({ now: new Date(Date.now() + 8 * 86_400_000) })), /^知识标题: 近 7 天改标题 0 次，标题失败 0 次$/m, "7 天前的不算");
+});
+
+test("知识标题行：N+M 不到 10 次时失败率不算，不进要处理", () => {
+  const s = new Store(":memory:", ":memory:");
+  for (let i = 0; i < 5; i++) deriveWith(s, { title_failed: true });
+  const out = statusReport(s, ctx());
+  assert.match(out, /^知识标题: 近 7 天改标题 0 次，标题失败 5 次$/m);
+  assert.doesNotMatch(out, /标题模型失败率/);
 });
