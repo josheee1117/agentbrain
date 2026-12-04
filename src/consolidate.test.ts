@@ -143,3 +143,11 @@ test("verify 提示词：只带被引成员，带条件和范围", () => {
   assert.ok(user.includes("当部署时") && user.includes("项目 proj-1"));
   assert.ok(!user.includes("评审固定第一问"), "没被引的成员不进校验提示词");
 });
+
+test("归纳和校验的提示词不带 body，整理带", () => {
+  const withBody = [mem("cccccccc-4", { body: "这是一段详情文字XYZ" })];
+  assert.ok(buildTidyMessages("t", withBody)[1]!.content.includes("XYZ"));
+  assert.ok(!buildInduceMessages("t", withBody)[1]!.content.includes("XYZ"));
+  const pts: Point[] = [{ text: "x", cites: [withBody[0]!.id], conditions: [], scope: null }];
+  assert.ok(!buildVerifyMessages(pts, withBody)[1]!.content.includes("XYZ"));
+});

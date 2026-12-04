@@ -31,7 +31,8 @@ const TIMEOUT_MS = 300_000;
 const MAX_ATTEMPTS = 2; // 首次 + 重试 1 次
 const CONCURRENCY = 8;
 /** 缓存键的参数版本：提示词变了就换，旧缓存不会被误用。 */
-const PARAMS = "p1";
+const PARAMS = "p2"; // tidy：拆分判据改成和 T1 同一定义（同一问题/同一任务），旧缓存作废
+const PARAMS2 = "p2"; // induce / verify：口径更正，不再给 body，旧缓存作废
 
 type ModelRef = { name: string; model: string; extraBody?: Record<string, unknown> };
 const GEN: ModelRef = { name: "deepseek", model: "workbuddy/deepseek-v4.1-flash", extraBody: { reasoning_effort: "max" } };
@@ -244,7 +245,7 @@ interface StepSummary {
   wallS: number;
 }
 function summarize(step: string, cache: Cache, wallMs: number): StepSummary {
-  const all = cache.all();
+  const all = cache.all().filter((l) => l.key.includes("|p2|")); // 只算当前参数版本的条目，旧版本的缓存行不计
   const ms = all.map((l) => l.ms).sort((a, b) => a - b);
   const q = (p: number) => (ms.length ? ms[Math.min(ms.length - 1, Math.floor(p * ms.length))]! : 0);
   return {
@@ -329,8 +330,8 @@ interface ThemeRun {
   verify: CacheLine<PointVerdict[]> | undefined;
 }
 const tidyKey = (id: string): string => `tidy|${PARAMS}|${id}`;
-const induceKey = (id: string): string => `induce|${PARAMS}|${id}`;
-const verifyKey = (id: string): string => `verify|${PARAMS}|${id}`;
+const induceKey = (id: string): string => `induce|${PARAMS2}|${id}`;
+const verifyKey = (id: string): string => `verify|${PARAMS2}|${id}`;
 
 /** 一个主题的归纳结果过三道检查：返回 null 表示全过，否则是退回原因。 */
 function induceVerdict(c: ThemeCtx, run: ThemeRun): { points: Point[] | null; reasons: string[]; mech: boolean; redline: boolean; verify: "ok" | "reject" | "failed" | "skipped" } {
@@ -569,7 +570,7 @@ async function runCase(cache: Cache, c: Case): Promise<CaseResult> {
   const full = assembleInduced(c.modelPoints, c.members);
   const mech = mechanicalCheck(full, c.members);
   const msgs = buildVerifyMessages(c.modelPoints, c.members);
-  const line = await callJson<PointVerdict[]>(cache, `mverify|${PARAMS}|${c.id}`, VER, msgs, (raw) => readVerify(raw, c.modelPoints.length));
+  const line = await callJson<PointVerdict[]>(cache, `mverify|${PARAMS2}|${c.id}`, VER, msgs, (raw) => readVerify(raw, c.modelPoints.length));
   const vs = line.ok ? line.value! : null;
   return {
     c, mechOk: mech.ok, mechWhy: mech.missing.slice(0, 2).join("；"), verify: line,
