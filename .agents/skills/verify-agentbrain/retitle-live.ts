@@ -10,6 +10,7 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import assert from "node:assert/strict";
 
@@ -46,6 +47,12 @@ if (!existsSync(join(SOURCE, "store.db"))) blocked(`没有可复制的库 ${SOUR
 // ---- 只读复制到临时目录
 const HOME_COPY = realpathSync(mkdtempSync(join(tmpdir(), "ab-retitle-live-")));
 for (const f of ["store.db", "store.db-wal", "store.db-shm", "index.db", "embedding.json", "extract.json"]) if (existsSync(join(SOURCE, f))) copyFileSync(join(SOURCE, f), join(HOME_COPY, f));
+// 副本里的工作租约是正式库当时的行（持有者是正式库那边还活着的进程），不清掉副本里的 ab 会一直报 busy
+{
+  const db = new DatabaseSync(join(HOME_COPY, "store.db"));
+  db.exec("DELETE FROM work_lease");
+  db.close();
+}
 writeFileSync(join(HOME_COPY, "knowledge.json"), JSON.stringify({ baseUrl: BASE_URL, model: "workbuddy/deepseek-v4.1-flash", keyService: KEY_SERVICE, extraBody: { reasoning_effort: "max" }, timeoutMs: 300_000, concurrency: 8 }, null, 2));
 const ENV = { ...process.env, AB_HOME: HOME_COPY, AGENTBRAIN_HOME: HOME_COPY };
 console.log(`副本 ${HOME_COPY}（只读复制自 ${SOURCE}）`);
