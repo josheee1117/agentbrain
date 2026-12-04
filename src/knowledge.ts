@@ -143,7 +143,8 @@ function samePoints(a: KnowledgePoint[], b: KnowledgePoint[]): boolean {
   });
 }
 
-export type KnowledgeOutcome = "version" | "check" | "rejected" | "clean";
+/** stale：模型调用期间依据变了（basis 或 groups 和快照不同），丢掉这次结果，主题保持脏、下一轮再来。 */
+export type KnowledgeOutcome = "version" | "check" | "rejected" | "clean" | "stale";
 
 export interface KnowledgeResult {
   outcome: KnowledgeOutcome;
@@ -153,37 +154,93 @@ export interface KnowledgeResult {
   missing: string[];
 }
 
-/** 一个主题现在该写什么：不脏不写；没过校验不写；内容和上一版相同只写 points 为 null 的核对事件；否则写新版。 */
-function planOne(proj: Projection, themeId: string, run: string | undefined): { append: PendingAppend | null; result: KnowledgeResult } {
+/** 要换的标题：value 是模型给的新标题，by 是出处；title_failed = 模型失败或解析不过（写原句新版、标题沿用、记一次失败）。 */
+export type TitleChange = { value: string; by: { model: string; prompt_version: string } } | { failed: true };
+
+/** 调模型之前读的投影快照：写前复核只认 basis 和 groups，和事务里重算的草稿一致才写。 */
+export interface DraftSnapshot {
+  basis: Record<string, string>;
+  groups: string[];
+}
+
+const sameDraft = (draft: VerbatimDraft, snap: DraftSnapshot): boolean =>
+  JSON.stringify(draft.basis) === JSON.stringify(snap.basis) && sameList(draft.groups, snap.groups);
+
+/** 一个主题现在该写什么：不脏不写；没过校验不写；内容和上一版相同（要点相同且没有要换的标题）只写 points 为 null 的核对事件；否则写新版。 */
+function planOne(proj: Projection, themeId: string, run: string | undefined, change?: TitleChange, snapshot?: DraftSnapshot): { append: PendingAppend | null; result: KnowledgeResult; draft?: VerbatimDraft } {
   const theme = proj.themes.get(themeId);
   if (!theme || !theme.dirty) return { append: null, result: { outcome: "clean", points: 0, missing: [] } };
   const draft = deriveVerbatim(theme, proj);
   const check = checkCoverage(draft.points, theme.members.map((id) => proj.props.get(id)!));
   if (!check.ok) return { append: null, result: { outcome: "rejected", points: 0, missing: check.missing } };
-  const unchanged = theme.knowledge !== null && samePoints(theme.knowledge.points, draft.points);
+  if (snapshot && !sameDraft(draft, snapshot)) return { append: null, result: { outcome: "stale", points: 0, missing: [] }, draft };
+  const newTitle = change && "value" in change && change.value !== theme.title ? change : undefined;
+  const unchanged = theme.knowledge !== null && samePoints(theme.knowledge.points, draft.points) && newTitle === undefined;
   const body: DeriveBody = {
     theme: themeId, mode: "verbatim", points: unchanged ? null : draft.points, basis: draft.basis, groups: draft.groups, sessions: draft.sessions, check,
     // 核对事件记下它核对的是哪一版：那一版之后被 ab revert 撤销时，这条核对不能挂到更早的版本上
     ...(unchanged ? { of: theme.knowledge!.event_id } : {}),
+    ...(newTitle && "value" in newTitle ? { title: newTitle.value, title_by: newTitle.by } : {}),
+    ...(change && "failed" in change ? { title_failed: true as const } : {}),
     ...(run ? { run } : {}),
   };
   return {
     append: { kind: "derive", project_id: theme.project_id, session_id: null, target_id: null, body },
     result: { outcome: unchanged ? "check" : "version", points: draft.points.length, missing: [] },
+    draft,
   };
 }
 
 /**
- * 给一个主题发布知识：在一个写事务里读最新投影、生成、和上一版比较、写事件，`fence` 在同一事务里验租（被接管抛错，整笔回滚）。
- * 生成和比较都在事务内，没有"生成期间依据又变了"的窗口——所以这里不需要写前再核 fp。
- * C 单接模型归纳后，模型调用在事务之外，必须改成写前再核成员 fp、对不上就丢弃重排。
+ * 这个主题现在要不要调标题模型：只有会出**新版**（要点或分组变了）才要，只写核对事件的不调。
+ * 返回调用要用的成员快照和现标题，以及写前复核用的快照；不需要返回 null。纯读，不写库。
  */
-export function publishKnowledge(store: Store, themeId: string, opts: { fence: (tx: DatabaseSync) => void; run?: string }): KnowledgeResult {
+export function titleWork(proj: Projection, themeId: string): { title: string; members: Proposition[]; snapshot: DraftSnapshot } | null {
+  const planned = planOne(proj, themeId, undefined);
+  if (planned.result.outcome !== "version" || !planned.draft) return null;
+  const theme = proj.themes.get(themeId)!;
+  return { title: theme.title, members: theme.members.map((id) => proj.props.get(id)!), snapshot: { basis: planned.draft.basis, groups: planned.draft.groups } };
+}
+
+/**
+ * 给一个主题发布知识：在一个写事务里读最新投影、生成、和上一版比较、写事件，`fence` 在同一事务里验租（被接管抛错，整笔回滚）。
+ * 不带 `title` 时生成和比较都在事务内，没有"生成期间依据又变了"的窗口。
+ * 带 `title`（标题模型的结果，调用在事务之外）时，事务里重新算一遍草稿，basis 和 groups 和 `snapshot` 一致才写，
+ * 不一致返回 outcome "stale"、什么都不写（主题保持脏，下一轮再来）。
+ */
+export function publishKnowledge(store: Store, themeId: string, opts: { fence: (tx: DatabaseSync) => void; run?: string; title?: { change: TitleChange; snapshot: DraftSnapshot } }): KnowledgeResult {
   let result: KnowledgeResult = { outcome: "clean", points: 0, missing: [] };
   store.commitFrom((proj) => {
-    const planned = planOne(proj, themeId, opts.run);
+    const planned = planOne(proj, themeId, opts.run, opts.title?.change, opts.title?.snapshot);
     result = planned.result;
     return planned.append ? [planned.append] : [];
+  }, (tx) => opts.fence(tx));
+  return result;
+}
+
+/**
+ * 只换标题：对已有知识的主题写一版 derive（要点、basis、groups 照抄当前版，title 换新，带运行 id）。
+ * 现标题已经是新标题就什么都不写（返回 "clean"）；主题没有知识或没有成员也不写。
+ * `basis` 是调模型时成员的 { id → fp }：写前复核，和事务里现在的成员对不上就丢掉这次结果（返回 "stale"，那个主题会标脏，排空里再改标题）。
+ */
+export function publishRetitle(store: Store, themeId: string, change: { value: string; by: { model: string; prompt_version: string } }, opts: { fence: (tx: DatabaseSync) => void; run: string; basis: Record<string, string> }): KnowledgeResult {
+  let result: KnowledgeResult = { outcome: "clean", points: 0, missing: [] };
+  store.commitFrom((proj) => {
+    const theme = proj.themes.get(themeId);
+    const k = theme?.knowledge;
+    if (!theme || !k || k.points.length === 0 || theme.members.length === 0 || theme.title === change.value) return [];
+    const draft = deriveVerbatim(theme, proj);
+    if (JSON.stringify(draft.basis) !== JSON.stringify(opts.basis)) {
+      result = { outcome: "stale", points: 0, missing: [] };
+      return [];
+    }
+    const check = checkCoverage(k.points, theme.members.map((id) => proj.props.get(id)!));
+    const body: DeriveBody = {
+      theme: themeId, mode: "verbatim", points: k.points, basis: k.basis, groups: k.groups, sessions: draft.sessions, check,
+      title: change.value, title_by: change.by, run: opts.run,
+    };
+    result = { outcome: "version", points: k.points.length, missing: [] };
+    return [{ kind: "derive", project_id: theme.project_id, session_id: null, target_id: null, body }];
   }, (tx) => opts.fence(tx));
   return result;
 }
@@ -220,6 +277,9 @@ export function pinPreviousKnowledge(store: Store, themeId: string, opts: { fenc
       // 钉回的要点来自旧版，旧版依赖的会话也要带上：清除反查靠它找到钉回版
       sessions: [...new Set([...draft.sessions, ...theme.previous.sessions])].sort(),
       pinned: theme.previous.event_id,
+      // 上一版有标题就一起钉回；没有就不带（Theme.title 取钉回那一版的标题，见 l2.ts titleOf）
+      ...(theme.previous.title !== undefined ? { title: theme.previous.title } : {}),
+      ...(theme.previous.title_by ? { title_by: theme.previous.title_by } : {}),
       ...(opts.run ? { run: opts.run } : {}),
     };
     result = { event_id: theme.previous.event_id, points: theme.previous.points.length, missing: check.missing };

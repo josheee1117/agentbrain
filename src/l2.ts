@@ -327,6 +327,12 @@ export interface DeriveBody extends RunTagged {
   pinned?: string;
   /** 清除反查后留下的空骨架：要点、依据、依赖会话都已抹，points 为 [] 的版本和成员对不上，主题标脏后重算。 */
   scrubbed?: true;
+  /** 模型按当时全部成员重写的主题标题（≤40 字）；没有就沿用更早版本的标题。清除反查抹骨架时一并删掉。 */
+  title?: string;
+  /** 生成 title 的模型和提示词版本（title 的出处，复测和 ab status 的计数都靠它）。 */
+  title_by?: { model: string; prompt_version: string };
+  /** 这一版本来要换标题，模型失败或解析不过，照常写了原句新版、标题沿用（ab status 的标题失败计数）。 */
+  title_failed?: true;
 }
 
 /** 主题当前知识：最近一次 points 非空的版本，加最近一次生成或核对记下的 basis 和 groups。 */
@@ -340,6 +346,10 @@ export interface ThemeKnowledge {
   pinned: boolean;
   basis: Record<string, string>;
   groups: string[];
+  /** 标题：当前版本链里最近一个带 title 且没被清除的版本的标题（钉回事件取它钉回的那一版）；没有为 null，主题标题用建主题时的。 */
+  title: string | null;
+  /** title 的出处（生成它的模型和提示词版本）；title 为 null 时也为 null。ab knowledge --retitle 靠它跳过已经用同一模型和提示词改过的主题。 */
+  title_by: DeriveBody["title_by"] | null;
 }
 
 /** 主题：一组讲同一件事的 L2 条目，是 L3 知识的身份。members = 已 join 未 leave 且当前 active 的条目，按 id 排序。 */
@@ -354,7 +364,7 @@ export interface Theme {
   member_sessions: string[];
   knowledge: ThemeKnowledge | null;
   /** 上一版：当前版之前最近一个要点不同的版本（ab knowledge revert 钉回它；inbox 的增删要点数跟它比）。没有为 null。 */
-  previous: { event_id: string; seq: number; ts: string; points: KnowledgePoint[]; sessions: string[] } | null;
+  previous: { event_id: string; seq: number; ts: string; points: KnowledgePoint[]; sessions: string[]; title?: string; title_by?: DeriveBody["title_by"] } | null;
   /** 没有知识（有成员时）、成员集合或任一成员 fp 和依据快照不同、重复分组变了；成员全空时只有残留的非空知识才算。 */
   dirty: boolean;
 }
@@ -492,6 +502,8 @@ export interface Projection {
   reverted: number;
   ephemeral: number;
   purged: number;
+  /** 没被撤销、没被清除的"改标题"事件（带 title_by 的版本，或 title_failed 的版本），ab status 数近 7 天。 */
+  titling: { ts: string; failed: boolean }[];
 }
 
 export interface EventRow {
@@ -744,6 +756,21 @@ export function duplicatePairs(memberIds: readonly string[], relations: readonly
  */
 interface DeriveRow { id: string; seq: number; ts: string; body: DeriveBody }
 
+/**
+ * 第 i 个版本的标题：从它往前找最近一个带 title、没被清除的版本。钉回版没有自己的 title 时取它钉回的那一版的标题（那一版再往前找），
+ * 所以钉回"没标题的上一版"能把标题一起退回去，而不是被更晚的版本的标题顶着。
+ */
+function titleOf(versions: DeriveRow[], i: number, index: ReadonlyMap<string, number>): { title: string; by: DeriveBody["title_by"] | null } | null {
+  for (let k = i; k >= 0; k--) {
+    const b = versions[k].body;
+    if (b.scrubbed === true) continue;
+    if (typeof b.title === "string" && b.title !== "") return { title: b.title, by: b.title_by ?? null };
+    const source = b.pinned === undefined ? undefined : index.get(b.pinned);
+    if (source !== undefined && source < k) return titleOf(versions, source, index);
+  }
+  return null;
+}
+
 function knowledgeOf(all: DeriveRow[]): { knowledge: ThemeKnowledge; previous: Theme["previous"] } | null {
   // 有效事件：钉回事件指向的源版本已被撤销（不在前面的有效事件里）就跳过它，和核对事件的 of 对称
   const ids = new Set<string>();
@@ -758,11 +785,15 @@ function knowledgeOf(all: DeriveRow[]): { knowledge: ThemeKnowledge; previous: T
   const check = [...events].reverse().find((e) => e.seq > version.seq && e.body.points === null && e.body.of === version.id);
   const current = check ?? version;
   const now = JSON.stringify(version.body.points);
+  const versionIndex = new Map(versions.map((e, i) => [e.id, i]));
   // 上一版不取清除留下的空骨架和 0 要点版：钉回它们会把有成员的主题钉成 0 要点
   const before = [...versions.slice(0, -1)].reverse().find((e) => e.body.scrubbed !== true && e.body.points!.length > 0 && JSON.stringify(e.body.points) !== now);
+  const titled = titleOf(versions, versions.length - 1, versionIndex);
   return {
-    knowledge: { event_id: version.id, seq: version.seq, ts: version.ts, pinned: version.body.pinned !== undefined, points: version.body.points!, basis: current.body.basis, groups: current.body.groups },
-    previous: before ? { event_id: before.id, seq: before.seq, ts: before.ts, points: before.body.points!, sessions: before.body.sessions } : null,
+    knowledge: { event_id: version.id, seq: version.seq, ts: version.ts, pinned: version.body.pinned !== undefined, points: version.body.points!, basis: current.body.basis, groups: current.body.groups, title: titled?.title ?? null, title_by: titled?.by ?? null },
+    previous: before
+      ? { event_id: before.id, seq: before.seq, ts: before.ts, points: before.body.points!, sessions: before.body.sessions, ...(before.body.title !== undefined ? { title: before.body.title } : {}), ...(before.body.title_by ? { title_by: before.body.title_by } : {}) }
+      : null,
   };
 }
 
@@ -1132,9 +1163,11 @@ export function fold(rows: EventRow[]): Projection {
     const k = knowledgeOf(derives.get(t.id) ?? []);
     t.knowledge = k?.knowledge ?? null;
     t.previous = k?.previous ?? null;
+    if (k?.knowledge.title) t.title = k.knowledge.title;
     t.dirty = isDirty(t, props, duplicates);
   }
-  return { props, themes, relations, conflict_pairs, orphans, detail_ignored, unknown, reverted, ephemeral, purged };
+  const titling = [...derives.values()].flat().filter((e) => e.body.scrubbed !== true && e.body.pinned === undefined && (e.body.title_by !== undefined || e.body.title_failed === true)).map((e) => ({ ts: e.ts, failed: e.body.title_failed === true }));
+  return { props, themes, relations, conflict_pairs, orphans, detail_ignored, unknown, reverted, ephemeral, purged, titling };
 }
 
 // ---------- 写入 L1 前的统一检查（§8.11.2：种类、长度、密钥只在入口查一次） ----------

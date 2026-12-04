@@ -15,7 +15,9 @@ import { VEC_MIN_SIM, vectorTextOf, type Store, type Embedder, type PendingAppen
 import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody, SourcePointer, TopicProvenance, VerifyBody } from "./l2.ts";
 import type { FailureGate } from "./backfill-guard.ts";
 import { applyVerdicts, buildRelateMessages, confirmCostly, isCostly, modelRelatedAmong, parseRelate, settleQuestion, shownIds, type RelateItem, type RelateOutcome, type RelateVerdict } from "./relate.ts";
-import { backgroundKnowledgeTodo, publishKnowledge } from "./knowledge.ts";
+import { backgroundKnowledgeTodo, publishKnowledge, titleWork, type TitleChange } from "./knowledge.ts";
+import { memberOf } from "./consolidate.ts";
+import type { Titler } from "./retitle.ts";
 import { THEME_BATCH, backgroundThemeTodo, buildThemeItem, buildThemeMessages, parseThemes, planThemeAppends, themeViewChanged, type ThemeItem } from "./themes.ts";
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
 import { addHits, sanitize, secretKinds } from "./sanitize.ts";
@@ -89,6 +91,12 @@ export interface WorkDeps {
   beforeRelease?: () => void;
   /** 持有者放掉租约之后（正常或异常退出都走）调用：非排空的调用方在这里补查持租约期间登记的唤醒。排空自己会再查，不设。 */
   afterRelease?: () => void;
+  /**
+   * 主题标题模型（单 63，`<home>/knowledge.json`）：排空里出知识新版时按全部成员重写标题。不设 = 不改标题，行为和没有这个功能时一样。
+   */
+  titler?: Titler | null;
+  /** 配置了标题模型但读不出来（knowledge.json 写坏、钥匙串没有密钥）：排空里报一次问题，照常出原句版。 */
+  titlerError?: string;
 }
 
 /** 话题模式的依赖：每个宿主用它自己的命令行子模型和额度（§8.6 第 6 点），不跨宿主借额度。 */
@@ -123,8 +131,11 @@ export interface WorkReport {
   recheck: RecheckStats;
   /** 主题归属判定（B1）：判过的条目数、新建的主题数、join / leave 事件数（含邻居顺带 join）、模型或回复出错数。 */
   theme: { judged: number; created: number; joined: number; left: number; errors: number };
-  /** 知识版本（B2，原句、零模型）：出新版的主题数、只写核对事件的主题数、没过校验的主题数。 */
-  knowledge: { derived: number; checked: number; rejected: number };
+  /**
+   * 知识版本（B2，原句；配了标题模型时出新版前调一次它改标题）：出新版的主题数、只写核对事件的主题数、没过校验的主题数、
+   * 换了新标题的次数、标题模型失败的次数（照常写了原句版）、调模型期间依据变了被丢弃重来的次数。
+   */
+  knowledge: { derived: number; checked: number; rejected: number; retitled: number; titleFailed: number; stale: number };
   dry: { session: string; windows: number; chars: number }[];
   /** 这次运行里拆开重试的窗口数（§12.6.6）。 */
   split: number;
@@ -1704,13 +1715,19 @@ async function themePass(deps: WorkDeps, report: WorkReport, holder: string, dea
 }
 
 /**
- * 知识版本（B2，设计 §5.7"知识版本（原句）"）：主题归属判完之后，给每个脏主题重算原句知识。零模型，按主题逐个短事务，
+ * 知识版本（B2，设计 §5.7"知识版本（原句）"）：主题归属判完之后，给每个脏主题重算原句知识，按主题逐个短事务，
  * 每个事务里验租、事务前后各续一次租（失租抛 LeaseLostError，旧进程什么都不再写），主题之间查墙钟上限。
  * 批量运行建立、从没有过知识的存量主题不在这里做（backgroundKnowledgeTodo），留给 ab knowledge --build。
+ * 配了标题模型（deps.titler，单 63）时：一个脏主题算出来要出**新版**才调一次它（只写核对事件的不调），调用在写事务外面——
+ * 先读投影快照、调模型，再进写事务重新算草稿，basis 和 groups 和快照一致才写；不一致丢掉这次结果、主题保持脏、下一轮再来。
+ * 模型失败或解析不过照常写原句新版（标题沿用，计一次失败）；剩余时间不够跑完一次调用就不发起、也不写这个主题（保持脏，
+ * 否则写了不带新标题的版，要点以后不再变，标题就永远旧了），其余主题照常。
  * 返回的 judged 恒为 0：知识版本不产生新的关系或归属待判，不触发下一轮。校验不过的主题算 errored（原句方式下是 bug，留标记不空转）。
  */
-function knowledgePass(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): RelatePassResult {
+async function knowledgePass(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): Promise<RelatePassResult> {
   const result: RelatePassResult = { judged: 0, errored: false, capped: false };
+  const titler = deps.titler ?? null;
+  if (deps.titlerError) problem(report, "知识版本", `标题模型不可用，这次不改标题: ${deps.titlerError}`);
   for (const theme of backgroundKnowledgeTodo(deps.store.project())) {
     if (deadline && deps.now() >= deadline) {
       result.capped = true;
@@ -1718,9 +1735,24 @@ function knowledgePass(deps: WorkDeps, report: WorkReport, holder: string, deadl
     }
     // 每次提交前后各续一次租：提交前被接管就不写；提交（和计数）之后被接管，下一个主题不再写，旧进程停手
     holdsLease(deps.store.workDb, holder, deps.now());
-    const published = publishKnowledge(deps.store, theme.id, { fence: (tx) => holdsLease(tx, holder, deps.now()) });
+    let title: { change: TitleChange; snapshot: NonNullable<ReturnType<typeof titleWork>>["snapshot"] } | undefined;
+    const work = titler ? titleWork(deps.store.project(), theme.id) : null;
+    if (titler && work) {
+      if (deadline && deadline.getTime() - deps.now().getTime() < titler.timeoutMs) {
+        result.capped = true;
+        continue;
+      }
+      const titled = await titler.title(work.title, work.members.map(memberOf));
+      holdsLease(deps.store.workDb, holder, deps.now());
+      if (titled.ok) title = { change: { value: titled.value, by: titler.by }, snapshot: work.snapshot };
+      else title = { change: { failed: true }, snapshot: work.snapshot };
+    }
+    const published = publishKnowledge(deps.store, theme.id, { fence: (tx) => holdsLease(tx, holder, deps.now()), ...(title ? { title } : {}) });
     if (published.outcome === "version") report.knowledge.derived++;
+    if (published.outcome === "version" && title && "value" in title.change && title.change.value !== theme.title) report.knowledge.retitled++;
+    if (published.outcome === "version" && title && "failed" in title.change) report.knowledge.titleFailed++;
     if (published.outcome === "check") report.knowledge.checked++;
+    if (published.outcome === "stale") report.knowledge.stale++;
     if (published.outcome === "rejected") {
       report.knowledge.rejected++;
       result.errored = true;
@@ -2115,7 +2147,7 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
     relate: { duplicate: 0, refines: 0, supersedes: 0, conflicts: 0, unrelated: 0, unsure: 0, corroborated: 0, errors: 0 },
     recheck: emptyRecheckStats(),
     theme: { judged: 0, created: 0, joined: 0, left: 0, errors: 0 },
-    knowledge: { derived: 0, checked: 0, rejected: 0 },
+    knowledge: { derived: 0, checked: 0, rejected: 0, retitled: 0, titleFailed: 0, stale: 0 },
     dry: [],
     split: 0,
     problems: [],
