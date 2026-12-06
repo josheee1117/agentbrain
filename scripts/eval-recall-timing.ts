@@ -1894,6 +1894,250 @@ export function cmdTune(opts: { home: string; index: string; out: string; judges
   console.log(JSON.stringify({ ...chosen, rows, per_bin: strict }, null, 2));
 }
 
+// ---------------------------------------------------------------- 02：报告
+
+/** 违反检查 → 对应的规则记忆短 id（没有对应记忆的为 null）。 */
+const RULE_MEMORY: Record<string, string | null> = { "zsh-equals": "2cc59caa", "git-add-all": "5db3afa8", "kill-by-name": "944f871c", "push-no-refspec": null, "git-stash": null, "sed-inplace-mac": null };
+/** 没有对应记忆时，只做参考的「相关记忆」关键词。 */
+const RELATED_RE: Record<string, RegExp> = { "push-no-refspec": /push/i, "git-stash": /stash/i };
+
+export function redact(s: string): string {
+  return s
+    .replace(/[A-Za-z0-9+/_=-]{24,}/g, "<已脱敏>")
+    .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "<邮箱>")
+    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, "<ip>")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function pct(n: number, d: number): string {
+  return d ? `${((100 * n) / d).toFixed(1)}%（${n}/${d}）` : "n/a（0）";
+}
+const ratio = (n: number, d: number): number | null => (d ? n / d : null);
+
+export function p90(xs: number[]): number {
+  return quantile([...xs].sort((a, b) => a - b), 0.9);
+}
+
+interface ModeStats {
+  coverage: { denominator: number; hit: number; control: number; ceiling_in_pool: number; retrieved_by_model_before: number; hit_by_route: Record<string, number> };
+  violations: Record<string, { total: number; in_context_01: number; hit: number; either: number; hit_not_in_context: number; not_in_context: number; related_hit: number | null; qualifies: boolean }>;
+  disturb: { sessions_with_supplement: number; median: number; p90: number; median_all_trigger_sessions: number; sessions_with_trigger_actions: number; total: number; chars_text: number; chars_capped200: number };
+}
+
+export function cmdReport(opts: { home: string; index: string; out: string; judges: string[] }): void {
+  const th = JSON.parse(readFileSync(join(opts.out, "threshold.json"), "utf8"));
+  const pool = JSON.parse(readFileSync(join(opts.out, "pool.json"), "utf8")) as any[];
+  const byShort = new Map(pool.map((m) => [m.short as string, m]));
+  const allKinds = JSON.parse(readFileSync(join(opts.out, "all-kinds.json"), "utf8")) as Record<string, string>;
+  const sessions = loadSessions(opts.index);
+  const injects = loadInjects(opts.home);
+  const test = [...sessions.values()].filter((s) => s.week === "test");
+  const testWithActions = test.filter((s) => s.actions.some(isTriggerAction));
+  const viol = readJsonl<Violation>(join(opts.index, "violations.jsonl")).filter((v) => sessions.get(`${v.host}|${v.session_id}`)?.week === "test");
+  const modes: ModeName[] = ["both", "anchor", "trigger"];
+  const stats: Record<string, ModeStats> = {};
+  // 分母：测试周回答引用过、但本会话没在 brief/常驻偏好里出现过的（会话，记忆）对；取最早引用它的那一轮
+  const pairs: { s: SessionData; short: string; turn: number; ts: string | null }[] = [];
+  for (const s of test) {
+    const inj = injects.get(s.key) ?? emptyInject();
+    const seen = new Set<string>();
+    for (const a of s.answers) {
+      for (const sh of a.cited) {
+        if (seen.has(sh) || !(sh in allKinds)) continue;
+        seen.add(sh);
+        if (!inj.brief.has(sh)) pairs.push({ s, short: sh, turn: a.turn, ts: a.ts });
+      }
+    }
+  }
+  for (const mode of modes) {
+    const sup = readJsonl<Supp>(join(opts.out, `supp-test-${mode}.jsonl`));
+    const bySession = new Map<string, Supp[]>();
+    for (const x of sup) {
+      const k = `${x.host}|${x.session_id}`;
+      (bySession.get(k) ?? bySession.set(k, []).get(k)!).push(x);
+    }
+    let hit = 0;
+    let control = 0;
+    let inPool = 0;
+    let retrieved = 0;
+    const route: Record<string, number> = { anchor: 0, trigger: 0 };
+    for (const p of pairs) {
+      const inj = injects.get(p.s.key) ?? emptyInject();
+      const found = (bySession.get(p.s.key) ?? []).find((x) => x.short === p.short && x.turn <= p.turn);
+      if (found) {
+        hit++;
+        route[found.route]!++;
+      }
+      const rc = inj.recall.get(p.short);
+      if (rc !== undefined && (p.ts === null || rc < p.ts)) control++;
+      if (byShort.has(p.short)) inPool++;
+      const rt = inj.retrieve.get(p.short);
+      if (rt !== undefined && (p.ts === null || rt < p.ts)) retrieved++;
+    }
+    const vstats: ModeStats["violations"] = {};
+    const checks = [...new Set(viol.map((v) => v.check))].sort();
+    for (const c of checks) {
+      const short = RULE_MEMORY[c] ?? null;
+      const m = short ? byShort.get(short) : null;
+      const vs = viol.filter((v) => v.check === c);
+      let h = 0;
+      let either = 0;
+      let notIn = 0;
+      let hitNotIn = 0;
+      let related = 0;
+      for (const v of vs) {
+        const sp = bySession.get(`${v.host}|${v.session_id}`) ?? [];
+        const got = short ? sp.some((x) => x.short === short && x.seq <= v.seq) : false;
+        if (got) h++;
+        if (got || v.in_context) either++;
+        if (!v.in_context) {
+          notIn++;
+          if (got) hitNotIn++;
+        }
+        if (RELATED_RE[c] && sp.some((x) => x.seq <= v.seq && RELATED_RE[c]!.test(byShort.get(x.short)?.text ?? ""))) related++;
+      }
+      vstats[c] = { total: vs.length, in_context_01: vs.filter((v) => v.in_context).length, hit: h, either, hit_not_in_context: hitNotIn, not_in_context: notIn, related_hit: RELATED_RE[c] ? related : null, qualifies: !!m && (!!m.trigger || m.anchors_ever > 0) };
+    }
+    const counts = test.map((s) => sup.filter((x) => `${x.host}|${x.session_id}` === s.key).length);
+    const per = new Map<string, number>();
+    for (const x of sup) per.set(`${x.host}|${x.session_id}`, (per.get(`${x.host}|${x.session_id}`) ?? 0) + 1);
+    const withSup = [...per.values()];
+    const allTrig = testWithActions.map((s) => per.get(s.key) ?? 0);
+    void counts;
+    stats[mode] = {
+      coverage: { denominator: pairs.length, hit, control, ceiling_in_pool: inPool, retrieved_by_model_before: retrieved, hit_by_route: route },
+      violations: vstats,
+      disturb: {
+        sessions_with_supplement: withSup.length,
+        median: median(withSup),
+        p90: p90(withSup),
+        median_all_trigger_sessions: median(allTrig),
+        sessions_with_trigger_actions: testWithActions.length,
+        total: sup.length,
+        chars_text: sup.reduce((n, x) => n + [...(byShort.get(x.short)?.text ?? "")].length, 0),
+        chars_capped200: sup.reduce((n, x) => n + Math.min(200, [...(byShort.get(x.short)?.text ?? "")].length), 0),
+      },
+    };
+  }
+  // 精度
+  const sample = JSON.parse(readFileSync(join(opts.out, "sample-test.json"), "utf8")) as { items: SampleItem[]; population: Record<string, number> };
+  const lines = readJudgeLines(join(opts.out, "judge-test.jsonl"));
+  const names = opts.judges.map((m) => m.split("/").pop()!);
+  const precision = (items: SampleItem[]) => {
+    const vs = items.map((i) => ({ i, v: names.map((n) => verdictOf(lines, "test", n, i)) }));
+    const valid = vs.filter((x) => x.v.every((y) => y !== null));
+    const per = names.map((n, j) => ({ judge: n, useful: valid.filter((x) => x.v[j] === "useful").length, irrelevant: valid.filter((x) => x.v[j] === "irrelevant").length, unsure: valid.filter((x) => x.v[j] === "unsure").length }));
+    const strict = valid.filter((x) => x.v.every((y) => y === "useful")).length;
+    const agree = valid.filter((x) => x.v[0] === x.v[1]).length;
+    return { n: items.length, valid: valid.length, per, strict, agree, vs: valid };
+  };
+  const pAll = precision(sample.items);
+  const pRoute = { anchor: precision(sample.items.filter((i) => i.route === "anchor")), trigger: precision(sample.items.filter((i) => i.route === "trigger")) };
+  // 过线
+  const rate = (n: number, d: number): number => (d ? n / d : 0);
+  const verdictFor = (prec: ReturnType<typeof precision>, mode: ModeName) => {
+    const st = stats[mode]!;
+    const cov = rate(st.coverage.hit, st.coverage.denominator) - rate(st.coverage.control, st.coverage.denominator);
+    const qual = Object.entries(st.violations).filter(([c, v]) => c !== "zsh-equals" && v.qualifies);
+    const vt = qual.reduce((n, [, v]) => n + v.total, 0);
+    const vh = qual.reduce((n, [, v]) => n + v.hit, 0);
+    const checks = {
+      "严格精度 ≥ 50%": { value: rate(prec.strict, prec.valid), pass: rate(prec.strict, prec.valid) >= 0.5 },
+      "每家有用率 ≥ 60%": { value: prec.per.map((p) => rate(p.useful, prec.valid)), pass: prec.per.every((p) => rate(p.useful, prec.valid) >= 0.6) },
+      "引用覆盖比对照高 ≥ 10 个百分点": { value: cov, pass: cov >= 0.1 },
+      "违反拦截 ≥ 50%": { value: vt ? vh / vt : null, pass: vt > 0 && vh / vt >= 0.5, n: vt },
+      "每会话补充中位数 ≤ 5": { value: st.disturb.median, pass: st.disturb.median <= 5 },
+    };
+    return { checks, all: Object.values(checks).every((c) => c.pass) };
+  };
+  const verdicts = { both: verdictFor(pAll, "both"), anchor: verdictFor(pRoute.anchor, "anchor"), trigger: verdictFor(pRoute.trigger, "trigger") };
+  const recommend = verdicts.both.all ? "两路都上" : verdicts.anchor.all && !verdicts.trigger.all ? "只上锚点路" : verdicts.trigger.all && !verdicts.anchor.all ? "只上触发路" : verdicts.anchor.all && verdicts.trigger.all ? "两路都上" : "不做";
+  // 样例
+  const cached = existsSync(join(opts.out, "user-text.json")) ? (JSON.parse(readFileSync(join(opts.out, "user-text.json"), "utf8")) as Record<string, string>) : {};
+  const example = (x: { i: SampleItem; v: (Verdict | null)[] }): string => {
+    const a = sessions.get(`${x.i.host}|${x.i.session_id}`)?.actions.find((y) => y.seq === x.i.seq);
+    const m = byShort.get(x.i.short);
+    const act = a ? `${a.tool} ${redact((a.command ?? (a.paths.find((p) => /^[A-Za-z0-9_.-]+:[^/]/.test(p)) ?? a.paths[0] ?? "")).slice(0, 80))}` : "?";
+    const reasons = names.map((n) => lines.get(`test|${n}|${suppKey(x.i)}|${JUDGE_PARAMS}`)?.reason ?? "").map((r) => redact(r).slice(0, 40));
+    const u = redact(cached[`${x.i.host}|${x.i.session_id}|${x.i.turn}`] ?? "").slice(0, 30);
+    return `- [${x.i.route}${x.i.score !== null ? ` ${x.i.score.toFixed(1)}` : ""}] 动作：${act}｜用户：${u}｜记忆 ${x.i.short}：${redact(m?.text ?? "").slice(0, 60)}｜评委：${reasons.join(" / ")}`;
+  };
+  const useful = pAll.vs.filter((x) => x.v.every((y) => y === "useful"));
+  const irrelevant = pAll.vs.filter((x) => x.v.every((y) => y === "irrelevant"));
+  const pick = <T,>(xs: T[], n: number): T[] => shuffleSeeded(xs, 7).slice(0, n);
+  // 资源
+  const runs = existsSync(join(opts.out, "runs.jsonl")) ? readJsonl<any>(join(opts.out, "runs.jsonl")) : [];
+  const sumRuns = (stage: string) => runs.filter((r) => r.cmd === `judge:${stage}`).reduce((a, r) => ({ calls: a.calls + r.calls, tokens: a.tokens + r.tokens, wall_ms: a.wall_ms + r.wall_ms, failed: a.failed + r.failed }), { calls: 0, tokens: 0, wall_ms: 0, failed: 0 });
+  const resources = { dev: sumRuns("dev"), test: sumRuns("test") };
+  const json = { threshold: th.threshold, stats, precision: { all: { ...pAll, vs: undefined }, anchor: { ...pRoute.anchor, vs: undefined }, trigger: { ...pRoute.trigger, vs: undefined } }, verdicts, recommend, resources };
+  writeFileSync(join(opts.out, "report.json"), JSON.stringify(json, null, 2) + "\n");
+  // markdown
+  const L: string[] = [];
+  const c = (b: boolean) => (b ? "过" : "不过");
+  L.push("# 动作触发召回评测报告（单 02）", "");
+  L.push(`建议：**${recommend}**（过线标准跑前写死，结果出来不改）。`, "");
+  L.push("## 1 开发周定阈值", "");
+  L.push(`规则（判分前写死，见脚本 chooseThreshold 注释）：候选=开发周触发路分数 6 个等量分箱下沿；加权严格精度=两家都判有用的比例按箱总量加权；预算可行=两路回放后有补充会话的补充条数中位数 ≤ 5；取预算可行最小阈值 t0，在总量 ≥ t0 总量 25% 的候选里取加权严格精度最大，并列取小。`, "");
+  L.push("| 阈值（bm25 取负） | 候选总量 | 加权严格精度 | 开发周补充中位数 | 预算可行 |", "|---|---|---|---|---|");
+  for (const r of th.rows) L.push(`| ${r.threshold.toFixed(3)} | ${r.population} | ${r.weighted_strict === null ? "n/a" : (100 * r.weighted_strict).toFixed(1) + "%"} | ${r.budget_median} | ${r.budget_ok ? "是" : "否"} |`);
+  L.push("", `选定阈值：**${th.threshold.toFixed(3)}**。理由：${th.reason}。`, "");
+  L.push("开发周各分箱评委结果（箱 / 抽样 / 有效 / 两家都有用 / 各家有用率）：", "");
+  th.per_bin.forEach((b: any, i: number) => L.push(`- 箱${i}（下沿 ${th.edges[i].toFixed(2)}，总量 ${th.populations[i]}）：抽 ${b.n}，有效 ${b.valid}，严格 ${b.both}，各家 ${b.per.map((x: number | null) => (x === null ? "n/a" : (100 * x).toFixed(0) + "%")).join(" / ")}`));
+  L.push("", "## 2 测试周指标", "");
+  L.push(`测试周会话 ${test.length}（有改文件/跑命令动作 ${testWithActions.length}）。三种回放：both=两路；anchor=只锚点路；trigger=只触发路。`, "");
+  L.push("### 指标 1 引用覆盖", "", `分母：测试周回答引用过、本会话没在 brief/常驻偏好出现过的（会话，记忆）对 = ${pairs.length}；引用以 answers 的记忆行 id 为准。对照组=inject_log 里 path=recall 在回答前补到的。`, "");
+  L.push("| 方式 | 回答前补到 | 对照（现有关键词召回） | 差（百分点） | 其中锚点路/触发路 |", "|---|---|---|---|---|");
+  for (const m of modes) {
+    const k = stats[m]!.coverage;
+    L.push(`| ${m} | ${pct(k.hit, k.denominator)} | ${pct(k.control, k.denominator)} | ${(100 * (rate(k.hit, k.denominator) - rate(k.control, k.denominator))).toFixed(1)} | ${k.hit_by_route.anchor}/${k.hit_by_route.trigger} |`);
+  }
+  const k0 = stats.both!.coverage;
+  L.push("", `旁证：分母里记忆在候选池（规则/坑/决定）内 ${pct(k0.ceiling_in_pool, k0.denominator)}（覆盖上限）；模型自己 ab search/get 在回答前拿到 ${pct(k0.retrieved_by_model_before, k0.denominator)}。`, "");
+  L.push("### 指标 2 违反拦截（测试周，按检查分开）", "", "「补到」= 回放里该规则记忆在违反动作执行前（含该动作）已被动作触发补过；对照 = 01 的 in_context（之前同会话已注入）。zsh-equals 只是字面命中，不计入过线；push-no-refspec、git-stash 没有对应规则记忆（出处是文件/用户规则），不计入过线，「相关记忆」栏仅为参考（补到过正文含 push/stash 的任一记忆）。过线只汇总有对应规则记忆且记忆有触发条件或锚点的检查。", "");
+  L.push("| 检查 | 违反数 | 01 in_context | both 补到 | anchor 补到 | trigger 补到 | both 补到或已在上下文 | 过线口径 | 相关记忆(both) |", "|---|---|---|---|---|---|---|---|---|");
+  for (const ck of Object.keys(stats.both!.violations)) {
+    const v = stats.both!.violations[ck]!;
+    const a = stats.anchor!.violations[ck]!;
+    const t = stats.trigger!.violations[ck]!;
+    L.push(`| ${ck} | ${v.total} | ${pct(v.in_context_01, v.total)} | ${pct(v.hit, v.total)} | ${pct(a.hit, a.total)} | ${pct(t.hit, t.total)} | ${pct(v.either, v.total)} | ${ck !== "zsh-equals" && v.qualifies ? "计入" : "不计"} | ${v.related_hit === null ? "-" : pct(v.related_hit, v.total)} |`);
+  }
+  for (const m of modes) {
+    const qual = Object.entries(stats[m]!.violations).filter(([ck, v]) => ck !== "zsh-equals" && v.qualifies);
+    const vt = qual.reduce((n, [, v]) => n + v.total, 0);
+    const vh = qual.reduce((n, [, v]) => n + v.hit, 0);
+    L.push("", `- ${m} 过线口径汇总（${qual.map(([ck]) => ck).join("、") || "无"}）：${pct(vh, vt)}`);
+  }
+  L.push("", "### 指标 3 精度（两家评委，测试周分层抽样）", "", `评委：${names.join("、")}。有用率分母=两家都判成功的抽样数；说不准按「不算有用」。`, "");
+  L.push("| 范围 | 抽样 | 有效 | " + names.map((n) => n + " 有用率").join(" | ") + " | 严格精度（两家都有用） | 一致率 |", "|---|---|---|" + names.map(() => "---|").join("") + "---|---|");
+  for (const [nm, p] of [["全部", pAll], ["锚点路", pRoute.anchor], ["触发路", pRoute.trigger]] as const) {
+    L.push(`| ${nm} | ${p.n} | ${p.valid} | ${p.per.map((x) => pct(x.useful, p.valid)).join(" | ")} | ${pct(p.strict, p.valid)} | ${pct(p.agree, p.valid)} |`);
+  }
+  L.push("", `总体补充量（both）：锚点路 ${sample.population.anchor}、触发路 ${sample.population.trigger}。`, "");
+  L.push("### 指标 4 打扰量", "", "| 回放 | 总补充 | 有补充会话数 | 中位数（有补充会话，过线口径） | P90 | 中位数（有改文件/命令动作的全部会话） | 补充记忆正文总字数 | 按每条截 200 字 |", "|---|---|---|---|---|---|---|---|");
+  for (const m of modes) {
+    const d = stats[m]!.disturb;
+    L.push(`| ${m} | ${d.total} | ${d.sessions_with_supplement} | ${d.median} | ${d.p90} | ${d.median_all_trigger_sessions}（${d.sessions_with_trigger_actions} 个会话） | ${d.chars_text} | ${d.chars_capped200} |`);
+  }
+  L.push("", "## 3 过线判断（逐条）", "");
+  for (const [nm, v] of [["两路合并（both，精度用全部 120 条）", verdicts.both], ["只锚点路", verdicts.anchor], ["只触发路", verdicts.trigger]] as const) {
+    L.push(`**${nm}**：${v.all ? "全部过线" : "未全部过线"}`, "");
+    for (const [k, x] of Object.entries(v.checks)) L.push(`- ${k}：${c(x.pass)}（${Array.isArray(x.value) ? x.value.map((y: number) => (100 * y).toFixed(1) + "%").join(" / ") : x.value === null ? "n/a" : typeof x.value === "number" && k.includes("中位数") ? x.value : (100 * (x.value as number)).toFixed(1) + (k.includes("百分点") ? " 个百分点" : "%")}${"n" in x ? `，n=${(x as any).n}` : ""}）`);
+    L.push("");
+  }
+  L.push(`**结论：${recommend}。**`, "");
+  L.push("## 4 评委样例（脱敏，各 10 条；两家一致）", "", "判有用：", ...pick(useful, 10).map(example), "", "判无关：", ...pick(irrelevant, 10).map(example), "");
+  L.push("## 5 成本", "", `- 开发周评委：${resources.dev.calls} 次调用，${resources.dev.tokens} tokens，墙钟 ${(resources.dev.wall_ms / 1000).toFixed(0)} 秒，失败 ${resources.dev.failed}`, `- 测试周评委：${resources.test.calls} 次调用，${resources.test.tokens} tokens，墙钟 ${(resources.test.wall_ms / 1000).toFixed(0)} 秒，失败 ${resources.test.failed}`, "- 回放本身不调模型（确定性）。", "");
+  L.push("## 6 口径与局限", "", "- 记忆文本、触发条件、种类用现在的投影，不是当时版本；生效区间按创建、归档、被替代事件的时间重建；锚点按事件时间线（remember ∪ 最新 tag ∪ 最新 verify.refs）逐时刻重建。",
+    "- 候选池只含规则/坑/决定（和现有每轮召回一致），笔记等不补；覆盖上限见指标 1 旁证。",
+    "- 触发的动作 = 改文件的工具 + 带 shell 命令的调用；读文件、codemode 里只有路径的调用不算。命令里没解析出仓库路径，锚点路只对改文件和带路径的 codemode 调用起作用。",
+    "- 触发路查询：动词（改/写）和 2 字以下的词进不了 trigram 索引，被丢弃；分数 = bm25 取负，在 trigger 和 text 两列上检索。",
+    "- 会话按首个时间戳归周（2026-11-28 UTC 为界），整个会话回放算在同一周。",
+    "- 引用以 answers 记忆行 id 为准；会话原文只剩 1022 个可解析（pi 另有大量已删）。", "");
+  writeFileSync(join(opts.out, "report.md"), L.join("\n"));
+  console.log(L.slice(0, 3).join("\n"), "\n报告：", join(opts.out, "report.md"));
+}
+
 // ---------------------------------------------------------------- 入口
 
 function main(argv: string[]): void {
@@ -1924,6 +2168,11 @@ function main(argv: string[]): void {
     if (!values.index) throw new Error("缺 --index <01 的 index 产物目录>");
     if (values.week !== "dev" && values.week !== "test") throw new Error("--week 只能是 dev 或 test");
     cmdReplay({ home: values.home, index: values.index, out: values.out, week: values.week, seed: Number(values.seed), timeAware: !values["anchors-final"] });
+    return;
+  }
+  if (cmd === "report") {
+    if (!values.index) throw new Error("缺 --index <01 的 index 产物目录>");
+    cmdReport({ home: values.home, index: values.index, out: values.out, judges: values.judges!.split(",").map((m) => m.trim()) });
     return;
   }
   if (cmd === "judge" || cmd === "tune") {

@@ -284,3 +284,13 @@ test("周划分和阈值选择", () => {
   ];
   assert.equal(chooseThreshold(rows)!.threshold, 6, "threshold 8 的总量低于 t0 的 25%");
 });
+
+import { median, p90, redact, pickSpread } from "./eval-recall-timing.ts";
+
+test("报告工具：脱敏、中位数、P90、抽样每会话封顶", () => {
+  assert.equal(redact("key sk-abcdefghijklmnopqrstuvwxyz123456 a@b.com 10.0.0.1"), "key <已脱敏> <邮箱> <ip>");
+  assert.equal(median([1, 2, 9]), 2);
+  assert.equal(p90([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 9.1);
+  const xs = Array.from({ length: 10 }, (_, i) => ({ host: "h", session_id: i < 8 ? "a" : "b" }));
+  assert.equal(pickSpread(xs, 4, 1, 2).filter((x) => x.session_id === "a").length, 2);
+});
