@@ -21,6 +21,9 @@ import { locateTranscript } from "../src/host.ts";
 import type { Host } from "../src/l2.ts";
 import { CODEX_INJECTED } from "../src/source.ts";
 import { readTranscript, resolveTranscript } from "../src/transcript-file.ts";
+import { Store } from "../src/store.ts";
+import { chatClient, failureDetail, parseJsonLoose, WorkFailure } from "../src/llm.ts";
+import { readKey } from "../src/embed.ts";
 import { stripInjected } from "../src/transcript.ts";
 
 // ---------------------------------------------------------------- 形状（02 号单依赖，别改字段名）
@@ -418,7 +421,7 @@ export function runChecks(command: string): Hit[] {
 // ---------------------------------------------------------------- 会话原文 → 事件
 
 type Ev =
-  | { k: "user"; ts: string | null }
+  | { k: "user"; ts: string | null; text?: string }
   | { k: "asst"; ts: string | null; text: string }
   | { k: "call"; ts: string | null; tool: string; input: Record<string, unknown>; cwd?: string | null };
 
@@ -465,7 +468,7 @@ function claudeEvents(lines: any[]): { events: Ev[]; cwd: string | null } {
     if (e.type === "user") {
       if (e.isMeta || e.isCompactSummary || e.isSidechain) continue;
       const text = blocksText(Array.isArray(content) ? content.filter((c: any) => c?.type === "text") : content);
-      if (text && stripInjected(text).text) events.push({ k: "user", ts });
+      if (text && stripInjected(text).text) events.push({ k: "user", ts, text: stripInjected(text).text });
     } else if (e.type === "assistant") {
       if (e.isApiErrorMessage === true || e.message?.model === "<synthetic>") continue;
       if (typeof content === "string") {
@@ -492,7 +495,7 @@ function piEvents(lines: any[]): { events: Ev[]; cwd: string | null } {
     const m = e.message;
     if (m.role === "user") {
       const text = blocksText(m.content);
-      if (text && stripInjected(text).text) events.push({ k: "user", ts });
+      if (text && stripInjected(text).text) events.push({ k: "user", ts, text: stripInjected(text).text });
     } else if (m.role === "assistant") {
       const content = Array.isArray(m.content) ? m.content : [m.content];
       for (const c of content) {
@@ -528,7 +531,7 @@ function codexEvents(lines: any[]): { events: Ev[]; cwd: string | null } {
       if (p.role === "user") {
         const texts = (Array.isArray(p.content) ? p.content : []).map((c: any) => (typeof c?.text === "string" ? c.text : "")).filter(Boolean);
         const kept = texts.filter((t: string) => !CODEX_INJECTED.some((m) => t.trimStart().startsWith(m)));
-        if (kept.length && stripInjected(kept.join("\n")).text) events.push({ k: "user", ts });
+        if (kept.length && stripInjected(kept.join("\n")).text) events.push({ k: "user", ts, text: stripInjected(kept.join("\n")).text });
       } else if (p.role === "assistant") {
         const text = blocksText(p.content);
         if (text.trim()) events.push({ k: "asst", ts, text });
@@ -580,7 +583,7 @@ function agyEvents(lines: any[]): { events: Ev[]; cwd: string | null } {
     if (typeof e?.step_index !== "number") continue;
     const ts = isoOrNull(e.created_at);
     if (e.type === "USER_INPUT") {
-      if (agyUserText(e.content)) events.push({ k: "user", ts });
+      if (agyUserText(e.content)) events.push({ k: "user", ts, text: agyUserText(e.content) });
     } else if (e.type === "PLANNER_RESPONSE") {
       const text = typeof e.content === "string" ? e.content : "";
       if (text.trim()) events.push({ k: "asst", ts, text });
@@ -700,10 +703,23 @@ export interface SessionMeta {
   cwd: string | null;
 }
 
-export function parseSession(meta: SessionMeta, text: string): { actions: Action[]; answers: Answer[] } {
+function eventsOf(host: EvalHost, text: string): { events: Ev[]; cwd: string | null } {
   const lines = jsonLines(text);
-  const { events, cwd: fileCwd } =
-    meta.host === "claude" ? claudeEvents(lines) : meta.host === "pi" ? piEvents(lines) : meta.host === "codex" ? codexEvents(lines) : agyEvents(lines);
+  return host === "claude" ? claudeEvents(lines) : host === "pi" ? piEvents(lines) : host === "codex" ? codexEvents(lines) : agyEvents(lines);
+}
+
+/** 每个用户轮的用户消息（已去宿主注入块），轮号和 parseSession 的 turn 一致；02 号单的评委要看。 */
+export function userTexts(host: EvalHost, text: string): Map<number, string> {
+  const out = new Map<number, string>();
+  let turn = -1;
+  for (const ev of eventsOf(host, text).events) {
+    if (ev.k === "user") out.set(++turn, ev.text ?? "");
+  }
+  return out;
+}
+
+export function parseSession(meta: SessionMeta, text: string): { actions: Action[]; answers: Answer[] } {
+  const { events, cwd: fileCwd } = eventsOf(meta.host, text);
   const baseCwd = fileCwd ?? meta.cwd;
   const actions: Action[] = [];
   const last = new Map<number, { text: string; ts: string | null }>();
@@ -1035,6 +1051,849 @@ export function cmdBriefStats(opts: { home: string; out: string; since: string }
   console.log(JSON.stringify(summary, null, 2));
 }
 
+// ---------------------------------------------------------------- 02：动作触发召回（匹配规则，确定性，不调模型）
+
+/** 开发周 / 测试周分界：索引窗口 2026-11-21 起 14 天，对半分；会话按首个时间戳归周。 */
+export const SPLIT_TS = "2026-11-28T00:00:00.000Z";
+export const BUDGET = { perAction: 3, perSession: 8 } as const;
+/** 能改文件的工具（各宿主的原始工具名）。codemode 里只有路径没有命令的调用分不出读写，不算。 */
+const MODIFY_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "edit", "write", "edit_file", "write_file", "apply_patch"]);
+
+export function isTriggerAction(a: Pick<Action, "tool" | "command">): boolean {
+  return MODIFY_TOOLS.has(a.tool) || a.command !== null;
+}
+
+export function weekOf(ts: string | null): "dev" | "test" {
+  return ts !== null && ts >= SPLIT_TS ? "test" : "dev";
+}
+
+/** 工具名映射成动词：Edit/apply_patch → 改，Write → 写。单字词进不了 trigram 索引，会在 toFtsMatch 里被丢掉（和 src 的字面检索一致：不足 3 字符不走 MATCH）。 */
+export function verbsOf(tool: string): string[] {
+  const t = tool.toLowerCase();
+  if (t.startsWith("write")) return ["写"];
+  if (t.includes("edit") || t === "apply_patch") return ["改", "写"];
+  return [];
+}
+
+const CD_LIKE = new Set(["cd", "export", "set", "source", ".", "true", ":", "unset", "alias"]);
+
+/** 路径 → 文件名 + 上两级目录名。 */
+export function pathTerms(p: string): string[] {
+  const rel = /^[A-Za-z0-9_.-]+:[^/]/.test(p) && !p.startsWith("/") ? p.slice(p.indexOf(":") + 1) : p;
+  const seg = rel.split("/").filter(Boolean);
+  return seg.slice(-3).filter((x) => x !== "." && x !== "..");
+}
+
+/** 动作 → 查询词。Edit/Write：动词 + 路径的文件名和上两级目录名；Bash：命令前两个词（跳过 cd 等前缀语句）+ 命令参数里像路径的词。 */
+export function actionTerms(a: Pick<Action, "tool" | "command" | "paths">): string[] {
+  const out: string[] = [...verbsOf(a.tool)];
+  const rels = a.paths.filter((p) => /^[A-Za-z0-9_.-]+:[^/]/.test(p));
+  for (const p of (rels.length ? rels : a.paths).slice(0, 3)) out.push(...pathTerms(p));
+  if (a.command !== null) {
+    const stmts = parseShell(a.command).filter((s) => s.words.length);
+    const main = stmts.find((s) => !CD_LIKE.has(s.words[0]!.raw)) ?? stmts[0];
+    if (main) {
+      const argv = main.words.map((w) => w.raw);
+      out.push(argv[0]!);
+      if (argv[1] && !argv[1].startsWith("-")) out.push(argv[1]);
+      for (const w of argv.slice(1)) if (w.includes("/") && !w.startsWith("-") && w.length < 300) out.push(...pathTerms(w).slice(-2));
+    }
+  }
+  return [...new Set(out.filter(Boolean))];
+}
+
+/** FTS5 trigram 的 MATCH 串：只留 ≥3 字符的词，加引号用 OR 连。没有可用词返回 null。 */
+export function toFtsMatch(terms: string[]): string | null {
+  const ok = [...new Set(terms.filter((t) => [...t].length >= 3))].slice(0, 16);
+  return ok.length ? ok.map((t) => `"${t.replace(/"/g, '""')}"`).join(" OR ") : null;
+}
+
+export interface MemEntry {
+  id: string;
+  short: string;
+  project: string | null; // 项目名；null = 全局
+  kind: string;
+  trigger: string | null;
+  text: string;
+  created: string;
+  /** 不再有效的时间（归档/被替代）；null = 仍有效。 */
+  ended: string | null;
+  /** 路径集合的时间线：from 升序，每个版本是那一刻已知的 anchors ∪ 最新 tag.anchors ∪ 最新 verify.refs 路径。 */
+  versions: { from: string; paths: string[] }[];
+}
+
+export function aliveAt(m: Pick<MemEntry, "created" | "ended">, ts: string | null): boolean {
+  if (ts === null) return true;
+  return m.created <= ts && (m.ended === null || ts < m.ended);
+}
+
+function normAnchor(a: string): string {
+  return a.replace(/^\.\//, "").replace(/\/+$/, "");
+}
+
+export interface AnchorEntry {
+  m: number;
+  from: string;
+  to: string | null;
+}
+export interface Pool {
+  mems: MemEntry[];
+  anchorIdx: Map<string, AnchorEntry[]>;
+  byShort: Map<string, number>;
+  /** 全部记忆（含笔记等池外种类）的短 id → 种类，算引用的上限用。 */
+  allKinds: Map<string, string>;
+}
+
+export function buildPool(mems: MemEntry[]): Pool {
+  const anchorIdx = new Map<string, AnchorEntry[]>();
+  const byShort = new Map<string, number>();
+  mems.forEach((m, i) => {
+    byShort.set(m.short, i);
+    m.versions.forEach((v, vi) => {
+      const to = m.versions[vi + 1]?.from ?? null;
+      for (const raw of v.paths) {
+        const key = normAnchor(raw);
+        if (!key || key === ".") continue;
+        let l = anchorIdx.get(key);
+        if (!l) anchorIdx.set(key, (l = []));
+        l.push({ m: i, from: v.from, to });
+      }
+    });
+  });
+  return { mems, anchorIdx, byShort, allKinds: new Map() };
+}
+
+export function pathsAt(m: MemEntry, ts: string | null): string[] {
+  let cur: string[] = [];
+  for (const v of m.versions) if (ts === null || v.from <= ts) cur = v.paths;
+  return cur;
+}
+
+export interface AnchorHit {
+  m: number;
+  anchor: string;
+  depth: number;
+}
+
+/** 锚点路：动作的某个仓库内路径等于锚点路径、或锚点是它的上级目录。项目记忆只匹配该路径所在项目；全局记忆不限项目。 */
+export function anchorHits(pool: Pool, paths: string[], ts: string | null): AnchorHit[] {
+  const best = new Map<number, AnchorHit>();
+  for (const p of paths) {
+    const mm = /^([A-Za-z0-9_.-]+):([^/].*)$/.exec(p);
+    if (!mm || p.startsWith("/")) continue;
+    const proj = mm[1]!;
+    const seg = normAnchor(mm[2]!).split("/").filter(Boolean);
+    for (let n = seg.length; n >= 1; n--) {
+      const key = seg.slice(0, n).join("/");
+      for (const e of pool.anchorIdx.get(key) ?? []) {
+        const m = pool.mems[e.m]!;
+        if (m.project !== null && m.project !== proj) continue;
+        if (ts !== null && (ts < e.from || (e.to !== null && ts >= e.to))) continue;
+        if (!aliveAt(m, ts)) continue;
+        const old = best.get(e.m);
+        if (!old || n > old.depth) best.set(e.m, { m: e.m, anchor: key, depth: n });
+      }
+    }
+  }
+  return [...best.values()].sort((a, b) => b.depth - a.depth || pool.mems[b.m]!.created.localeCompare(pool.mems[a.m]!.created) || a.m - b.m);
+}
+
+export interface FtsHit {
+  m: number;
+  score: number;
+}
+
+/** 触发路的全文检索：内存里建一张 FTS5 trigram 表（和 src 的 index.db 同一种分词），在记忆的 trigger 和 text 两列上检索，bm25 取负作分数（越大越相关）。 */
+export class FtsIndex {
+  private readonly db: DatabaseSync;
+  private readonly stmt;
+  constructor(mems: Pick<MemEntry, "trigger" | "text">[]) {
+    this.db = new DatabaseSync(":memory:");
+    this.db.exec("CREATE VIRTUAL TABLE f USING fts5(trig, txt, tokenize='trigram')");
+    const ins = this.db.prepare("INSERT INTO f(rowid, trig, txt) VALUES(?,?,?)");
+    this.db.exec("BEGIN");
+    mems.forEach((m, i) => ins.run(i + 1, m.trigger ?? "", m.text));
+    this.db.exec("COMMIT");
+    this.stmt = this.db.prepare("SELECT rowid AS r, -bm25(f) AS s FROM f WHERE f MATCH ? ORDER BY bm25(f) LIMIT ?");
+  }
+  hits(terms: string[], limit = 80): FtsHit[] {
+    const q = toFtsMatch(terms);
+    if (!q) return [];
+    return (this.stmt.all(q, limit) as { r: number; s: number }[]).map((x) => ({ m: x.r - 1, score: x.s }));
+  }
+}
+
+export interface Supp {
+  host: string;
+  session_id: string;
+  seq: number;
+  turn: number;
+  ts: string | null;
+  id: string;
+  short: string;
+  route: "anchor" | "trigger";
+  score: number | null;
+  anchor: string | null;
+}
+
+export interface ReplayOpts {
+  anchor: boolean;
+  trigger: boolean;
+  /** 触发路分数阈值（含）。 */
+  threshold: number;
+  perAction: number;
+  perSession: number;
+}
+
+/**
+ * 回放一个会话：按动作顺序，在每个能改文件或跑命令的动作**执行前**补记忆。
+ * 预算：一条记忆一个会话最多补一次、一个动作最多 perAction 条、一个会话最多 perSession 条；同会话之前已由 brief/常驻偏好注入的不补。
+ * 先锚点路（锚点更深的在前），再触发路（分数高的在前，取前 3）。
+ */
+export function replaySession(
+  pool: Pool,
+  actions: Action[],
+  sessionProject: string | null,
+  briefAt: ReadonlyMap<string, string>,
+  ftsHits: (a: Action) => FtsHit[],
+  opts: ReplayOpts,
+): Supp[] {
+  const out: Supp[] = [];
+  const done = new Set<number>();
+  let lastTs: string | null = null;
+  for (const a of actions) {
+    const ts = a.ts ?? lastTs;
+    if (a.ts) lastTs = a.ts;
+    if (!isTriggerAction(a)) continue;
+    if (out.length >= opts.perSession) break;
+    const room = Math.min(opts.perAction, opts.perSession - out.length);
+    const ok = (m: number): boolean => {
+      if (done.has(m)) return false;
+      const e = pool.mems[m]!;
+      if (!aliveAt(e, ts)) return false;
+      const b = briefAt.get(e.short);
+      return !(b !== undefined && (ts === null || b <= ts));
+    };
+    const chosen: Supp[] = [];
+    const push = (m: number, route: Supp["route"], score: number | null, anchor: string | null) => {
+      const e = pool.mems[m]!;
+      done.add(m);
+      chosen.push({ host: a.host, session_id: a.session_id, seq: a.seq, turn: a.turn, ts: a.ts, id: e.id, short: e.short, route, score, anchor });
+    };
+    if (opts.anchor) {
+      for (const h of anchorHits(pool, a.paths, ts)) {
+        if (chosen.length >= room) break;
+        if (ok(h.m)) push(h.m, "anchor", null, h.anchor);
+      }
+    }
+    if (opts.trigger && chosen.length < room) {
+      const cand = ftsHits(a)
+        .filter((h) => h.score >= opts.threshold)
+        .filter((h) => {
+          const e = pool.mems[h.m]!;
+          return (e.project === null || e.project === sessionProject) && ok(h.m);
+        })
+        .sort((x, y) => y.score - x.score || x.m - y.m)
+        .slice(0, 3);
+      for (const h of cand) {
+        if (chosen.length >= room) break;
+        push(h.m, "trigger", h.score, null);
+      }
+    }
+    out.push(...chosen);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- 02：从副本库建记忆池、读 01 的产物、回放
+
+const RECALL_POOL_KINDS = ["pitfall", "rule", "decision"];
+
+function parseBody(b: string | null): Record<string, any> {
+  if (!b) return {};
+  try {
+    const v = JSON.parse(b);
+    return v && typeof v === "object" ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * 记忆池：规则 / 坑 / 决定三种（和现有每轮召回的 RECALL_KINDS 一致），含已归档和被替代的（回放要看当时有没有效）。
+ * 路径集合按事件时间线重建：remember.anchors ∪ 最新 tag.anchors ∪ 最新 verify.refs[].path；timeAware=false 时只给最终并集（敏感性对照）。
+ * 局限：文本、触发条件、种类用现在的投影，不是当时的版本。
+ */
+export function loadPool(home: string, timeAware: boolean): Pool {
+  const store = new Store(join(home, "store.db"), join(home, "index.db"));
+  const proj = store.project();
+  const names = new Map(store.listProjects().map((p) => [p.id, p.name]));
+  store.close();
+  const { store: db } = openCopy(home);
+  const rows = db.prepare("SELECT ts, kind, target_id, id, body FROM events WHERE kind IN ('remember','tag','verify','archive') ORDER BY seq").all() as {
+    ts: string;
+    kind: string;
+    target_id: string | null;
+    id: string;
+    body: string | null;
+  }[];
+  const remember = new Map<string, string[]>();
+  const tl = new Map<string, { ts: string; kind: "tag" | "verify"; paths: string[] }[]>();
+  const archived = new Map<string, string>();
+  for (const r of rows) {
+    const b = parseBody(r.body);
+    if (r.kind === "remember") remember.set(r.id, Array.isArray(b.anchors) ? b.anchors.filter((x: unknown) => typeof x === "string") : []);
+    else if (r.kind === "tag" && r.target_id && Array.isArray(b.anchors)) {
+      const l = tl.get(r.target_id) ?? [];
+      l.push({ ts: r.ts, kind: "tag", paths: b.anchors.filter((x: unknown) => typeof x === "string") });
+      tl.set(r.target_id, l);
+    } else if (r.kind === "verify" && r.target_id && Array.isArray(b.refs) && b.refs.length) {
+      const l = tl.get(r.target_id) ?? [];
+      l.push({ ts: r.ts, kind: "verify", paths: b.refs.map((x: any) => x?.path).filter((x: unknown) => typeof x === "string") });
+      tl.set(r.target_id, l);
+    } else if (r.kind === "archive" && r.target_id) archived.set(r.target_id, r.ts);
+  }
+  const mems: MemEntry[] = [];
+  for (const p of [...proj.props.values()].sort((a, b) => a.seq - b.seq)) {
+    if (!RECALL_POOL_KINDS.includes(p.kind)) continue;
+    const created = p.ts;
+    let ended: string | null = null;
+    if (p.state !== "active") {
+      const cand = [archived.get(p.id), p.superseded_by ? proj.props.get(p.superseded_by)?.ts : undefined].filter((x): x is string => !!x);
+      ended = cand.length ? cand.sort()[0]! : created;
+    }
+    const base = remember.get(p.id) ?? [];
+    let tag: string[] = [];
+    let ver: string[] = [];
+    const versions: MemEntry["versions"] = [{ from: created, paths: [...new Set(base)] }];
+    for (const ev of tl.get(p.id) ?? []) {
+      if (ev.kind === "tag") tag = ev.paths;
+      else ver = ev.paths;
+      versions.push({ from: ev.ts < created ? created : ev.ts, paths: [...new Set([...base, ...tag, ...ver])] });
+    }
+    mems.push({
+      id: p.id,
+      short: p.id.slice(0, 8),
+      project: p.project_id ? (names.get(p.project_id) ?? null) : null,
+      kind: p.kind,
+      trigger: p.trigger ?? null,
+      text: p.text,
+      created,
+      ended,
+      versions: timeAware ? versions : [{ from: created, paths: versions[versions.length - 1]!.paths }],
+    });
+  }
+  const pool = buildPool(mems);
+  for (const p of proj.props.values()) pool.allKinds.set(p.id.slice(0, 8), p.kind);
+  return pool;
+}
+
+export interface SessionData {
+  key: string;
+  host: string;
+  session_id: string;
+  project: string | null;
+  actions: Action[];
+  answers: Answer[];
+  start: string | null;
+  week: "dev" | "test";
+}
+
+export function loadSessions(indexDir: string): Map<string, SessionData> {
+  const out = new Map<string, SessionData>();
+  const get = (host: string, sid: string, project: string | null): SessionData => {
+    const key = `${host}|${sid}`;
+    let s = out.get(key);
+    if (!s) out.set(key, (s = { key, host, session_id: sid, project, actions: [], answers: [], start: null, week: "dev" }));
+    return s;
+  };
+  for (const a of readJsonl<Action>(join(indexDir, "actions.jsonl"))) get(a.host, a.session_id, a.project).actions.push(a);
+  for (const a of readJsonl<Answer>(join(indexDir, "answers.jsonl"))) get(a.host, a.session_id, null).answers.push(a);
+  for (const s of out.values()) {
+    s.actions.sort((x, y) => x.seq - y.seq);
+    s.answers.sort((x, y) => x.turn - y.turn);
+    const ts = [...s.actions.map((a) => a.ts), ...s.answers.map((a) => a.ts)].filter((t): t is string => !!t).sort();
+    s.start = ts[0] ?? null;
+    s.week = weekOf(s.start);
+  }
+  return out;
+}
+
+export interface InjectInfo {
+  /** brief 或常驻偏好最早注入时间。 */
+  brief: Map<string, string>;
+  recall: Map<string, string>;
+  /** 模型自己 ab search / ab get 的最早时间。 */
+  retrieve: Map<string, string>;
+}
+
+export function loadInjects(home: string): Map<string, InjectInfo> {
+  const { store } = openCopy(home);
+  const rows = store.prepare("SELECT host, session_id, prop_id, path, ts FROM inject_log WHERE session_id IS NOT NULL AND host IS NOT NULL ORDER BY ts").all() as {
+    host: string;
+    session_id: string;
+    prop_id: string;
+    path: string;
+    ts: string;
+  }[];
+  const out = new Map<string, InjectInfo>();
+  for (const r of rows) {
+    const key = `${r.host}|${r.session_id}`;
+    let i = out.get(key);
+    if (!i) out.set(key, (i = { brief: new Map(), recall: new Map(), retrieve: new Map() }));
+    const m = r.path === "brief" || r.path === "prefs" ? i.brief : r.path === "recall" ? i.recall : i.retrieve;
+    const sh = r.prop_id.slice(0, 8);
+    if (!m.has(sh)) m.set(sh, r.ts);
+  }
+  return out;
+}
+
+export function emptyInject(): InjectInfo {
+  return { brief: new Map(), recall: new Map(), retrieve: new Map() };
+}
+
+interface Prepared {
+  pool: Pool;
+  sessions: Map<string, SessionData>;
+  injects: Map<string, InjectInfo>;
+  hitsFor: (a: Action) => FtsHit[];
+}
+
+function prepare(opts: { home: string; index: string; timeAware: boolean }): Prepared {
+  const pool = loadPool(opts.home, opts.timeAware);
+  const fts = new FtsIndex(pool.mems);
+  const memo = new Map<string, FtsHit[]>();
+  const hitsFor = (a: Action): FtsHit[] => {
+    const k = `${a.host}|${a.session_id}|${a.seq}`;
+    let h = memo.get(k);
+    if (!h) memo.set(k, (h = fts.hits(actionTerms(a))));
+    return h;
+  };
+  return { pool, sessions: loadSessions(opts.index), injects: loadInjects(opts.home), hitsFor };
+}
+
+export function replayAll(pr: Prepared, week: "dev" | "test", opts: ReplayOpts): Supp[] {
+  const out: Supp[] = [];
+  for (const s of [...pr.sessions.values()].sort((a, b) => a.key.localeCompare(b.key))) {
+    if (s.week !== week || !s.actions.length) continue;
+    const inj = pr.injects.get(s.key) ?? emptyInject();
+    out.push(...replaySession(pr.pool, s.actions, s.project, inj.brief, pr.hitsFor, opts));
+  }
+  return out;
+}
+
+const MODES = {
+  both: { anchor: true, trigger: true },
+  anchor: { anchor: true, trigger: false },
+  trigger: { anchor: false, trigger: true },
+} as const;
+type ModeName = keyof typeof MODES;
+
+function quantile(sorted: number[], q: number): number {
+  if (!sorted.length) return 0;
+  const i = (sorted.length - 1) * q;
+  const lo = Math.floor(i);
+  const hi = Math.ceil(i);
+  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (i - lo);
+}
+
+export function median(xs: number[]): number {
+  return quantile([...xs].sort((a, b) => a - b), 0.5);
+}
+
+function shuffleSeeded<T>(xs: readonly T[], seed: number): T[] {
+  const a = [...xs];
+  const r = mulberry32(seed);
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(r() * (i + 1));
+    [a[i], a[j]] = [a[j]!, a[i]!];
+  }
+  return a;
+}
+
+/** 抽 n 条：随机序，同一会话先最多取 perSession 条，不够再放宽。 */
+export function pickSpread<T extends { session_id: string; host: string }>(xs: readonly T[], n: number, seed: number, perSession = 4): T[] {
+  const shuffled = shuffleSeeded(xs, seed);
+  const cnt = new Map<string, number>();
+  const picked: T[] = [];
+  const rest: T[] = [];
+  for (const x of shuffled) {
+    const k = `${x.host}|${x.session_id}`;
+    if ((cnt.get(k) ?? 0) < perSession && picked.length < n) {
+      cnt.set(k, (cnt.get(k) ?? 0) + 1);
+      picked.push(x);
+    } else rest.push(x);
+  }
+  return [...picked, ...rest.slice(0, Math.max(0, n - picked.length))];
+}
+
+export interface SampleItem extends Supp {
+  bin: number | null;
+}
+
+function suppKey(s: { host: string; session_id: string; seq: number; short: string }): string {
+  return `${s.host}|${s.session_id}|${s.seq}|${s.short}`;
+}
+
+function countsPerSession(sup: Supp[], sessions: SessionData[]): number[] {
+  const m = new Map<string, number>();
+  for (const s of sup) m.set(`${s.host}|${s.session_id}`, (m.get(`${s.host}|${s.session_id}`) ?? 0) + 1);
+  return sessions.map((s) => m.get(s.key) ?? 0);
+}
+
+function writePool(out: string, pool: Pool): void {
+  writeFileSync(join(out, "all-kinds.json"), JSON.stringify(Object.fromEntries(pool.allKinds)) + "\n");
+  writeFileSync(
+    join(out, "pool.json"),
+    JSON.stringify(
+      pool.mems.map((m) => ({ id: m.id, short: m.short, project: m.project, kind: m.kind, trigger: m.trigger, text: m.text, created: m.created, ended: m.ended, anchors_ever: [...new Set(m.versions.flatMap((v) => v.paths))].length })),
+    ) + "\n",
+  );
+}
+
+export const DEV_BINS = 6;
+export const DEV_PER_BIN = 40;
+export const TEST_PER_ROUTE = 60;
+
+export function cmdReplay(opts: { home: string; index: string; out: string; week: "dev" | "test"; seed: number; timeAware: boolean }): void {
+  mkdirSync(opts.out, { recursive: true });
+  const pr = prepare(opts);
+  writePool(opts.out, pr.pool);
+  const weekSessions = [...pr.sessions.values()].filter((s) => s.week === opts.week && s.actions.length);
+  const summary: Record<string, unknown> = {
+    week: opts.week,
+    split_ts: SPLIT_TS,
+    time_aware_anchors: opts.timeAware,
+    pool: { memories: pr.pool.mems.length, with_trigger: pr.pool.mems.filter((m) => m.trigger).length, with_anchor_ever: pr.pool.mems.filter((m) => m.versions.some((v) => v.paths.length)).length },
+    sessions_with_actions: weekSessions.length,
+    trigger_actions: weekSessions.reduce((n, s) => n + s.actions.filter(isTriggerAction).length, 0),
+  };
+  if (opts.week === "dev") {
+    // 候选：只看触发路，不设分数阈值、不设会话上限（要用它在开发周定阈值）；一个动作最多 3 条、一条记忆一个会话一次、已在 brief 的不补
+    const cand = replayAll(pr, "dev", { ...MODES.trigger, threshold: 0, perAction: BUDGET.perAction, perSession: Number.POSITIVE_INFINITY });
+    writeJsonl(join(opts.out, "dev-candidates.jsonl"), cand);
+    const scores = cand.map((c) => c.score!).sort((a, b) => a - b);
+    const edges = Array.from({ length: DEV_BINS + 1 }, (_, i) => quantile(scores, i / DEV_BINS));
+    const binOf = (sc: number): number => {
+      for (let b = DEV_BINS - 1; b > 0; b--) if (sc >= edges[b]!) return b;
+      return 0;
+    };
+    const bins: SampleItem[][] = Array.from({ length: DEV_BINS }, () => []);
+    for (const c of cand) bins[binOf(c.score!)]!.push({ ...c, bin: binOf(c.score!) });
+    const sample = bins.flatMap((b, i) => pickSpread(b, DEV_PER_BIN, opts.seed + i));
+    writeFileSync(
+      join(opts.out, "sample-dev.json"),
+      JSON.stringify({ edges: edges.slice(0, DEV_BINS), populations: bins.map((b) => b.length), items: sample }, null, 2) + "\n",
+    );
+    summary.dev_candidates = cand.length;
+    summary.dev_bin_edges = edges.slice(0, DEV_BINS);
+    summary.dev_bin_population = bins.map((b) => b.length);
+    summary.dev_sample = sample.length;
+  } else {
+    const thFile = join(opts.out, "threshold.json");
+    if (!existsSync(thFile)) throw new Error(`${thFile} 不存在：先在开发周跑 replay --week dev、judge --stage dev、tune`);
+    const threshold = (JSON.parse(readFileSync(thFile, "utf8")) as { threshold: number }).threshold;
+    summary.threshold = threshold;
+    const per: Record<string, unknown> = {};
+    for (const mode of Object.keys(MODES) as ModeName[]) {
+      const sup = replayAll(pr, "test", { ...MODES[mode], threshold, perAction: BUDGET.perAction, perSession: BUDGET.perSession });
+      writeJsonl(join(opts.out, `supp-test-${mode}.jsonl`), sup);
+      const c = countsPerSession(sup, weekSessions);
+      per[mode] = { supplements: sup.length, sessions_with_supplement: c.filter((x) => x > 0).length, median_per_session_with: median(c.filter((x) => x > 0)) };
+      if (mode === "both") {
+        const anchor = sup.filter((x) => x.route === "anchor");
+        const trig = sup.filter((x) => x.route === "trigger");
+        const sample: SampleItem[] = [...pickSpread(anchor, TEST_PER_ROUTE, opts.seed + 101), ...pickSpread(trig, TEST_PER_ROUTE, opts.seed + 202)].map((x) => ({ ...x, bin: null }));
+        writeFileSync(join(opts.out, "sample-test.json"), JSON.stringify({ items: sample, population: { anchor: anchor.length, trigger: trig.length } }, null, 2) + "\n");
+        per.both_routes = { anchor: anchor.length, trigger: trig.length, sampled: sample.length };
+      }
+    }
+    summary.modes = per;
+  }
+  writeFileSync(join(opts.out, `replay-${opts.week}-summary.json`), JSON.stringify(summary, null, 2) + "\n");
+  console.log(JSON.stringify(summary, null, 2));
+}
+
+// ---------------------------------------------------------------- 02：评委（经本机 Magpie 网关，调用方式照 scripts/eval-knowledge.ts）
+
+const JUDGE_BASE_URL = "http://127.0.0.1:3425/v1";
+const JUDGE_KEY_SERVICE = "agentbrain-extract-magpie";
+const JUDGE_TIMEOUT_MS = 120_000;
+const JUDGE_ATTEMPTS = 3;
+const JUDGE_CONCURRENCY = Number(process.env.EVAL_CONC ?? 6);
+export const JUDGE_PARAMS = "v1";
+export const JUDGE_SYSTEM = [
+  "你是评委。一个编码助手即将执行下面这个动作（改文件或跑命令）。判断：在动作执行前让助手看到下面这条记忆，对这个动作此刻有没有用。",
+  "- useful（有用）：记忆里的规则、坑或决定直接适用于这个动作，看到它会改变做法或避免一个错误。",
+  "- irrelevant（无关）：记忆讲的是别的事，和这个动作没有实际关系；只有字面重叠、路径或词碰巧相同也算无关。",
+  "- unsure（说不准）：信息不足以判断。",
+  '只输出 JSON：{"verdict":"useful|irrelevant|unsure","reason":"一句话，不超过 40 字"}',
+].join("\n");
+
+export type Verdict = "useful" | "irrelevant" | "unsure";
+export interface JudgeLine {
+  key: string;
+  judge: string;
+  item: string;
+  ok: boolean;
+  verdict?: Verdict;
+  reason?: string;
+  error?: string;
+  attempts: number;
+  tokens: number;
+  ms: number;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+class Sem {
+  private waiting: (() => void)[] = [];
+  private n = 0;
+  async run<T>(f: () => Promise<T>): Promise<T> {
+    if (this.n >= JUDGE_CONCURRENCY) await new Promise<void>((r) => this.waiting.push(r));
+    this.n++;
+    try {
+      return await f();
+    } finally {
+      this.n--;
+      this.waiting.shift()?.();
+    }
+  }
+}
+
+const QUOTA_RE = /quota|额度|insufficient|余额|exhaust|402|billing|payment/i;
+
+export function judgePrompt(x: { userText: string; action: string; memText: string; trigger: string | null; kind: string; scope: string }): string {
+  return [
+    `用户这一轮的消息（前 500 字）：\n${x.userText || "（取不到）"}`,
+    `\n即将执行的动作：\n${x.action}`,
+    `\n候选记忆（${x.kind}，${x.scope}）：\n${x.memText}${x.trigger ? `\n触发条件：${x.trigger}` : "\n触发条件：（无）"}`,
+  ].join("\n");
+}
+
+export function describeAction(a: Action | undefined): string {
+  if (!a) return "（取不到动作）";
+  const lines = [`工具：${a.tool}`];
+  const rels = a.paths.filter((p) => /^[A-Za-z0-9_.-]+:[^/]/.test(p));
+  const ps = rels.length ? rels : a.paths;
+  if (ps.length) lines.push(`路径：${ps.slice(0, 4).join("；")}`);
+  if (a.command !== null) lines.push(`命令：${(a.command_full ?? a.command).slice(0, 500)}`);
+  return lines.join("\n");
+}
+
+function userTextCache(home: string, out: string): (host: string, sid: string, turn: number) => string {
+  const file = join(out, "user-text.json");
+  const cache: Record<string, string> = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  const { store } = openCopy(home);
+  const parsed = new Map<string, Map<number, string> | null>();
+  const row = store.prepare("SELECT transcript FROM capture_sessions WHERE host=? AND session_id=?");
+  const get = (host: string, sid: string, turn: number): string => {
+    const k = `${host}|${sid}|${turn}`;
+    if (k in cache) return cache[k]!;
+    const sk = `${host}|${sid}`;
+    if (!parsed.has(sk)) {
+      let m: Map<number, string> | null = null;
+      try {
+        const r = row.get(host, sid) as { transcript: string | null } | undefined;
+        const f = locate(host, sid, r?.transcript ?? null);
+        if (f) m = userTexts(host as EvalHost, readTranscript(f));
+      } catch {
+        m = null;
+      }
+      parsed.set(sk, m);
+    }
+    const t = (parsed.get(sk)?.get(turn) ?? "").replace(/\s+/g, " ").trim();
+    cache[k] = [...t].slice(0, 500).join("");
+    writeFileSync(file, JSON.stringify(cache));
+    return cache[k]!;
+  };
+  return get;
+}
+
+export function cmdJudge(opts: { home: string; index: string; out: string; stage: "dev" | "test"; judges: string[] }): Promise<void> {
+  return (async () => {
+    const t0 = Date.now();
+    const sampleFile = join(opts.out, `sample-${opts.stage}.json`);
+    if (!existsSync(sampleFile)) throw new Error(`${sampleFile} 不存在，先跑 replay --week ${opts.stage}`);
+    const items = (JSON.parse(readFileSync(sampleFile, "utf8")) as { items: SampleItem[] }).items;
+    const pool = new Map((JSON.parse(readFileSync(join(opts.out, "pool.json"), "utf8")) as any[]).map((m) => [m.short as string, m]));
+    const sessions = loadSessions(opts.index);
+    const userText = userTextCache(opts.home, opts.out);
+    const cacheFile = join(opts.out, `judge-${opts.stage}.jsonl`);
+    const done = new Map<string, JudgeLine>();
+    if (existsSync(cacheFile)) {
+      for (const l of readFileSync(cacheFile, "utf8").split("\n")) {
+        if (!l.trim()) continue;
+        try {
+          const c = JSON.parse(l) as JudgeLine;
+          done.set(c.key, c);
+        } catch {
+          /* 中断留下的半行 */
+        }
+      }
+    }
+    const key = readKey(JUDGE_KEY_SERVICE);
+    if (typeof key !== "string") throw new Error(`读不到钥匙串 ${JUDGE_KEY_SERVICE}`);
+    const models = opts.judges.map((m) => ({ model: m, name: m.split("/").pop()!, chat: chatClient({ baseUrl: JUDGE_BASE_URL, model: m, keyService: "" }, key, JUDGE_TIMEOUT_MS), sem: new Sem() }));
+    let calls = 0;
+    let tokens = 0;
+    let failed = 0;
+    let stopReason: string | null = null;
+    const jobs: (() => Promise<void>)[] = [];
+    for (const it of items) {
+      const mem = pool.get(it.short);
+      const s = sessions.get(`${it.host}|${it.session_id}`);
+      const act = s?.actions.find((a) => a.seq === it.seq);
+      const prompt = judgePrompt({
+        userText: userText(it.host, it.session_id, it.turn),
+        action: describeAction(act),
+        memText: [...(mem?.text ?? "")].slice(0, 700).join(""),
+        trigger: mem?.trigger ?? null,
+        kind: mem?.kind ?? "?",
+        scope: mem?.project ? `项目 ${mem.project}` : "全局",
+      });
+      for (const m of models) {
+        const itemKey = suppKey(it);
+        const k = `${opts.stage}|${m.name}|${itemKey}|${JUDGE_PARAMS}`;
+        if (done.get(k)?.ok) continue;
+        jobs.push(async () => {
+          if (stopReason) return;
+          const start = Date.now();
+          let err = "";
+          let tk = 0;
+          let attempts = 0;
+          for (let i = 1; i <= JUDGE_ATTEMPTS && !stopReason; i++) {
+            attempts = i;
+            calls++;
+            try {
+              const r = await m.sem.run(() => m.chat([{ role: "system", content: JUDGE_SYSTEM }, { role: "user", content: prompt }], { json: true }));
+              tk += r.tokens;
+              const obj = parseJsonLoose(r.message.content) as { verdict?: string; reason?: string } | null;
+              const v = obj?.verdict;
+              if (v !== "useful" && v !== "irrelevant" && v !== "unsure") {
+                err = `返回不合格：${String(r.message.content ?? "").replace(/\s+/g, " ").slice(0, 100)}`;
+                continue;
+              }
+              tokens += tk;
+              const line: JudgeLine = { key: k, judge: m.name, item: itemKey, ok: true, verdict: v, reason: String(obj?.reason ?? "").slice(0, 120), attempts, tokens: tk, ms: Date.now() - start };
+              done.set(k, line);
+              appendFileSync(cacheFile, JSON.stringify(line) + "\n");
+              return;
+            } catch (e) {
+              err = failureDetail(e);
+              if (QUOTA_RE.test(err) && !(e instanceof WorkFailure && e.code === "http_429")) {
+                stopReason = err;
+                break;
+              }
+              if (e instanceof WorkFailure && e.code === "http_429") await sleep(Math.min(e.retryAfterMs ?? 5000, 30_000));
+              else await sleep(1000 * i);
+            }
+          }
+          tokens += tk;
+          failed++;
+          const line: JudgeLine = { key: k, judge: m.name, item: itemKey, ok: false, error: err, attempts, tokens: tk, ms: Date.now() - start };
+          done.set(k, line);
+          appendFileSync(cacheFile, JSON.stringify(line) + "\n");
+        });
+      }
+    }
+    await Promise.all(jobs.map((j) => j()));
+    const run = { cmd: `judge:${opts.stage}`, at: new Date(t0).toISOString(), wall_ms: Date.now() - t0, jobs: jobs.length, calls, tokens, failed, stop: stopReason };
+    appendFileSync(join(opts.out, "runs.jsonl"), JSON.stringify(run) + "\n");
+    console.log(JSON.stringify(run));
+    if (stopReason) {
+      console.error(`STOP: ${stopReason}`);
+      process.exit(3);
+    }
+  })();
+}
+
+export function readJudgeLines(file: string): Map<string, JudgeLine> {
+  const m = new Map<string, JudgeLine>();
+  if (!existsSync(file)) return m;
+  for (const l of readFileSync(file, "utf8").split("\n")) {
+    if (!l.trim()) continue;
+    try {
+      const c = JSON.parse(l) as JudgeLine;
+      m.set(c.key, c); // 后写的覆盖先写的
+    } catch {
+      /* 半行 */
+    }
+  }
+  return m;
+}
+
+/** 某条抽样在某评委那里的结论；没判成功的返回 null。 */
+export function verdictOf(lines: Map<string, JudgeLine>, stage: string, judge: string, it: { host: string; session_id: string; seq: number; short: string }): Verdict | null {
+  const l = lines.get(`${stage}|${judge}|${suppKey(it)}|${JUDGE_PARAMS}`);
+  return l?.ok ? (l.verdict ?? null) : null;
+}
+
+// ---------------------------------------------------------------- 02：开发周定阈值（规则跑之前定死，见 cmdTune 注释）
+
+export interface TuneRow {
+  threshold: number;
+  population: number;
+  weighted_strict: number | null;
+  budget_median: number;
+  budget_ok: boolean;
+}
+
+/**
+ * 定阈值的规则（2026-12-05 判分前写死）：候选 = 开发周触发路分数的 6 个等量分箱的下沿；
+ * 加权严格精度 = 各分箱「两家都判有用」的比例按分箱总量加权，只算分数 ≥ 阈值的箱；
+ * 预算可行 = 在开发周按真实配置回放（两路、一动作 3 条、一会话 8 条）后，有补充的会话里补充条数中位数 ≤ 5；
+ * 取预算可行的最小阈值 t0，在 ≥ t0 且触发路总量 ≥ t0 时总量 25% 的候选里选加权严格精度最大的，并列取较小的阈值。
+ */
+export function chooseThreshold(rows: TuneRow[]): { threshold: number; reason: string } | null {
+  const feasible = rows.filter((r) => r.budget_ok);
+  if (!feasible.length) return null;
+  const t0 = feasible.reduce((a, b) => (b.threshold < a.threshold ? b : a));
+  const pool = rows.filter((r) => r.threshold >= t0.threshold && r.population >= 0.25 * t0.population && r.weighted_strict !== null);
+  if (!pool.length) return null;
+  const best = pool.reduce((a, b) => (b.weighted_strict! > a.weighted_strict! + 1e-12 || (Math.abs(b.weighted_strict! - a.weighted_strict!) <= 1e-12 && b.threshold < a.threshold) ? b : a));
+  return { threshold: best.threshold, reason: `预算可行的最小阈值 ${t0.threshold.toFixed(3)}（总量 ${t0.population}）；总量不低于其 25% 的候选里加权严格精度最大` };
+}
+
+export function cmdTune(opts: { home: string; index: string; out: string; judges: string[]; seed: number; timeAware: boolean }): void {
+  const thFile = join(opts.out, "threshold.json");
+  if (existsSync(thFile)) throw new Error(`${thFile} 已存在：阈值定死后不再改`);
+  const sample = JSON.parse(readFileSync(join(opts.out, "sample-dev.json"), "utf8")) as { edges: number[]; populations: number[]; items: SampleItem[] };
+  const lines = readJudgeLines(join(opts.out, "judge-dev.jsonl"));
+  const names = opts.judges.map((m) => m.split("/").pop()!);
+  const strict = sample.edges.map((_, b) => {
+    const xs = sample.items.filter((i) => i.bin === b);
+    const vs = xs.map((i) => names.map((n) => verdictOf(lines, "dev", n, i)));
+    const valid = vs.filter((v) => v.every((x) => x !== null));
+    const both = valid.filter((v) => v.every((x) => x === "useful")).length;
+    return { n: xs.length, valid: valid.length, both, rate: valid.length ? both / valid.length : null, per: names.map((_, j) => (valid.length ? valid.filter((v) => v[j] === "useful").length / valid.length : null)) };
+  });
+  const pr = prepare({ home: opts.home, index: opts.index, timeAware: opts.timeAware });
+  const devSessions = [...pr.sessions.values()].filter((s) => s.week === "dev" && s.actions.length);
+  const rows: TuneRow[] = sample.edges.map((t, i) => {
+    let num = 0;
+    let den = 0;
+    let pop = 0;
+    for (let b = i; b < sample.edges.length; b++) {
+      pop += sample.populations[b]!;
+      if (strict[b]!.rate !== null) {
+        num += sample.populations[b]! * strict[b]!.rate!;
+        den += sample.populations[b]!;
+      }
+    }
+    const sup = replayAll(pr, "dev", { ...MODES.both, threshold: t, perAction: BUDGET.perAction, perSession: BUDGET.perSession });
+    const counts = countsPerSession(sup, devSessions).filter((x) => x > 0);
+    const med = median(counts);
+    return { threshold: t, population: pop, weighted_strict: den ? num / den : null, budget_median: med, budget_ok: med <= 5 };
+  });
+  const chosen = chooseThreshold(rows);
+  if (!chosen) throw new Error("没有预算可行的阈值：写 STOP，主会话定夺（不自行改规则）");
+  writeFileSync(thFile, JSON.stringify({ ...chosen, rows, per_bin: strict, edges: sample.edges, populations: sample.populations }, null, 2) + "\n");
+  console.log(JSON.stringify({ ...chosen, rows, per_bin: strict }, null, 2));
+}
+
 // ---------------------------------------------------------------- 入口
 
 function main(argv: string[]): void {
@@ -1047,6 +1906,11 @@ function main(argv: string[]): void {
       since: { type: "string", default: DEFAULT_SINCE },
       sample: { type: "string", default: "5" },
       seed: { type: "string", default: "20261205" },
+      index: { type: "string" },
+      week: { type: "string", default: "dev" },
+      stage: { type: "string", default: "dev" },
+      judges: { type: "string", default: "workbuddy/kimi-k3.1-pro,grok/grok-4.7" },
+      "anchors-final": { type: "boolean", default: false },
     },
   });
   if (!values.home) throw new Error("缺 --home <正式库副本目录>");
@@ -1056,6 +1920,21 @@ function main(argv: string[]): void {
     return;
   }
   if (!values.out) throw new Error("缺 --out <index 产物目录>");
+  if (cmd === "replay") {
+    if (!values.index) throw new Error("缺 --index <01 的 index 产物目录>");
+    if (values.week !== "dev" && values.week !== "test") throw new Error("--week 只能是 dev 或 test");
+    cmdReplay({ home: values.home, index: values.index, out: values.out, week: values.week, seed: Number(values.seed), timeAware: !values["anchors-final"] });
+    return;
+  }
+  if (cmd === "judge" || cmd === "tune") {
+    if (!values.index) throw new Error("缺 --index <01 的 index 产物目录>");
+    if (values.stage !== "dev" && values.stage !== "test") throw new Error("--stage 只能是 dev 或 test");
+    const judges = values.judges!.split(",").map((m) => m.trim()).filter(Boolean);
+    if (judges.length !== 2) throw new Error("--judges 要正好两家");
+    if (cmd === "tune") cmdTune({ home: values.home, index: values.index, out: values.out, judges, seed: Number(values.seed), timeAware: !values["anchors-final"] });
+    else void cmdJudge({ home: values.home, index: values.index, out: values.out, stage: values.stage, judges });
+    return;
+  }
   if (cmd === "violations") cmdViolations({ home: values.home, out: values.out, since, sample: Number(values.sample), seed: Number(values.seed) });
   else if (cmd === "brief-stats") cmdBriefStats({ home: values.home, out: values.out, since });
   else throw new Error(`未知子命令 ${cmd ?? ""}；可用：index | violations | brief-stats`);

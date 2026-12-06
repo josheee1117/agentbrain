@@ -169,3 +169,118 @@ test("超长命令：command 截 500 字，command_full 保留尾部", () => {
   assert.ok(actions[0].command_full!.endsWith("git add ."));
   assert.deepEqual(runChecks(actions[0].command_full!).map((h) => h.check), ["git-add-all"]);
 });
+
+// ---------------------------------------------------------------- 02：动作触发召回的匹配规则
+
+import { actionTerms, aliveAt, anchorHits, buildPool, chooseThreshold, FtsIndex, isTriggerAction, replaySession, toFtsMatch, weekOf, type Action as Act, type MemEntry } from "./eval-recall-timing.ts";
+
+function mem(short: string, o: Partial<MemEntry> & { paths?: string[] } = {}): MemEntry {
+  return {
+    id: short + "-0000",
+    short,
+    project: "pm",
+    kind: "pitfall",
+    trigger: null,
+    text: "text " + short,
+    created: "2026-11-01T00:00:00.000Z",
+    ended: null,
+    versions: [{ from: "2026-11-01T00:00:00.000Z", paths: o.paths ?? [] }],
+    ...o,
+  };
+}
+function act(seq: number, o: Partial<Act> = {}): Act {
+  return { host: "claude", session_id: "s1", project: "pm", seq, ts: `2026-12-01T00:00:${String(seq).padStart(2, "0")}.000Z`, turn: 0, tool: "Edit", paths: [], command: null, ...o };
+}
+const none = () => [] as { m: number; score: number }[];
+const OPTS = { anchor: true, trigger: true, threshold: 0, perAction: 3, perSession: 8 };
+
+test("锚点路：路径相等命中、不相关的不命中", () => {
+  const pool = buildPool([mem("aaaaaaaa", { paths: ["tools/dispatch"] })]);
+  assert.equal(anchorHits(pool, ["/Users/x/code_me/pm/tools/dispatch", "pm:tools/dispatch"], "2026-12-01T00:00:00.000Z").length, 1);
+  assert.equal(anchorHits(pool, ["pm:tools/other"], "2026-12-01T00:00:00.000Z").length, 0);
+});
+
+test("锚点路：锚点是动作路径的上级目录也命中，深的排前面", () => {
+  const pool = buildPool([mem("aaaaaaaa", { paths: ["tools"] }), mem("bbbbbbbb", { paths: ["tools/sub"] })]);
+  const h = anchorHits(pool, ["pm:tools/sub/x.py"], "2026-12-01T00:00:00.000Z");
+  assert.deepEqual(h.map((x) => pool.mems[x.m]!.short), ["bbbbbbbb", "aaaaaaaa"]);
+  assert.equal(anchorHits(pool, ["pm:toolsbox/x.py"], null).length, 0, "tools 不是 toolsbox 的上级目录");
+});
+
+test("锚点路：项目记忆不跨项目命中，全局记忆不限项目", () => {
+  const pool = buildPool([mem("aaaaaaaa", { project: "agentbrain", paths: ["src/a.ts"] }), mem("gggggggg", { project: null, paths: ["src/a.ts"] })]);
+  const h = anchorHits(pool, ["pm:src/a.ts"], null);
+  assert.deepEqual(h.map((x) => pool.mems[x.m]!.short), ["gggggggg"]);
+  assert.equal(anchorHits(pool, ["agentbrain:src/a.ts"], null).length, 2);
+});
+
+test("锚点路：路径集合按时间线生效，记忆出现之前和归档之后不命中", () => {
+  const m = mem("aaaaaaaa", { paths: [], ended: "2026-12-03T00:00:00.000Z", versions: [{ from: "2026-11-01T00:00:00.000Z", paths: [] }, { from: "2026-12-02T00:00:00.000Z", paths: ["a/b.ts"] }] });
+  const pool = buildPool([m]);
+  assert.equal(anchorHits(pool, ["pm:a/b.ts"], "2026-12-01T00:00:00.000Z").length, 0, "锚点还没写上");
+  assert.equal(anchorHits(pool, ["pm:a/b.ts"], "2026-12-02T12:00:00.000Z").length, 1);
+  assert.equal(anchorHits(pool, ["pm:a/b.ts"], "2026-12-03T12:00:00.000Z").length, 0, "已归档");
+  assert.equal(aliveAt(m, "2026-10-01T00:00:00.000Z"), false, "记忆还没创建");
+});
+
+test("回放：一个动作最多 3 条、一个会话最多 8 条、同一条记忆只补一次", () => {
+  const mems = Array.from({ length: 12 }, (_, i) => mem(`m${String(i).padStart(7, "0")}`, { paths: ["f.ts"] }));
+  const pool = buildPool(mems);
+  const actions = [act(0, { paths: ["pm:f.ts"] }), act(1, { paths: ["pm:f.ts"] }), act(2, { paths: ["pm:f.ts"] }), act(3, { paths: ["pm:f.ts"] })];
+  const out = replaySession(pool, actions, "pm", new Map(), none, OPTS);
+  assert.deepEqual(out.map((x) => x.seq), [0, 0, 0, 1, 1, 1, 2, 2], "每动作 3 条，到 8 条截断");
+  assert.equal(new Set(out.map((x) => x.short)).size, 8);
+});
+
+test("回放：同会话之前已经由 brief 注入的不补，注入在动作之后的照补", () => {
+  const pool = buildPool([mem("aaaaaaaa", { paths: ["f.ts"] }), mem("bbbbbbbb", { paths: ["f.ts"] })]);
+  const brief = new Map([["aaaaaaaa", "2026-12-01T00:00:00.000Z"], ["bbbbbbbb", "2026-12-01T01:00:00.000Z"]]);
+  const out = replaySession(pool, [act(5, { paths: ["pm:f.ts"] })], "pm", brief, none, OPTS);
+  assert.deepEqual(out.map((x) => x.short), ["bbbbbbbb"]);
+});
+
+test("回放：触发路按分数阈值和范围过滤，只算同项目或全局", () => {
+  const pool = buildPool([mem("aaaaaaaa"), mem("bbbbbbbb", { project: "other" }), mem("gggggggg", { project: null })]);
+  const hits = () => [{ m: 0, score: 9 }, { m: 1, score: 8 }, { m: 2, score: 1 }];
+  const hi = replaySession(pool, [act(0, { tool: "Bash", command: "git push" })], "pm", new Map(), hits, { ...OPTS, threshold: 5 });
+  assert.deepEqual(hi.map((x) => x.short), ["aaaaaaaa"], "bbbbbbbb 是别的项目、gggggggg 分数不够");
+  const lo = replaySession(pool, [act(0, { tool: "Bash", command: "git push" })], "pm", new Map(), hits, { ...OPTS, threshold: 0 });
+  assert.deepEqual(lo.map((x) => x.short), ["aaaaaaaa", "gggggggg"]);
+});
+
+test("回放：只有改文件和跑命令的动作触发，读文件不触发", () => {
+  assert.equal(isTriggerAction({ tool: "Read", command: null }), false);
+  assert.equal(isTriggerAction({ tool: "edit", command: null }), true);
+  assert.equal(isTriggerAction({ tool: "codemode", command: "ls" }), true);
+  const pool = buildPool([mem("aaaaaaaa", { paths: ["f.ts"] })]);
+  assert.equal(replaySession(pool, [act(0, { tool: "Read", paths: ["pm:f.ts"] })], "pm", new Map(), none, OPTS).length, 0);
+});
+
+test("查询词：Edit 取文件名和上两级目录，Bash 取命令前两个词并跳过 cd", () => {
+  assert.deepEqual(actionTerms({ tool: "Edit", command: null, paths: ["/Users/x/code_me/pm/tools/sub/a.py", "pm:tools/sub/a.py"] }), ["改", "写", "pm", "tools", "sub", "a.py"].filter((x) => x !== "pm"));
+  const t = actionTerms({ tool: "Bash", command: "cd /tmp && git push origin main", paths: [] });
+  assert.deepEqual(t, ["git", "push"]);
+  assert.equal(toFtsMatch(["改", "写", "ab"]), null, "不足 3 字符的词进不了 trigram");
+  assert.equal(toFtsMatch(["git", "push"]), '"git" OR "push"');
+});
+
+test("FTS：在 trigger 和 text 两列上检索，按相关度排序", () => {
+  const f = new FtsIndex([{ trigger: "当提交代码时", text: "不要用 git add -A" }, { trigger: null, text: "完全无关的一条记忆" }]);
+  const h = f.hits(["git", "add"]);
+  assert.equal(h.length, 1);
+  assert.equal(h[0]!.m, 0);
+  assert.ok(h[0]!.score > 0);
+  assert.equal(f.hits(["提交代码"]).length, 1, "trigger 列也能命中");
+});
+
+test("周划分和阈值选择", () => {
+  assert.equal(weekOf("2026-11-27T23:59:59.000Z"), "dev");
+  assert.equal(weekOf("2026-11-28T00:00:00.000Z"), "test");
+  const rows = [
+    { threshold: 1, population: 1000, weighted_strict: 0.2, budget_median: 8, budget_ok: false },
+    { threshold: 4, population: 600, weighted_strict: 0.4, budget_median: 5, budget_ok: true },
+    { threshold: 6, population: 300, weighted_strict: 0.5, budget_median: 4, budget_ok: true },
+    { threshold: 8, population: 100, weighted_strict: 0.9, budget_median: 3, budget_ok: true },
+  ];
+  assert.equal(chooseThreshold(rows)!.threshold, 6, "threshold 8 的总量低于 t0 的 25%");
+});
