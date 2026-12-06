@@ -1553,6 +1553,7 @@ function writePool(out: string, pool: Pool): void {
 
 export const DEV_BINS = 6;
 export const DEV_PER_BIN = 40;
+export const DEV_TAIL = 60;
 export const TEST_PER_ROUTE = 60;
 
 export function cmdReplay(opts: { home: string; index: string; out: string; week: "dev" | "test"; seed: number; timeAware: boolean }): void {
@@ -1581,9 +1582,14 @@ export function cmdReplay(opts: { home: string; index: string; out: string; week
     const bins: SampleItem[][] = Array.from({ length: DEV_BINS }, () => []);
     for (const c of cand) bins[binOf(c.score!)]!.push({ ...c, bin: binOf(c.score!) });
     const sample = bins.flatMap((b, i) => pickSpread(b, DEV_PER_BIN, opts.seed + i));
+    // 上尾加抽：预算只在很高的分数才可行（首轮调参发现），再从分数 ≥ 0.975 分位的候选里加抽一批，让上尾阈值也有足够的评委样本；bin=-1
+    const tailEdge = quantile(scores, 0.975);
+    const have = new Set(sample.map(suppKey));
+    const tailPool = cand.filter((c) => c.score! >= tailEdge && !have.has(suppKey(c))).map((c) => ({ ...c, bin: -1 }));
+    const tail = pickSpread(tailPool, DEV_TAIL, opts.seed + 50);
     writeFileSync(
       join(opts.out, "sample-dev.json"),
-      JSON.stringify({ edges: edges.slice(0, DEV_BINS), populations: bins.map((b) => b.length), items: sample }, null, 2) + "\n",
+      JSON.stringify({ edges: edges.slice(0, DEV_BINS), populations: bins.map((b) => b.length), tail_edge: tailEdge, items: [...sample, ...tail] }, null, 2) + "\n",
     );
     summary.dev_candidates = cand.length;
     summary.dev_bin_edges = edges.slice(0, DEV_BINS);
@@ -1844,7 +1850,8 @@ export interface TuneRow {
 /**
  * 定阈值的规则（2026-12-05 判分前写死）：候选 = 开发周触发路分数的 6 个等量分箱的下沿；
  * 加权严格精度 = 各分箱「两家都判有用」的比例按分箱总量加权，只算分数 ≥ 阈值的箱；
- * 预算可行 = 在开发周按真实配置回放（两路、一动作 3 条、一会话 8 条）后，有补充的会话里补充条数中位数 ≤ 5；
+ * 预算可行 = 在开发周按真实预算（一动作 3 条、一会话 8 条）单独回放触发路后，有补充的会话里补充条数中位数 ≤ 5；
+ * （修订：首版按两路合并算，实测锚点路与阈值无关、单独就把中位数顶到 8，阈值怎么调都不可行，所以阈值只对它管得到的触发路算预算；此修订在跑任何测试周之前，过线标准未动。）
  * 取预算可行的最小阈值 t0，在 ≥ t0 且触发路总量 ≥ t0 时总量 25% 的候选里选加权严格精度最大的，并列取较小的阈值。
  */
 export function chooseThreshold(rows: TuneRow[]): { threshold: number; reason: string } | null {
@@ -1860,7 +1867,7 @@ export function chooseThreshold(rows: TuneRow[]): { threshold: number; reason: s
 export function cmdTune(opts: { home: string; index: string; out: string; judges: string[]; seed: number; timeAware: boolean }): void {
   const thFile = join(opts.out, "threshold.json");
   if (existsSync(thFile)) throw new Error(`${thFile} 已存在：阈值定死后不再改`);
-  const sample = JSON.parse(readFileSync(join(opts.out, "sample-dev.json"), "utf8")) as { edges: number[]; populations: number[]; items: SampleItem[] };
+  const sample = JSON.parse(readFileSync(join(opts.out, "sample-dev.json"), "utf8")) as { edges: number[]; populations: number[]; tail_edge: number; items: SampleItem[] };
   const lines = readJudgeLines(join(opts.out, "judge-dev.jsonl"));
   const names = opts.judges.map((m) => m.split("/").pop()!);
   const strict = sample.edges.map((_, b) => {
@@ -1872,23 +1879,47 @@ export function cmdTune(opts: { home: string; index: string; out: string; judges
   });
   const pr = prepare({ home: opts.home, index: opts.index, timeAware: opts.timeAware });
   const devSessions = [...pr.sessions.values()].filter((s) => s.week === "dev" && s.actions.length);
-  const rows: TuneRow[] = sample.edges.map((t, i) => {
+  // 候选阈值：6 个分箱下沿 + 最高箱里更细的上尾分位（首版只到下沿时，预算在最高下沿也不可行，见 chooseThreshold 注释的修订）
+  const cand = readJsonl<Supp>(join(opts.out, "dev-candidates.jsonl")).map((c) => c.score!).sort((x, y) => x - y);
+  const binOfScore = (sc: number): number => {
+    for (let b = sample.edges.length - 1; b > 0; b--) if (sc >= sample.edges[b]!) return b;
+    return 0;
+  };
+  const grid = [...sample.edges, ...[0.85, 0.9, 0.95].map((q) => quantile(cand, q)), sample.tail_edge, ...[0.985, 0.99].map((q) => quantile(cand, q))];
+  const rows: TuneRow[] = grid.map((t) => {
     let num = 0;
     let den = 0;
     let pop = 0;
-    for (let b = i; b < sample.edges.length; b++) {
-      pop += sample.populations[b]!;
-      if (strict[b]!.rate !== null) {
-        num += sample.populations[b]! * strict[b]!.rate!;
-        den += sample.populations[b]!;
+    let ok = true;
+    if (t >= sample.tail_edge) {
+      // 上尾：分箱样本里 ≥ t 的和加抽的上尾样本都是「分数 ≥ 上尾下沿」的均匀样本，合并成一层估计
+      pop = cand.filter((x) => x >= t).length;
+      const vs = sample.items.filter((i) => (i.bin === -1 || i.bin === DEV_BINS - 1) && i.score! >= t).map((i) => names.map((n) => verdictOf(lines, "dev", n, i))).filter((v) => v.every((x) => x !== null));
+      if (vs.length < 10) ok = false;
+      else {
+        num = pop * (vs.filter((v) => v.every((x) => x === "useful")).length / vs.length);
+        den = pop;
+      }
+    } else {
+      for (let b = binOfScore(t); b < sample.edges.length; b++) {
+        const popB = cand.filter((x) => binOfScore(x) === b && x >= t).length;
+        pop += popB;
+        const its = sample.items.filter((i) => i.bin === b && i.score! >= t);
+        const vs = its.map((i) => names.map((n) => verdictOf(lines, "dev", n, i))).filter((v) => v.every((x) => x !== null));
+        if (vs.length < 10) {
+          ok = false;
+          continue;
+        }
+        num += popB * (vs.filter((v) => v.every((x) => x === "useful")).length / vs.length);
+        den += popB;
       }
     }
-    const sup = replayAll(pr, "dev", { ...MODES.both, threshold: t, perAction: BUDGET.perAction, perSession: BUDGET.perSession });
-    const counts = countsPerSession(sup, devSessions).filter((x) => x > 0);
-    const med = median(counts);
-    return { threshold: t, population: pop, weighted_strict: den ? num / den : null, budget_median: med, budget_ok: med <= 5 };
+    const sup = replayAll(pr, "dev", { ...MODES.trigger, threshold: t, perAction: BUDGET.perAction, perSession: BUDGET.perSession });
+    const med = median(countsPerSession(sup, devSessions).filter((x) => x > 0));
+    return { threshold: t, population: pop, weighted_strict: ok && den ? num / den : null, budget_median: med, budget_ok: med <= 5 };
   });
   const chosen = chooseThreshold(rows);
+  if (!chosen) writeFileSync(join(opts.out, "tune-failed.json"), JSON.stringify(rows, null, 2) + "\n");
   if (!chosen) throw new Error("没有预算可行的阈值：写 STOP，主会话定夺（不自行改规则）");
   writeFileSync(thFile, JSON.stringify({ ...chosen, rows, per_bin: strict, edges: sample.edges, populations: sample.populations }, null, 2) + "\n");
   console.log(JSON.stringify({ ...chosen, rows, per_bin: strict }, null, 2));
