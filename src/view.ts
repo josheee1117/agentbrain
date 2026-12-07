@@ -530,7 +530,7 @@ a{color:#93c5fd;cursor:pointer}
 <header><div class="logo">ab</div><div><h1>agentbrain 记忆看板</h1><div class="sub" id="sub"></div></div>
 <nav><a data-tab="km" class="on">知识地图</a><a data-tab="ls">全部记忆</a><a data-tab="ov">运行状况</a></nav>
 <div class="meta" id="meta"></div></header>
-<main id="km" class="on"><div id="kcol"><div id="ktop"><div><span class="sub">模型能看到的知识</span> <b id="kv"></b> <span class="sub" id="kv2"></span></div><span class="pill" data-t="red" title="红线：必须常驻的安全红线"><span style="color:#C0392B">●</span> 红线 <span id="kc-red"></span></span><span class="pill" data-t="auto" title="自动给模型：开工 brief 可选入、每轮召回都会带上"><span style="color:#185FA5">●</span> 自动给 <span id="kc-auto"></span></span><span class="pill" data-t="auto_ondemand" title="自动给但设了按需：只走每轮召回和搜索"><span style="color:#185FA5">○</span> 按需 <span id="kc-auto_ondemand"></span></span><span class="pill" data-t="search_only" title="只能搜到：事实、有争议、与代码不符等不自动给的记忆"><span style="color:#8A8A85">◌</span> 只能搜到 <span id="kc-search_only"></span></span><span class="pill" id="klinked">只看有关联的</span><select id="kproj"><option value="">全部项目</option></select><input id="kq" placeholder="搜知识（标题和要点原文）"></div><div id="krow"><div id="kwrap"><canvas id="kcv"></canvas><div id="ktip"></div><div id="khint" onclick="this.style.display='none'" title="点击关闭">红 = 红线　实心 = 自动给模型　空心 = 自动给但设了按需　灰色虚线 = 只能搜到<br>◆ 大点 = 主题（多条记忆归纳）　小点 = 单条记忆　点越大 = 被越多会话引用，标题后的数字是被引用的会话数<br>灰线 = 补充（点中后带箭头，从补充的一方指向被补充的）　红线 = 冲突　紫线 = 替代　弧线 = 跨项目　滚轮放大显示更多标题</div></div><aside id="kside"></aside></div></div></main>
+<main id="km" class="on"><div id="kcol"><div id="ktop"><div><span class="sub">模型能看到的知识</span> <b id="kv"></b> <span class="sub" id="kv2"></span></div><span class="pill" data-t="red" title="红线：必须常驻的安全红线"><span style="color:#C0392B">●</span> 红线 <span id="kc-red"></span></span><span class="pill" data-t="auto" title="自动给模型：有资格被每轮召回挑中（按和当前问题的相关度取前几条）；开工 brief 只可能带上没设场景的规则和坑，不是每次都推"><span style="color:#185FA5">●</span> 自动给 <span id="kc-auto"></span></span><span class="pill" data-t="auto_ondemand" title="自动给但设了按需：只走每轮召回和搜索"><span style="color:#185FA5">○</span> 按需 <span id="kc-auto_ondemand"></span></span><span class="pill" data-t="search_only" title="只能搜到：事实、有争议、与代码不符等不自动给的记忆"><span style="color:#8A8A85">◌</span> 只能搜到 <span id="kc-search_only"></span></span><span class="pill" id="klinked">只看有关联的</span><select id="kproj"><option value="">全部项目</option></select><input id="kq" placeholder="搜知识（标题和要点原文）"></div><div id="krow"><div id="kwrap"><canvas id="kcv"></canvas><div id="ktip"></div><div id="khint" onclick="this.style.display='none'" title="点击关闭">红 = 红线　实心 = 自动给模型　空心 = 自动给但设了按需　灰色虚线 = 只能搜到<br>◆ 大点 = 主题（多条记忆归纳）　小点 = 单条记忆　点越大 = 被越多会话引用，标题后的数字是被引用的会话数<br>灰线 = 补充（点中后带箭头，从补充的一方指向被补充的）　红线 = 冲突　紫线 = 替代　粗线带数字 = 两个项目之间跨项目关联的条数（悬停或点中一个点，它的跨项目线才逐条画出来）　滚轮放大显示更多标题</div></div><aside id="kside"></aside></div></div></main>
 <main id="ov"></main>
 <main id="ls"><div class="grid" style="grid-template-columns:minmax(360px,1fr) 1.4fr;align-items:start">
 <div class="card" style="padding:0"><div class="filters" style="padding:12px"><input type="search" id="q" placeholder="搜索正文 / id" style="flex:1">
@@ -667,7 +667,7 @@ document.addEventListener('click',ev=>{const f=ev.target.closest('[data-filter]'
 // ===== 知识地图 =====
 const M=D.map,N=M.nodes,ME=M.edges,nById=new Map(N.map(x=>[x.id,x]));
 const TL={red:'红线',auto:'自动给',auto_ondemand:'按需',search_only:'只能搜到'};
-const TDESC={red:'红线：安全红线，必须常驻',auto:'自动给模型：开工 brief 可选入、每轮召回都会带上',auto_ondemand:'自动给但设了按需：只走每轮召回和搜索，不进开工 brief',search_only:'只能搜到：不会自动给模型，只有 ab search 搜得到'};
+const TDESC={red:'红线：安全红线，必须常驻',auto:'自动给模型：有资格被每轮召回挑中（按和当前问题的相关度取前几条）；开工 brief 只可能带上没设场景的规则和坑，不是每次都推',auto_ondemand:'自动给但设了按需：只走每轮召回和搜索，不进开工 brief',search_only:'只能搜到：不会自动给模型，只有 ab search 搜得到'};
 const eout=new Map(),ein=new Map(),edeg=new Map();
 const push=(m,k,v)=>(m.get(k)||m.set(k,[]).get(k)).push(v);
 ME.forEach(e=>{push(eout,e.from,e);push(ein,e.to,e);edeg.set(e.from,(edeg.get(e.from)||0)+1);edeg.set(e.to,(edeg.get(e.to)||0)+1)});
@@ -677,8 +677,10 @@ const tcount={red:0,auto:0,auto_ondemand:0,search_only:0};N.forEach(x=>tcount[x.
 Object.keys(tcount).forEach(t=>$('kc-'+t).textContent=tcount[t]);
 $('kv').textContent=N.length+' 项';
 $('kv2').textContent='· 其中主题 '+N.filter(x=>x.kind==='theme').length+' · 自动给过模型 '+N.filter(x=>x.usage.auto>0).length+' 项 · 被引用过 '+N.filter(x=>x.usage.cited>0).length+' 项';
+// 节点牵涉的项目：单条记忆 = 自己所在项目；主题 = 主题所在项目 + 每条成员各自所在项目（跨项目主题里的本项目记忆也算该项目的）
+N.forEach(x=>{x.ps=new Set([x.project]);if(x.kind==='theme')x.members.forEach(id=>{const m=byId.get(id);if(m)x.ps.add(m.project)})});
 const kprojs=[...new Set(N.map(x=>x.project))].map(p=>[p,N.filter(x=>x.project===p).length]).sort((a,b)=>b[1]-a[1]);
-kprojs.forEach(([p,c])=>$('kproj').insertAdjacentHTML('beforeend','<option value="'+esc(p)+'">'+esc(p)+'（'+c+'）</option>'));
+kprojs.forEach(([p])=>$('kproj').insertAdjacentHTML('beforeend','<option value="'+esc(p)+'">'+esc(p)+'（'+N.filter(x=>x.ps.has(p)).length+'）</option>'));
 const rad=x=>(x.kind==='theme'?4:2.6)+Math.min(14,Math.sqrt(x.usage.cited)*0.85)+(x.kind==='theme'?Math.min(4,Math.sqrt(x.members.length)*.6):0);
 N.forEach(x=>{x.r=rad(x);x.x=0;x.y=0});
 const cv=$('kcv'),cx=cv.getContext('2d'),ktip=$('ktip');
@@ -696,15 +698,15 @@ function layoutAll(){const order=kprojs.map(p=>p[0]);const gi=order.indexOf('全
 const TF='500 13px sans-serif';
 function titleOf(g){return g.p+'  '+g.n+' 项'}
 // 按窗口宽度把项目圈排成若干行；标题宽度按屏幕像素算进每个圈占的宽度，所以窄窗口下换行而不是叠在一起
-function pack(s,cw){cx.font=TF;let x=0,y=0,rowH=0,X=0;const Wm=cw/s-30,th=30/s;
- G.forEach(g=>{const tw=cx.measureText(titleOf(g)).width/s+20/s,w=Math.max(2*g.R,tw)+30;if(x>0&&x+w>Wm){x=0;y+=rowH+30;rowH=0}g.cx=x+w/2;g.cy=y+th+g.R;g.w=w;x+=w;X=Math.max(X,x);rowH=Math.max(rowH,2*g.R+th)});
+function pack(s,cw){cx.font=TF;let x=0,y=0,rowH=0,X=0;const gp=18/s,Wm=cw/s-gp,th=30/s;
+ G.forEach(g=>{const tw=cx.measureText(titleOf(g)).width/s+20/s,w=Math.max(2*g.R,tw)+gp;if(x>0&&x+w>Wm){x=0;y+=rowH+gp;rowH=0}g.cx=x+w/2;g.cy=y+th+g.R;g.w=w;x+=w;X=Math.max(X,x);rowH=Math.max(rowH,2*g.R+th)});
  return [X,y+rowH]}
 function place(){const r=cv.getBoundingClientRect(),cw=Math.max(300,r.width),ch=Math.max(300,r.height);let lo=.005,hi=3;
  for(let i=0;i<40;i++){const m=(lo+hi)/2,[X,Y]=pack(m,cw);if(X*m<=cw-30&&Y*m<=ch-30)lo=m;else hi=m}
  pack(lo,cw);G.forEach(g=>g.ns.forEach(x=>{x.x=x.lx+g.cx;x.y=x.ly+g.cy}));return lo}
 function fitAll(){const r=cv.getBoundingClientRect();sc=place();let X=0,Y=0;G.forEach(g=>{X=Math.max(X,g.cx+g.w/2);Y=Math.max(Y,g.cy+g.R)});ox=(r.width-X*sc)/2;oy=12}
 function kresize(){const r=cv.getBoundingClientRect();if(r.width<10)return;const dp=devicePixelRatio||1;cv.width=r.width*dp;cv.height=r.height*dp;cx.setTransform(dp,0,0,dp,0,0);if(!laid)layoutAll();if(kpf){place();focusProject(kpf)}else fitAll();draw()}
-const shown=x=>!koff.has(x.tier)&&(!kpf||x.project===kpf)&&(!onlyLinked||deg(x.id)>0);
+const shown=x=>!koff.has(x.tier)&&(!kpf||x.ps.has(kpf))&&(!onlyLinked||deg(x.id)>0);
 const hit=x=>{if(!kqs)return false;if(x.title.toLowerCase().includes(kqs)||x.points.some(p=>p.text.toLowerCase().includes(kqs)))return true;const e=x.kind==='theme'?null:byId.get(x.id);return !!e&&e.text.toLowerCase().includes(kqs)};
 const COL=x=>x.tier==='red'?'#C0392B':x.tier==='search_only'?'#8A8A85':x.kind==='theme'?'#185FA5':'#6B8FB5';
 const ECOL={refines:'110,110,110',conflicts:'192,57,43',supersedes:'125,95,190'};
@@ -712,13 +714,20 @@ function label(x,full){const t=x.title.split('\\n')[0].replace(/\\s+/g,' ');cons
 function edgePath(a,b,e){const dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy)||1,cross=a.project!==b.project,k=cross?.2:e.type==='conflicts'?0:.1;return [(a.x+b.x)/2-dy/len*len*k,(a.y+b.y)/2+dx/len*len*k]}
 function draw(){const r=cv.getBoundingClientRect();if(r.width<10||!laid)return;cx.clearRect(0,0,r.width,r.height);cx.save();cx.translate(ox,oy);cx.scale(sc,sc);
  TB=[];const fs0=13/sc;cx.font='500 '+fs0+'px sans-serif';cx.textAlign='center';
- [...G].sort((a,b)=>b.n-a.n).forEach(g=>{if(kpf&&g.p!==kpf)return;cx.fillStyle='#fff';cx.strokeStyle='#e4e4df';cx.lineWidth=1/sc;cx.beginPath();cx.arc(g.cx,g.cy,g.R,0,7);cx.fill();cx.stroke();
+ [...G].sort((a,b)=>b.n-a.n).forEach(g=>{if(kpf&&!g.ns.some(shown))return;cx.fillStyle='#fff';cx.strokeStyle='#e4e4df';cx.lineWidth=1/sc;cx.beginPath();cx.arc(g.cx,g.cy,g.R,0,7);cx.fill();cx.stroke();
   const t=titleOf(g),w=cx.measureText(t).width,y=g.cy-g.R-8/sc,bx=[g.cx-w/2,y-fs0,g.cx+w/2,y+4/sc];
   if(TB.some(b=>!(bx[2]<b.box[0]||bx[0]>b.box[2]||bx[3]<b.box[1]||bx[1]>b.box[3])))return;TB.push({p:g.p,box:bx});cx.fillStyle='#333';cx.fillText(t,g.cx,y)});
  const f=ksel||hov,nb=new Set();if(f){(eout.get(f.id)||[]).forEach(e=>nb.add(e.to));(ein.get(f.id)||[]).forEach(e=>nb.add(e.from))}
+ const pairs=new Map();
  ME.forEach(e=>{const a=nById.get(e.from),b=nById.get(e.to);if(!shown(a)||!shown(b))return;const on=f&&(e.from===f.id||e.to===f.id),cross=a.project!==b.project,[qx,qy]=edgePath(a,b,e);
+  if(cross&&!on&&!kpf){const k=a.project<b.project?a.project+'\\n'+b.project:b.project+'\\n'+a.project;pairs.set(k,(pairs.get(k)||0)+1);return}
   cx.strokeStyle=on?'rgba(230,126,34,.95)':'rgba('+ECOL[e.type]+','+(cross?.25:.4)+')';cx.lineWidth=(on?2.4:1.1)/sc;cx.beginPath();cx.moveTo(a.x,a.y);if(e.type==='conflicts'&&!cross)cx.lineTo(b.x,b.y);else cx.quadraticCurveTo(qx,qy,b.x,b.y);cx.stroke();
   if(on&&e.type!=='conflicts'){const mx=(a.x+2*qx+b.x)/4,my=(a.y+2*qy+b.y)/4,tx=b.x-a.x,ty=b.y-a.y,tl=Math.hypot(tx,ty)||1,ux=tx/tl,uy=ty/tl,s=7/sc;cx.fillStyle='rgba(230,126,34,.95)';cx.beginPath();cx.moveTo(mx+ux*s,my+uy*s);cx.lineTo(mx-ux*s-uy*s*.6,my-uy*s+ux*s*.6);cx.lineTo(mx-ux*s+uy*s*.6,my-uy*s-ux*s*.6);cx.closePath();cx.fill()}});
+ // 总览里的跨项目关联：每对项目合并成一条带条数的线，线宽随条数；选中或悬停某点时它的线仍逐条高亮画出
+ const pl=[];pairs.forEach((n,k)=>{const [pa,pb]=k.split('\\n'),ga=G.find(g=>g.p===pa),gb=G.find(g=>g.p===pb);if(!ga||!gb)return;const dx=gb.cx-ga.cx,dy=gb.cy-ga.cy,len=Math.hypot(dx,dy)||1,ux=dx/len,uy=dy/len,x1=ga.cx+ux*ga.R,y1=ga.cy+uy*ga.R,x2=gb.cx-ux*gb.R,y2=gb.cy-uy*gb.R;
+  cx.strokeStyle='rgba(24,95,165,'+(f?.12:.32)+')';cx.lineWidth=(1.5+Math.min(7,Math.sqrt(n)*.5))/sc;cx.beginPath();cx.moveTo(x1,y1);cx.lineTo(x2,y2);cx.stroke();pl.push([n,(x1+x2)/2,(y1+y2)/2])});
+ const pfs=12/sc;cx.font='600 '+pfs+'px sans-serif';cx.textAlign='center';cx.lineJoin='round';
+ pl.forEach(([n,mx,my])=>{cx.lineWidth=4/sc;cx.strokeStyle='rgba(255,255,255,.95)';cx.strokeText(n,mx,my+4/sc);cx.fillStyle=f?'rgba(24,95,165,.45)':'#185FA5';cx.fillText(n,mx,my+4/sc)});
  const anyQ=!!kqs,lab=[];
  N.forEach(x=>{if(!shown(x))return;const dim=(anyQ&&!hit(x))||(f&&x!==f&&!nb.has(x.id));cx.globalAlpha=dim?.12:1;cx.beginPath();
   if(x.kind==='theme'){cx.moveTo(x.x,x.y-x.r);cx.lineTo(x.x+x.r,x.y);cx.lineTo(x.x,x.y+x.r);cx.lineTo(x.x-x.r,x.y);cx.closePath()}else cx.arc(x.x,x.y,x.r,0,7);
@@ -734,7 +743,9 @@ function draw(){const r=cv.getBoundingClientRect();if(r.width<10||!laid)return;c
 function at(ev){const r=cv.getBoundingClientRect(),mx=(ev.clientX-r.left-ox)/sc,my=(ev.clientY-r.top-oy)/sc;let best=null,bd=1e18;N.forEach(x=>{if(!shown(x))return;const d=(x.x-mx)**2+(x.y-my)**2;if(d<(x.r+5/sc)**2&&d<bd){bd=d;best=x}});return best}
 function groupAt(ev){const r=cv.getBoundingClientRect(),mx=(ev.clientX-r.left-ox)/sc,my=(ev.clientY-r.top-oy)/sc;return G.find(g=>Math.hypot(g.cx-mx,g.cy-my)<g.R)}
 function zoomTo(x,y,s){const r=cv.getBoundingClientRect();sc=s;ox=r.width/2-x*sc;oy=r.height/2-y*sc;draw()}
-function focusProject(p){const g=G.find(g=>g.p===p),r=cv.getBoundingClientRect();if(g)zoomTo(g.cx,g.cy,Math.min(r.width,r.height)/(2.2*g.R))}
+// 筛项目：镜头框住该项目的圈，加上所有显示出来的节点（跨项目主题可能在别的圈里）
+function focusProject(p){const g=G.find(g=>g.p===p),r=cv.getBoundingClientRect();if(!g)return;let b=[g.cx-g.R,g.cy-g.R*1.15,g.cx+g.R,g.cy+g.R];N.forEach(x=>{if(!shown(x))return;b=[Math.min(b[0],x.x-x.r),Math.min(b[1],x.y-x.r),Math.max(b[2],x.x+x.r),Math.max(b[3],x.y+x.r)]});
+ const s=Math.min(3,(r.width-60)/(b[2]-b[0]),(r.height-60)/(b[3]-b[1]));zoomTo((b[0]+b[2])/2,(b[1]+b[3])/2,s)}
 let drag=null,moved=false;
 cv.onmousedown=e=>{drag=[e.clientX,e.clientY,ox,oy];moved=false};
 window.addEventListener('mouseup',e=>{if(drag&&!moved&&e.target===cv){const x=at(e);if(x)openNode(x);else{const g=groupAt(e);if(g&&sc<.8){const r=cv.getBoundingClientRect();zoomTo(g.cx,g.cy,Math.min(r.width,r.height)/(2.2*g.R))}else{ksel=null;home();draw()}}}drag=null});
@@ -758,7 +769,7 @@ function openNode(x){ksel=x;draw();const u=x.usage,ro=refOut(x.id),ri=refIn(x.id
  let h='<div class="sub"><a data-back="1">← 返回排行</a></div><div class="sub" style="margin-top:6px">'+(isT?'◆ 主题 · 由 '+x.members.length+' 条记忆归纳':'单条记忆（没归进主题）· '+esc(KIND[x.kind]||x.kind))+' · '+esc(x.project)+'</div><div style="font-size:15px;font-weight:500;margin:4px 0 8px">'+esc(x.title.split('\\n')[0])+'</div><span class="tag" style="background:#EEF4FB;color:#185FA5">'+TDESC[x.tier]+(x.reason?'（'+esc(x.reason)+'）':'')+'</span>'+
  '<div class="st">'+stat(u.cited,isT?'被引用（成员会话并集）':'被引用（会话）')+stat(u.auto,'自动推送（会话）')+stat(u.delivered,'交付（会话，含搜索）')+stat(u.last_cited?u.last_cited.slice(0,10):'—','最近一次引用')+stat(ri.length,'被补充')+stat(ro.length,'补充别人')+'</div>';
  if(isT){h+='<div class="h">要点</div>';if(!x.points.length)h+='<div class="sub">这个主题还没有生成要点</div>';x.points.forEach(p=>{h+='<div class="pt">'+esc(p.text)+(p.conditions.length?'<div class="sub">适用：'+p.conditions.map(esc).join('；')+'</div>':'')+'<div>'+p.cites.map(c=>citeChip(c)).join('')+'</div></div>'});
-  h+='<div class="h">由这些记忆归纳（'+x.members.length+'）</div>';x.members.map(id=>byId.get(id)).filter(Boolean).sort((a,b)=>b.usage.cited_sessions-a.usage.cited_sessions).forEach(m=>{h+='<div class="pt">'+citeChip(m.id)+'<div>'+esc(m.text.split('\\n')[0].slice(0,120))+'</div></div>'})}
+  const mem=x.members.map(id=>byId.get(id)).filter(Boolean),inP=kpf?mem.filter(m=>m.project===kpf).length:0;h+='<div class="h">由这些记忆归纳（'+x.members.length+'）'+(kpf?'，其中 '+inP+' 条属于 '+esc(kpf):'')+'</div>';mem.sort((a,b)=>b.usage.cited_sessions-a.usage.cited_sessions).forEach(m=>{h+='<div class="pt">'+citeChip(m.id)+'<span class="sub" style="margin-left:6px;'+(m.project===kpf?'color:#185FA5;font-weight:500':'')+'">项目：'+esc(m.project)+'</span><div>'+esc(m.text.split('\\n')[0].slice(0,120))+'</div></div>'})}
  else if(e1){h+='<div class="pt" style="white-space:pre-wrap">'+esc(e1.text)+'</div>'+(e1.trigger?'<div class="sub" style="margin-top:6px">适用场景：'+esc(e1.trigger)+'</div>':'')+'<div style="margin-top:6px">'+citeChip(e1.id)+'<span class="sub">点短 id 看这条记忆的详情和来源原话</span></div>'}
  h+='<div class="h">它补充了（'+ro.length+'）</div>'+lkRows(ro,'out')+'<div class="h">补充它的（'+ri.length+'）</div>'+lkRows(ri,'in');
  const cf=[...(eout.get(x.id)||[]),...(ein.get(x.id)||[])].filter(e=>e.type==='conflicts'),so=(eout.get(x.id)||[]).filter(e=>e.type==='supersedes'),si=(ein.get(x.id)||[]).filter(e=>e.type==='supersedes');
