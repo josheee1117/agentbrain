@@ -2666,7 +2666,7 @@ const USAGE = `用法:
   ab audit worker-quotes [--apply]       找出只靠 worker 派活提示当"用户原话"的条目；--apply 撤销其自动转正
   ab review [--limit <n>] [--archive <id 前缀…> | --archive --all]
                                     到期复审：未确认、过了预计有效期、期间没被注入过的条目；--archive 归档（可撤销），已确认的永不进清单
-  ab view [--out <路径>] [--no-open]  生成记忆看板（知识地图：模型能看到的知识、关联和被引用次数；全部记忆；运行状况；默认 ~/.agentbrain/view.html）。只手动生成
+  ab view [--out <路径>] [--no-open]  生成记忆看板（默认页 Agent 视角：agent 开工读到的原文、用量、线索和会话；知识地图：模型能看到的知识、关联和被引用次数；全部记忆；运行状况；默认 ~/.agentbrain/view.html）。只手动生成
   ab status | ab doctor             当前项目、宿主、接线自检，沉淀积压、失败与转正
   ab status --line                  一行 JSON {review, work_failed}：到期待复审数、近 7 天失败窗口数（宿主状态栏用）
   ab backup [--list]                备份 store.db 到 ~/.agentbrain/backups/（写完核对完整性，只留最近 14 份；ab work --sweep 每天自动做一次）
