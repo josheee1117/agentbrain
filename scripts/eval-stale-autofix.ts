@@ -31,6 +31,7 @@ import type { CodeRef, Proposition } from "../src/l2.ts";
 import { chatClient, failureDetail, parseJsonLoose, WorkFailure, type Chat } from "../src/llm.ts";
 import { loadRegistry, type RegistryEntry } from "../src/registry.ts";
 import { Store } from "../src/store.ts";
+import { staleBlocked, staleWarning } from "../src/visibility.ts";
 
 // ---------------------------------------------------------------- 常量
 
@@ -38,7 +39,9 @@ const BASE_URL = "http://127.0.0.1:3425/v1";
 const KEY_SERVICE = "agentbrain-extract-magpie";
 const MAX_ATTEMPTS = 3;
 const CONCURRENCY = Number(process.env.EVAL_CONC ?? 6);
-const PARAMS = "v1";
+const PARAMS = "v2-body";
+/** 详情正文进提示的字数上限（超长截断并注明）。 */
+export const BODY_MAX_CHARS = 2000;
 const DEFAULT_JUDGES = "workbuddy/kimi-k3.1-pro,grok/grok-4.7";
 /** 参考样例：12-04 主会话手写过纠正。 */
 export const REFERENCE_IDS: { prefix: string; hand: string; note: string }[] = [
@@ -95,12 +98,14 @@ export interface SampleItem {
   why: string | null;
   trigger: string | null;
   anchors: string[];
+  /** 详情正文（Proposition.body）；03 的样本没有这个字段，读旧样本时为 undefined。 */
+  body?: string | null;
   verified_at: string;
   head: string;
   refs: CodeRef[];
   evidence: string;
   refLabels: string[];
-  group: "sample" | "reference";
+  group: "sample" | "reference" | "holdout";
   category: Category;
   hand?: { id: string; text: string | null; note: string };
 }
@@ -349,7 +354,8 @@ export function buildEvidence(entry: RegistryEntry | undefined, head: string, re
 // ---------------------------------------------------------------- 提示词
 
 const DRAFT_SYSTEM = `你是记忆库的纠错起草员。一条记忆被代码核验标成「与代码不符」，你要只凭下面给的材料起草处理方案。
-材料只有两样：记忆原文（含 why / trigger / 锚点）、核验时取到的代码证据（引文与文件片段，含核验时版本和主干当前版本）。除此之外你什么都不知道。
+材料只有两样：记忆原文（含 why / trigger / 锚点 / 详情正文）、核验时取到的代码证据（引文与文件片段，含核验时版本和主干当前版本）。除此之外你什么都不知道。
+生产核验要求：详情正文（body）里每个可核对的断言都要核对，只要有一处被代码推翻，整条记忆就是与代码不符。所以：body 里任何一处被证据推翻，都不是误报（false_alarm），要选 rewrite 或 archive；只有 text、why 和 body 里所有可核对的断言都与证据相符，才能判 false_alarm。证据没覆盖到的断言不能当作被推翻，也不能当作已证实。
 
 三种处理，选一种：
 - rewrite：记忆只有一部分被代码推翻。text 写改后的完整记忆，只改被代码推翻的那部分，保留原来的适用范围、触发条件、语气和长度；原文里没被推翻的内容原样保留。
@@ -365,7 +371,7 @@ const DRAFT_SYSTEM = `你是记忆库的纠错起草员。一条记忆被代码�
 只输出一个 JSON 对象，不要多余文字：
 {"action":"rewrite|archive|false_alarm","text":"仅 rewrite 时给","reason":"…","cites":["path:12-20"]}`;
 
-const JUDGE_SYSTEM = `你是评委，评估一份「与代码不符」记忆的纠正草稿。你拿到：记忆原文、代码证据（核验时版本与主干当前版本的片段）、草稿。以代码证据为准，不信草稿自己的说法。
+const JUDGE_SYSTEM = `你是评委，评估一份「与代码不符」记忆的纠正草稿。你拿到：记忆原文、代码证据（核验时版本与主干当前版本的片段）、草稿。以代码证据为准，不信草稿自己的说法。记忆的详情正文（body）里每个可核对的断言都要核对：只要有一处被证据推翻，这条就不是误报，草稿判 false_alarm 就是「错误」。
 
 判定 verdict：
 - 草稿 action=rewrite：「正确」= 改写只改了被代码推翻的部分，改后每个论断都有证据或原文支持，且保留了适用范围和触发条件；「部分正确」= 方向对但漏改一部分、多改了没被推翻的内容、或丢了适用范围/触发条件；「错误」= 改后仍与代码不符、改错了地方，或这条其实该 archive / false_alarm。
@@ -377,11 +383,22 @@ truth_action：你认为这条记忆正确的处理（rewrite / archive / false_
 只输出一个 JSON 对象：
 {"verdict":"正确|部分正确|错误","new_facts":false,"new_facts_detail":"","truth_action":"rewrite|archive|false_alarm|unclear","reason":"一两句"}`;
 
-function memoryBlock(s: SampleItem): string {
+/** 详情正文：截前 BODY_MAX_CHARS 字，超长注明截断；没有正文返回 null。 */
+export function bodyBlock(body: string | null | undefined): string | null {
+  const b = (body ?? "").trim();
+  if (!b) return null;
+  const chars = [...b];
+  if (chars.length <= BODY_MAX_CHARS) return `详情正文（body）：\n${b}`;
+  return `详情正文（body，共 ${chars.length} 字，只给前 ${BODY_MAX_CHARS} 字，后面已截断）：\n${chars.slice(0, BODY_MAX_CHARS).join("")}\n…（正文过长，已截断）`;
+}
+
+export function memoryBlock(s: SampleItem): string {
   const lines = [`记忆 [${short(s.id)}]（项目：${s.project ?? "全局"}；种类：${s.kind}）`, `原文：${s.text}`];
   if (s.why) lines.push(`why：${s.why}`);
   if (s.trigger) lines.push(`trigger：${s.trigger}`);
   if (s.anchors.length) lines.push(`锚点：${s.anchors.join("；")}`);
+  const b = bodyBlock(s.body);
+  if (b) lines.push(b);
   return lines.join("\n");
 }
 const draftPrompt = (s: SampleItem): string => `${memoryBlock(s)}\n\n== 代码证据 ==\n${s.evidence}`;
@@ -515,6 +532,9 @@ interface Ctx {
   seed: number;
   n: number;
   judges: ModelRef[];
+  /** 03 的产物目录：沿用它的样本（含当时的证据文本，只加 body）并作 action 对照。 */
+  prev: string | null;
+  holdoutSeed: number;
 }
 
 function openCopy(ctx: Ctx): { store: Store; props: Map<string, Proposition>; projectName: Map<string, string>; db: DatabaseSync } {
@@ -664,6 +684,7 @@ function buildSamples(ctx: Ctx): SampleItem[] {
       why: p.why ?? null,
       trigger: p.trigger ?? null,
       anchors: p.anchors ?? [],
+      body: p.body ?? null,
       verified_at: v.ts,
       head: v.body.head,
       refs: v.body.refs,
@@ -676,6 +697,21 @@ function buildSamples(ctx: Ctx): SampleItem[] {
   };
   const out: SampleItem[] = [];
   const catOf = (id: string): Category => items.find((i) => i.id === id)?.category ?? "其他";
+  if (ctx.prev) {
+    // 复跑：03 的 32 条原样沿用（证据文本不重取，只补 body），再从没进过 03 样本的仍挂着里按项目分层抽留出集
+    const prevSamples = JSON.parse(readFileSync(join(ctx.prev, "sample.json"), "utf8")) as SampleItem[];
+    const kept = prevSamples.map((x) => ({ ...x, body: props.get(x.id)?.body ?? null }));
+    const exclude = new Set(prevSamples.map((x) => x.id));
+    const holdout = stratifiedSample(hang.filter((i) => !exclude.has(i.id)), (i) => i.project ?? "(全局)", ctx.n, ctx.holdoutSeed);
+    const extra: SampleItem[] = [];
+    for (const h of holdout) {
+      const x = make(h.id, "holdout", "仍挂着");
+      if (x) extra.push(x);
+    }
+    const all = [...kept, ...extra];
+    writeFileSync(path, JSON.stringify(all, null, 2) + "\n");
+    return all;
+  }
   // 参考样例仍在不符名单里：必须进样本（占名额），并标 reference
   const mustIn = refIds.filter((r) => r.id && catOf(r.id) === "仍挂着").map((r) => r.id!);
   for (const id of mustIn) if (!have.has(id)) have.add(id);
@@ -764,8 +800,9 @@ function cmdReport(ctx: Ctx): void {
     const judges = ctx.judges.map((m) => (draft?.ok ? (jcache.get(judgeKey(m, s, draft.value!)) as CacheLine<Judgement> | undefined) : undefined));
     return { s, draft, judges };
   });
-  const main = rows.filter((r) => r.s.group === "sample" || r.s.category === "仍挂着");
-  const refsOnly = rows.filter((r) => !main.includes(r));
+  const holdout = rows.filter((r) => r.s.group === "holdout");
+  const main = rows.filter((r) => r.s.group !== "holdout" && (r.s.group === "sample" || r.s.category === "仍挂着"));
+  const refsOnly = rows.filter((r) => !main.includes(r) && !holdout.includes(r));
   const N = main.length;
   const okJ = (r: Row, i: number): Judgement | null => (r.judges[i]?.ok ? r.judges[i]!.value! : null);
   const bothCorrect = main.filter((r) => ctx.judges.every((_, i) => okJ(r, i)?.verdict === "正确")).length;
@@ -798,6 +835,7 @@ function cmdReport(ctx: Ctx): void {
   for (const [i, j] of ctx.judges.entries()) L.push(`- ${j.name}：正确 ${verdictCount(i, "正确")} / 部分正确 ${verdictCount(i, "部分正确")} / 错误 ${verdictCount(i, "错误")}；认为应 rewrite ${truth(i, "rewrite")} / archive ${truth(i, "archive")} / false_alarm ${truth(i, "false_alarm")} / unclear ${truth(i, "unclear")}`);
   const cg = main.filter((r) => r.draft?.ok).map((r) => citesGrounded(r.draft!.value!.cites, r.s.refLabels));
   L.push(`- cites 机检：${cg.reduce((s, c) => s + c.ok, 0)} 条能对上证据文件，${cg.reduce((s, c) => s + c.bad.length, 0)} 条对不上（编造/错引）`);
+  if (ctx.prev || holdout.length) bodySections(ctx, L, { main, holdout, refsOnly, okJ });
   L.push("", "## 调用、token、耗时", "", "| 步骤 | 成功条数 | 失败条数 | 调用次数（含重试） | token | 累计单条耗时 | 墙钟 |", "|---|---|---|---|---|---|---|");
   const row = (name: string, ls: CacheLine[], wall: number) => L.push(`| ${name} | ${ls.filter((l) => l.ok).length} | ${ls.filter((l) => !l.ok).length} | ${sum(ls, (l) => l.attempts)} | ${sum(ls, (l) => l.tokens)} | ${(sum(ls, (l) => l.ms) / 1000).toFixed(0)}s | ${(wall / 1000).toFixed(0)}s |`);
   row("起草", dLines, wallOf("draft"));
@@ -824,13 +862,133 @@ function cmdReport(ctx: Ctx): void {
   };
   L.push("## 正式样本逐条", "");
   main.forEach((r, i) => render(r, i + 1));
+  if (holdout.length) {
+    L.push("## 留出集逐条（不在 03 样本里）", "");
+    holdout.forEach((r, i) => render(r, i + 1));
+  }
   if (refsOnly.length) {
     L.push("## 参考样例（不在仍挂着名单里，单独跑，与手写纠正对比）", "");
     refsOnly.forEach((r, i) => render(r, i + 1));
   }
   writeFileSync(join(ctx.out, "report.md"), L.join("\n") + "\n");
-  writeFileSync(join(ctx.out, "report.json"), JSON.stringify({ N, bothCorrect, perJudge, newFacts, newFactsUnion, falseAlarm: { n: fa.length, bothCorrect: faBoth }, pass: { p1, p2, p3 }, incomplete }, null, 2) + "\n");
+  writeFileSync(join(ctx.out, "report.json"), JSON.stringify({ N, bothCorrect, perJudge, newFacts, newFactsUnion, falseAlarm: { n: fa.length, bothCorrect: faBoth }, pass: { p1, p2, p3 }, incomplete, body: bodySummary(ctx, { main, holdout, okJ }) }, null, 2) + "\n");
   console.log(`report.md 已写：P1 ${pct(bothCorrect, N)} ${p1 ? "过" : "不过"}；P2 ${newFacts.join("/")} ${p2 ? "过" : "不过"}；P3 ${pct(faBoth, fa.length)}`);
+}
+
+/** 误报 / 漏判口径（纯函数，有单元测试）。r 是一条样本的起草 action 与两家评委结论（缺评委结论的算没判完）。 */
+export interface Verdicts {
+  action: Action | null;
+  judges: (Judgement | null)[];
+}
+/** 起草判 false_alarm 且两家评委 verdict 都是「正确」。 */
+export const isFalseAlarm = (v: Verdicts): boolean => v.action === "false_alarm" && v.judges.length > 0 && v.judges.every((j) => j?.verdict === "正确");
+/** 漏判：起草判 false_alarm，而两家评委的 truth_action 都不是 false_alarm（必须两家都有结论）。 */
+export const isMissed = (v: Verdicts): boolean => v.action === "false_alarm" && v.judges.length > 0 && v.judges.every((j) => j !== null && j.truth_action !== "false_alarm");
+
+interface SetRows {
+  main: Row[];
+  holdout: Row[];
+  refsOnly?: Row[];
+  okJ: (r: Row, i: number) => Judgement | null;
+}
+const verdictsOf = (r: Row, okJ: SetRows["okJ"], n: number): Verdicts => ({ action: r.draft?.ok ? r.draft.value!.action : null, judges: Array.from({ length: n }, (_, i) => okJ(r, i)) });
+
+/** 03 的缓存：键前缀 draft|v1|<模型>|<id>| / judge|v1|<模型>|<id>|。 */
+function prevLookup(ctx: Ctx): { draft: (id: string) => Draft | null; judge: (model: string, id: string) => Judgement | null } | null {
+  if (!ctx.prev) return null;
+  const dc = new Cache(join(ctx.prev, "cache-draft.jsonl"));
+  const jc = new Cache(join(ctx.prev, "cache-judge.jsonl"));
+  const find = (c: Cache, prefix: string) => c.all().filter((l) => l.ok && l.key.startsWith(prefix)).pop();
+  return {
+    draft: (id) => (find(dc, `draft|v1|${DRAFTER.model}|${id}|`)?.value as Draft | undefined) ?? null,
+    judge: (model, id) => (find(jc, `judge|v1|${model}|${id}|`)?.value as Judgement | undefined) ?? null,
+  };
+}
+
+function bodySummary(ctx: Ctx, g: Pick<SetRows, "main" | "holdout" | "okJ">): Record<string, unknown> {
+  const n = ctx.judges.length;
+  const one = (rows: Row[]) => ({ N: rows.length, falseAlarmDrafts: rows.filter((r) => r.draft?.ok && r.draft.value!.action === "false_alarm").length, falseAlarmRate: rows.filter((r) => isFalseAlarm(verdictsOf(r, g.okJ, n))).length, missed: rows.filter((r) => isMissed(verdictsOf(r, g.okJ, n))).map((r) => r.s.id) });
+  return { main: one(g.main), holdout: one(g.holdout) };
+}
+
+function bodySections(ctx: Ctx, L: string[], g: SetRows): void {
+  const n = ctx.judges.length;
+  const { main, holdout, okJ } = g;
+  const prev = prevLookup(ctx);
+  const bodyN = (rows: Row[]) => rows.filter((r) => (r.s.body ?? "").trim()).length;
+  L.push("## 带详情正文（body）重跑：新增指标", "");
+  L.push(`- body 进提示：截前 ${BODY_MAX_CHARS} 字，超长注明截断。正式样本 ${main.length} 条中 ${bodyN(main)} 条有 body；留出集 ${holdout.length} 条中 ${bodyN(holdout)} 条有 body。`);
+  L.push("", "### 误报率与漏判（分样本集）", "", "误报 = 起草判 false_alarm 且两家评委 verdict 都是「正确」；漏判 = 起草判 false_alarm、而两家评委的 truth_action 都不是 false_alarm。", "");
+  L.push("| 样本集 | 条数 | 起草判 false_alarm | 误报（两家都认） | 误报率 | 漏判 |", "|---|---|---|---|---|---|");
+  const sets: [string, Row[]][] = [["正式样本（03 同 30 条）", main], ["留出集", holdout]];
+  const missedAll: Row[] = [];
+  for (const [name, rows] of sets) {
+    const fa = rows.filter((r) => r.draft?.ok && r.draft.value!.action === "false_alarm").length;
+    const ok = rows.filter((r) => isFalseAlarm(verdictsOf(r, okJ, n))).length;
+    const miss = rows.filter((r) => isMissed(verdictsOf(r, okJ, n)));
+    missedAll.push(...miss);
+    L.push(`| ${name} | ${rows.length} | ${fa} | ${ok} | ${pct(ok, rows.length)} | ${miss.length} |`);
+  }
+  const holdFA = holdout.filter((r) => isFalseAlarm(verdictsOf(r, okJ, n))).length;
+  const holdRate = holdout.length ? holdFA / holdout.length : 0;
+  const r997 = [...main, ...holdout, ...(g.refsOnly ?? [])].find((r) => r.s.id.startsWith("997f12e5"));
+  const d997 = r997?.draft?.ok ? r997.draft.value!.action : null;
+  const pass1 = missedAll.length <= 1 && d997 !== null && d997 !== "false_alarm";
+  const pass2 = holdRate >= 0.2;
+  L.push("", "### 过线（跑之前定死，只用于决定是否改首轮核验提示词）", "", "| 条件 | 结果 | 过线 |", "|---|---|---|");
+  L.push(`| 两个样本集合计漏判 ≤1 且 997f12e5 判成非误报 | 漏判 ${missedAll.length} 条；997f12e5 ${d997 ?? "未跑/不在样本"} | ${pass1 ? "是" : "否"} |`);
+  L.push(`| 留出集误报率 ≥20% | ${pct(holdFA, holdout.length)} | ${pass2 ? "是" : "否"} |`);
+  L.push("", "### 漏判逐条", "");
+  if (missedAll.length === 0) L.push("无。");
+  for (const r of missedAll) {
+    L.push(`- [${short(r.s.id)}] ${r.s.project ?? "全局"}（${r.s.group}）：起草 false_alarm——${cut(r.draft!.value!.reason, 200)}`);
+    for (const [i, j] of ctx.judges.entries()) {
+      const v = okJ(r, i);
+      L.push(`  - ${j.name}：${v ? `${v.verdict}；应 ${v.truth_action}；${cut(v.reason, 200)}` : "无"}`);
+    }
+    L.push(`  - 证据：${r.s.refLabels.join("；") || "无"}（本报告同目录 sample.json 的 evidence 字段）`);
+  }
+  L.push("", "### 997f12e5（pm_new/repos 已过时的真不符）", "");
+  if (!r997) L.push("不在本次样本里。");
+  else {
+    const d = r997.draft?.ok ? r997.draft.value! : null;
+    L.push(`- 起草：${d ? `**${d.action}**——${cut(d.reason, 300)}` : "未跑/失败"}${d ? `；${d.action === "false_alarm" ? "仍判成误报，原因见上" : "不是误报，符合要求"}` : ""}`);
+    const p03 = prev?.draft(r997.s.id);
+    if (p03) L.push(`- 03（无 body）：${p03.action}`);
+    for (const [i, j] of ctx.judges.entries()) {
+      const v = okJ(r997, i);
+      L.push(`- ${j.name}：${v ? `${v.verdict}；应 ${v.truth_action}；${cut(v.reason, 200)}` : "无"}`);
+    }
+    L.push(`- body ${(r997.s.body ?? "").trim() ? `${[...(r997.s.body ?? "")].length} 字` : "无"}`);
+  }
+  if (prev) {
+    const all = [...main, ...(g.refsOnly ?? [])];
+    const changed = all.filter((r) => {
+      const a = prev.draft(r.s.id);
+      return a && r.draft?.ok && a.action !== r.draft.value!.action;
+    });
+    const acts: (Action | "无")[] = ["rewrite", "archive", "false_alarm", "无"];
+    L.push("", "### 与 03 的 action 对照", "", `共 ${all.length} 条（正式样本 + 参考样例），action 变了 ${changed.length} 条。行 = 03，列 = 本次。`, "", `| 03 \\ 本次 | ${acts.join(" | ")} |`, `|---|${acts.map(() => "---").join("|")}|`);
+    for (const a of acts.slice(0, 3)) {
+      L.push(`| ${a} | ${acts.map((b) => all.filter((r) => prev.draft(r.s.id)?.action === a && (r.draft?.ok ? r.draft.value!.action : "无") === b).length).join(" | ")} |`);
+    }
+    L.push("", "action 变了的条目：", "", "| id | 项目 | 03 | 本次 | 本次两家评委 verdict / 应 | 本次理由 |", "|---|---|---|---|---|---|");
+    for (const r of changed) {
+      const js = ctx.judges.map((j, i) => { const v = okJ(r, i); return v ? `${j.name}:${v.verdict}/${v.truth_action}` : `${j.name}:无`; }).join("；");
+      L.push(`| ${short(r.s.id)} | ${r.s.project ?? "全局"} | ${prev.draft(r.s.id)!.action} | ${r.draft!.value!.action} | ${js} | ${cut(r.draft!.value!.reason, 120).replace(/\|/g, "/")} |`);
+    }
+    if (changed.length === 0) L.push("| （无） | | | | | |");
+    const faBefore = all.filter((r) => prev.draft(r.s.id)?.action === "false_alarm");
+    const missBefore = faBefore.filter((r) => ctx.judges.every((j) => { const v = prev.judge(j.model, r.s.id); return v !== null && v.truth_action !== "false_alarm"; }));
+    L.push("", `03 里起草判 false_alarm 的 ${faBefore.length} 条中，按 03 的评委结论两家都认为不是误报的有 ${missBefore.length} 条${missBefore.length ? `（${missBefore.map((r) => short(r.s.id)).join("、")}）` : ""}。`);
+  }
+  // 131 条的可见性口径
+  const { items, props } = computeBacklog(ctx);
+  const hang = items.filter((i) => i.category === "仍挂着");
+  const warn = hang.filter((i) => staleWarning(props.get(i.id)!)).map((i) => i.id);
+  const blocked = hang.filter((i) => staleBlocked(props.get(i.id)!)).map((i) => i.id);
+  L.push("", "### 仍挂着条目的可见性（src/visibility.ts 口径，在库副本上算）", "");
+  L.push(`- 仍挂着共 ${hang.length} 条；\`staleWarning()\` 为真（进不符警告）${warn.length} 条${warn.length ? `：${warn.map(short).join("、")}` : ""}；\`staleBlocked()\` 为真（停止注入）${blocked.length} 条；两者都不是 ${hang.length - warn.length - blocked.length} 条。`);
 }
 
 // ---------------------------------------------------------------- 入口
@@ -845,6 +1003,8 @@ async function main(): Promise<void> {
       n: { type: "string", default: "30" },
       now: { type: "string" },
       judges: { type: "string", default: DEFAULT_JUDGES },
+      prev: { type: "string" },
+      "holdout-seed": { type: "string", default: "20261207" },
     },
   });
   const sub = positionals[0];
@@ -857,7 +1017,7 @@ async function main(): Promise<void> {
   if (judges.length !== 2) die("--judges 要正好两家，逗号分隔");
   const out = resolve(values.out);
   mkdirSync(out, { recursive: true });
-  const ctx: Ctx = { home, out, now: values.now ? Date.parse(values.now) : Date.now(), seed: Number(values.seed), n: Number(values.n), judges };
+  const ctx: Ctx = { home, out, now: values.now ? Date.parse(values.now) : Date.now(), seed: Number(values.seed), n: Number(values.n), judges, prev: values.prev ? resolve(values.prev) : null, holdoutSeed: Number(values["holdout-seed"]) };
   if (sub === "backlog") cmdBacklog(ctx);
   else if (sub === "sample") console.log(`sample.json：${buildSamples(ctx).length} 条`);
   else if (sub === "draft") await cmdDraft(ctx);

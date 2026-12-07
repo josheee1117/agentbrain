@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { allocate, citesGrounded, locateQuote, median, parseDraft, parseJudgement, stratifiedSample } from "./eval-stale-autofix.ts";
+import { BODY_MAX_CHARS, allocate, bodyBlock, citesGrounded, isFalseAlarm, isMissed, memoryBlock, locateQuote, median, parseDraft, parseJudgement, stratifiedSample } from "./eval-stale-autofix.ts";
 
 test("parseDraft：三种动作的合法与非法输出", () => {
   assert.deepEqual(parseDraft({ action: "rewrite", text: " 新文本 ", reason: "r", cites: ["a.ts:1-2"] }), { action: "rewrite", text: "新文本", reason: "r", cites: ["a.ts:1-2"] });
@@ -76,4 +76,42 @@ test("citesGrounded：对不上证据文件的 cite 算编造", () => {
   const labels = ["src/status.ts:311-312", "src/intake.ts:25-25"];
   assert.deepEqual(citesGrounded(["src/status.ts:311-312", "intake.ts:25"], labels), { ok: 2, bad: [] });
   assert.deepEqual(citesGrounded(["src/other.ts:1-2"], labels), { ok: 0, bad: ["src/other.ts:1-2"] });
+});
+
+const sampleItem = (body?: string | null) => ({ id: "abcdef12-0000", project: "pm", kind: "fact", text: "原文", why: null, trigger: null, anchors: [], body, verified_at: "", head: "h", refs: [], evidence: "", refLabels: [], group: "sample" as const, category: "仍挂着" as const });
+
+test("bodyBlock：无正文返回 null；短正文原样；超长截前 2000 字并注明", () => {
+  assert.equal(bodyBlock(null), null);
+  assert.equal(bodyBlock("  \n "), null);
+  assert.match(bodyBlock("pm_new/repos 已过时")!, /详情正文（body）：\npm_new\/repos 已过时$/);
+  const long = "字".repeat(BODY_MAX_CHARS + 500);
+  const b = bodyBlock(long)!;
+  assert.ok(b.includes("字".repeat(BODY_MAX_CHARS)));
+  assert.ok(!b.includes("字".repeat(BODY_MAX_CHARS + 1)));
+  assert.match(b, new RegExp(`共 ${BODY_MAX_CHARS + 500} 字，只给前 ${BODY_MAX_CHARS} 字`));
+  assert.match(b, /已截断/);
+  assert.ok(!bodyBlock("字".repeat(BODY_MAX_CHARS))!.includes("截断"));
+});
+
+test("memoryBlock：body 进入提示；没有 body（旧样本）不出现正文段", () => {
+  assert.match(memoryBlock(sampleItem("详情里有 pm_new/repos")), /详情正文（body）：\n详情里有 pm_new\/repos/);
+  assert.doesNotMatch(memoryBlock(sampleItem(undefined)), /详情正文/);
+  assert.doesNotMatch(memoryBlock(sampleItem(null)), /详情正文/);
+  assert.match(memoryBlock(sampleItem("字".repeat(BODY_MAX_CHARS + 1))), /已截断/);
+});
+
+const J = (verdict: "正确" | "部分正确" | "错误", truth_action: "rewrite" | "archive" | "false_alarm" | "unclear") => ({ verdict, new_facts: false, new_facts_detail: "", truth_action, reason: "" });
+
+test("误报与漏判口径", () => {
+  // 误报：起草 false_alarm 且两家都判正确
+  assert.equal(isFalseAlarm({ action: "false_alarm", judges: [J("正确", "false_alarm"), J("正确", "false_alarm")] }), true);
+  assert.equal(isFalseAlarm({ action: "false_alarm", judges: [J("正确", "false_alarm"), J("错误", "rewrite")] }), false);
+  assert.equal(isFalseAlarm({ action: "false_alarm", judges: [J("正确", "false_alarm"), null] }), false);
+  assert.equal(isFalseAlarm({ action: "rewrite", judges: [J("正确", "rewrite"), J("正确", "rewrite")] }), false);
+  // 漏判：起草 false_alarm 而两家 truth_action 都不是 false_alarm（unclear 也算）
+  assert.equal(isMissed({ action: "false_alarm", judges: [J("错误", "rewrite"), J("错误", "unclear")] }), true);
+  assert.equal(isMissed({ action: "false_alarm", judges: [J("错误", "rewrite"), J("正确", "false_alarm")] }), false);
+  assert.equal(isMissed({ action: "false_alarm", judges: [J("错误", "rewrite"), null] }), false);
+  assert.equal(isMissed({ action: "archive", judges: [J("正确", "archive"), J("正确", "archive")] }), false);
+  assert.equal(isMissed({ action: null, judges: [] }), false);
 });
