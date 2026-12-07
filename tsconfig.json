@@ -10,5 +10,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "scripts/eval-stale-autofix.ts", "scripts/eval-stale-autofix.test.ts"]
 }
