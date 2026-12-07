@@ -2,7 +2,7 @@
 
 ## Sub-features
 - 生成自包含 HTML 记忆看板 (`ab view [--out <路径>] [--no-open]`)，默认 `~/.agentbrain/view.html`，权限 0600
-- 三个页签：知识地图（默认）/ 全部记忆 / 运行状况；数据嵌在 HTML 里，离线可开，不引外部资源
+- 四个页签：Agent 视角（默认）/ 知识地图 / 全部记忆 / 运行状况；数据嵌在 HTML 里，离线可开，不引外部资源
 - 记忆可见性卡片（§11.9）：展示上次扫描时间、报告率、采用率、主动查询率与无法核对数
 - 引用扫描：只结算宿主的最终回答（Claude `end_turn`、Pi `stopReason=stop`、Codex `final_answer` / 无错误 `task_complete`、opencode 已完成无错），进度、工具继续、模型失败、仍在运行的轮不结算；读交付记录（brief / search / get / recall）与按轮采用报告，核对模型在回答末尾报告的记忆；未对上的保留并记为无法核对
 - 查询事件单独记录：`memory_queries` 记 search / get 的宿主、会话、时间与来源路径，零结果搜索也记；主动查询率按查询事件算
@@ -25,7 +25,7 @@
 - `env HOME="$FAKE_HOME" AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node src/cli.ts view --no-open --out "$EV/view.html"`
 - Proof: 退出码 0，打印"已生成 … 共 N 条"；`view.html` 非空且含"agentbrain 记忆看板"
 - 真实浏览器验收（必须在固定的一份正式库副本上，复制 `store.db` 与 `-wal` 到临时目录设 `AB_HOME`，绝不碰 `~/.agentbrain`）：用 Chrome 打开 `view.html`，逐条走：
-  A. 「Agent 视角」是默认页（导航：Agent 视角 / 知识地图 / 全部记忆 / 运行状况），页面写明：原文 = 在项目目录里不带项目名跑 `ab brief`（pm 目录是 scope="pm"）；首轮常驻偏好（guidanceBlock）与 brief 是两个独立块、互不过滤，两块都有的 id 标「两处都有」；右栏只列 brief 的 used + 偏好的 shown，不从原文正则抠 id（待拍板块引用的 id 不算注入）；每轮钩子线索（conditionalTriggerHint，最多 3 个短 id、无正文）候选池 = 范围内已确认或可召回的有效记忆；场景是 4 个复选框，16 种子集各算一份（多场景 brief 不是单场景拼接）。真实浏览器逐条：(1) pm/主会话/无场景的 brief 与副本上 `cd <pm 仓库> && AB_HOME=副本 node src/cli.ts brief` 逐字一致，偏好块与 guidanceBlock 一致；(2) data-asset/子代理/code、design+review 多选、pm design+review 都与 CLI 一致，字数条数对；(3) 点原文 [id] 开详情，自动给/被引用/最近引用与副本 SQL 一致，并与「在知识地图里看」的同一条一致；(4) 右栏每行与 SQL 一致、「自动给>0 且从没被引用」排前面，遍历所有 项目×身份×场景 都成立；(5) 钩子候选池、近 30 天线索前 20、最近会话表、搜得到条数与副本 SQL/投影一致；(6)「去知识地图看」切过去并筛好项目；(7) 生成看板前后副本 inject_log / events 行数不变（先记行数，再生成，最后才跑 CLI，CLI 会往副本写日志）；(8) 下面知识地图的验收仍过（旧脚本先 `tab('km')`）。脚本：`~/.cache/verify-evidence/agentbrain/view-layers/scripts/{expected09.ts,scenarios09.mjs}`
+  A. 「Agent 视角」是默认页（导航：Agent 视角 / 知识地图 / 全部记忆 / 运行状况），页面写明：原文 = 在项目目录里不带项目名跑 `ab brief`（pm 目录是 scope="pm"）；首轮常驻偏好（guidanceBlock）与 brief 是两个独立块、互不过滤，两块都有的 id 标「两处都有」；右栏只列 brief 的 used + 偏好的 shown，不从原文正则抠 id（待拍板块引用的 id 不算注入）；每轮钩子线索（conditionalTriggerHint，最多 3 个短 id、无正文）候选池 = 范围内已确认或可召回的有效记忆；场景是 4 个复选框，16 种子集各算一份（多场景 brief 不是单场景拼接）。真实浏览器逐条：(1) pm/主会话/无场景的 brief 与副本上 `cd <pm 仓库> && AB_HOME=副本 node src/cli.ts brief` 逐字一致，偏好块与 guidanceBlock 一致；(2) data-asset/子代理/code、design+review 多选、pm design+review 都与 CLI 一致，字数条数对；(3) 点原文 [id] 开详情，自动给/被引用/最近引用与副本 SQL 一致，并与「在知识地图里看」的同一条一致；(4) 右栏每行与 SQL 一致、「自动给>0 且从没被引用」排前面，遍历所有 项目×身份×场景 都成立；(5) 钩子候选池、近 30 天线索前 20、最近会话表、搜得到条数与副本 SQL/投影一致；(6)「去知识地图看」切过去：非 pm 项目筛成该项目，pm 切到「全部项目」（筛选空值），可见成员 = 整库 searchable 条数（副本 4277）；(6a) 线索表「其中被引用」按同宿主+会话里该条任意一行 cited=1 算（pm 的 `6000819f` 是 7 / 1）；(6b) 原文里能在条目中唯一定位的短 id 都可点（pm 默认 brief 的 `3342a8b1`），右栏名单仍只列 used + shown；(6c) 最近会话以 `recall_runs`（∪ `inject_log`）定最近 20 个，零交付的会话也有全零行（pstack-port 的 codex `01a21201`）；(6d) 已登记但库里无项目行的项目：临时注册表（`AB_REGISTRY`）登记一个真实目录，页面照给全局内容，生成前后 `projects` / `events` / `inject_log` 行数不变（`scripts/fresh11.sh` + `scenarios11fresh.mjs`）；(7) 生成看板前后副本 inject_log / events 行数不变（先记行数，再生成，最后才跑 CLI，CLI 会往副本写日志）；(8) 下面知识地图的验收仍过（旧脚本先 `tab('km')`）。脚本：`~/.cache/verify-evidence/agentbrain/view-layers/scripts/{expected09.ts,scenarios09.mjs}`
   1. 默认在知识地图（切到该页签后）；顶栏节点数 = 有收录成员的主题数 + 未归主题的有效记忆数，四档计数与按同一口径从副本算出的一致
   2. 「最常被引用」第一名 = 按节点会话并集算的最大值；排行总数与显示行数（20）分开断言
   3. 回路：点一个多成员主题 → 要点与成员引用数对 → 点成员短 id 进记忆详情 → 展开来源原话 → 点「所属主题」回到地图并选中该主题
@@ -39,7 +39,7 @@
   11. 「自动给」档位说明（顶栏提示和节点详情）写「有资格被每轮召回挑中…开工 brief 只可能带上没设场景的规则和坑，不是每次都推」，不再写「每轮召回都会带上」
 
 ## Gotchas
-- Agent 视角生成时会对每个注册项目 × 2 身份 × 16 场景子集调一次 `brief()`（纯函数，不写日志；库里没有的项目跳过并写明，因为 brief 会替它建项目），副本上约 1.6MB、不到 1 秒
+- Agent 视角生成时会对每个注册项目 × 2 身份 × 16 场景子集调一次 `brief()`（纯函数，不写日志；库里没有项目行的项目也照跑，但包在 SQLite SAVEPOINT 里、调完 ROLLBACK，因为 brief 会替它建项目；本项目 0 条、全局照常）。实测（2026-12-07，M5，副本 4277 条、与 `npm test` 并发时）：Agent 数据 1.6MB（544 份原文）、`buildAgent` 约 56 秒，整份 HTML 23MB、整次 `ab view` 数据生成约 164 秒
 - 带真实库副本生成 `ab view` 要一两分钟（向量近邻两两算余弦，旧逻辑如此），验证时先生成一次再反复开 HTML
 - 看板只手动生成，后台不自动刷新 HTML 文件，但后台 `ab work --sweep` 会持续推进扫描数据
 - 没有候选状态（§8.8）：旧版本写成候选的条目在看板里状态是"有效"、可信程度是"未确认"

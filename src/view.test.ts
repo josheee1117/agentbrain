@@ -307,3 +307,78 @@ test("Agent 视角：原文 = 项目目录里 brief() 的输出，16 种场景�
     else process.env.AB_REGISTRY = old;
   }
 });
+
+test("Agent 视角：线索的「被引用」按会话里任意一行 cited 算；会话以 recall_runs 为底，零交付的会话也有全零行", async () => {
+  const { mkdirSync, mkdtempSync, realpathSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { logRecallRun } = await import("./telemetry.ts");
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-view-agent2-")));
+  const repos = join(dir, "pm/repos");
+  const alpha = join(dir, "alpha");
+  for (const d of [repos, alpha]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(repos, "alpha.md"), `- 路径：\`${alpha}\`\n`);
+  const old = process.env.AB_REGISTRY;
+  process.env.AB_REGISTRY = repos;
+  try {
+    const s = new Store(":memory:", ":memory:");
+    const pid = s.ensureProject("alpha");
+    const a = s.remember(pid, "s1", false, { kind: "pitfall", text: "alpha 坑", confirmed: true, source: src });
+    const now = new Date("2026-12-07T00:00:00Z");
+    const ctx = (session_id: string) => ({ host: "codex" as const, session_id, transcript: null, project_id: pid });
+    // 会话 x：先给线索、后 get、再引用——cited 只落在 get 行上；会话 y：线索没人引用；会话 z：只有钩子运行记录，什么也没交付
+    logInjections(s.workDb, ctx("x"), "recall", [a], new Date("2026-12-06T01:00:00Z"));
+    logInjections(s.workDb, ctx("x"), "get", [a], new Date("2026-12-06T01:05:00Z"));
+    s.workDb.prepare("UPDATE inject_log SET cited=1 WHERE path='get' AND session_id='x'").run();
+    logInjections(s.workDb, ctx("y"), "recall", [a], new Date("2026-12-06T02:00:00Z"));
+    logRecallRun(s.workDb, ctx("z"), "nohit", 0, 5, false, new Date("2026-12-06T03:00:00Z"));
+    logRecallRun(s.workDb, ctx("old"), "nohit", 0, 5, false, new Date("2026-10-01T03:00:00Z")); // 30 天外
+    const ag = buildViewData(s, now).agent;
+    assert.deepEqual(ag.recall.recent.alpha.map((x) => [x.id, x.sessions, x.cited]), [[a, 2, 1]], "x 的 recall 行没有标记，但同会话 get 行被引用，算引用");
+    assert.deepEqual(ag.sessions.alpha.map((x) => [x.host, x.by_path, x.cited]), [
+      ["codex", {}, 0],
+      ["codex", { recall: 1 }, 0],
+      ["codex", { recall: 1, get: 1 }, 1],
+    ], "最近在前：z 零交付也在，30 天外的 old 不在");
+  } finally {
+    if (old === undefined) delete process.env.AB_REGISTRY;
+    else process.env.AB_REGISTRY = old;
+  }
+});
+
+test("Agent 视角：已登记但库里没有项目行的项目也出全局内容，生成后库里一行不多", async () => {
+  const { mkdirSync, mkdtempSync, realpathSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-view-agent3-")));
+  const repos = join(dir, "pm/repos");
+  const fresh = join(dir, "fresh");
+  for (const d of [repos, fresh]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(repos, "fresh.md"), `- 路径：\`${fresh}\`\n`);
+  const old = process.env.AB_REGISTRY;
+  process.env.AB_REGISTRY = repos;
+  try {
+    const s = new Store(":memory:", ":memory:");
+    const other = s.ensureProject("other");
+    s.remember(null, "s1", false, { kind: "rule", text: "全局红线内容", confirmed: true, for_workers: true, source: src });
+    s.remember(other, "s1", false, { kind: "rule", text: "别的项目的规则", confirmed: true, source: src });
+    const n = () => [
+      (s.workDb.prepare("SELECT COUNT(*) AS n FROM projects").get() as { n: number }).n,
+      (s.workDb.prepare("SELECT COUNT(*) AS n FROM inject_log").get() as { n: number }).n,
+      s.eventCount(),
+    ];
+    const before = n();
+    const ag = buildViewData(s, new Date("2026-12-07T00:00:00Z")).agent;
+    assert.deepEqual(n(), before, "SAVEPOINT 回滚：projects / inject_log / events 都不变");
+    assert.equal(s.listProjects().some((p) => p.name === "fresh"), false);
+    for (const role of ["main", "worker"]) {
+      const p = ag.packs[`fresh|${role}|`];
+      assert.ok(!p.error && p.text.includes("全局红线内容") && !p.text.includes("别的项目的规则"), `${role}: ${p.text}`);
+    }
+    assert.equal(ag.search.fresh, 1, "本项目 0 条 + 全局 1 条");
+    assert.equal(ag.recall.pool["fresh|main"], 1);
+  } finally {
+    if (old === undefined) delete process.env.AB_REGISTRY;
+    else process.env.AB_REGISTRY = old;
+  }
+});

@@ -154,13 +154,6 @@ export interface AgentText {
   error?: boolean;
 }
 
-export interface AgentItemUsage {
-  auto: number;
-  delivered: number;
-  cited: number;
-  last_cited: string | null;
-}
-
 /**
  * Agent 视角（只读）：从 agent 自己的角度看记忆怎么到手里（2026-12-07 第 4 轮）。
  * packs 键 `${项目}|${main|worker}|${场景}`：场景是 SCENES 顺序、逗号连接的子集（无场景为空串），共 16 种；
@@ -184,7 +177,7 @@ export interface AgentView {
   /** 项目 → ab search（在该项目目录里不带参数）搜得到的有效记忆条数：pm 是整库，其它是本项目加全局。 */
   search: Record<string, number>;
   /** 页面列出的每条记忆（brief 的 used、偏好的 shown、召回线索）的用量。 */
-  items: Record<string, AgentItemUsage>;
+  items: Record<string, MapNode["usage"]>;
 }
 
 export interface ViewData {
@@ -425,7 +418,7 @@ const AGENT_ROWS = 20;
 /**
  * 只读生成：brief() 是纯函数（写 markUsed / inject_log 在 cli.ts），这里照 agent 的真实调用方式
  * （在项目目录里、不带项目名）对每个 项目×身份×场景子集 调一次，用一次性的 used 数组取 id，绝不调 markUsed / logInjections。
- * 库里没有的项目 brief() 会建项目（写库），所以跳过并写明。
+ * 库里没有项目行的已登记项目：brief() 会替它建项目（写库），所以包在 SAVEPOINT 里调、调完回滚，页面照样给全局内容，库一行不多。
  */
 export function buildAgent(store: Store, projection: Projection, sessions: Map<string, UsageSessions>, now: Date): AgentView {
   const reg = loadRegistry();
@@ -441,14 +434,17 @@ export function buildAgent(store: Store, projection: Projection, sessions: Map<s
       for (const sc of subsets) {
         const key = `${e.name}|${role}|${sc.join(",")}`;
         const fail = (text: string) => (packs[key] = { text, ids: [], error: true });
-        if (!inStore.has(e.name)) { fail(`库里还没有 ${e.name} 的记忆（生成看板不会替它建项目），开工时才会建。`); continue; }
         if (!e.path || !existsSync(e.path)) { fail(`${e.name} 的清单没有可用的项目路径，没法在项目目录里跑 brief。`); continue; }
         const used: string[] = [];
+        const temp = !inStore.has(e.name);
+        if (temp) store.workDb.exec("SAVEPOINT ab_view_agent");
         try {
           packs[key] = { text: brief(store, e.path, undefined, role === "worker", used, sc), ids: [...new Set(used)] };
         } catch (err) {
           if (!(err instanceof BriefError)) throw err;
           fail(err.message);
+        } finally {
+          if (temp) store.workDb.exec("ROLLBACK TO ab_view_agent; RELEASE ab_view_agent");
         }
       }
     }
@@ -462,8 +458,7 @@ export function buildAgent(store: Store, projection: Projection, sessions: Map<s
   const pool: Record<string, number> = {};
   const search: Record<string, number> = {};
   for (const name of registry) {
-    const pid = inStore.get(name);
-    if (!pid) continue;
+    const pid = inStore.get(name); // 库里还没这个项目：本项目 0 条，全局照常
     for (const worker of [false, true]) {
       // 同 conditionalTriggerHint：全局条目子代理只看 for_workers；已确认或有召回资格
       pool[`${name}|${worker ? "worker" : "main"}`] = [...props.values()].filter(
@@ -478,30 +473,47 @@ export function buildAgent(store: Store, projection: Projection, sessions: Map<s
     "SELECT ts,host,session_id,project_id,prop_id,path,cited FROM inject_log WHERE failed=0 AND session_id IS NOT NULL AND project_id IS NOT NULL AND ts>=? ORDER BY ts",
     cutoff,
   );
-  const recent = new Map<string, Map<string, { sessions: Set<string>; cited: Set<string> }>>();
+  const runs = rowsOf<{ ts: string; host: string | null; session_id: string; project_id: string }>(
+    store.workDb,
+    "SELECT ts,host,session_id,project_id FROM recall_runs WHERE session_id IS NOT NULL AND project_id IS NOT NULL AND ts>=? ORDER BY ts",
+    cutoff,
+  );
+  const recent = new Map<string, Map<string, Set<string>>>();
+  /** 记忆 × 会话 里任意一行（brief / get / recall…）cited=1：先收线索、后 get、再引用的会话，recall 行本身没有标记。 */
+  const citedIn = new Set<string>();
   const sess = new Map<string, { project: string; day: string; first: string; host: string; by_path: Record<string, number>; cited: Set<string> }>();
+  const touch = (project: string, host: string | null, session_id: string, ts: string) => {
+    const k = `${project}|${host ?? "?"}:${session_id}`;
+    const s = sess.get(k) ?? { project, day: ts.slice(0, 10), first: ts, host: host ?? "?", by_path: {}, cited: new Set<string>() };
+    sess.set(k, s);
+    if (ts < s.first) { s.first = ts; s.day = ts.slice(0, 10); }
+    return s;
+  };
+  // 会话以 recall_runs（每个会话每轮钩子都记）为底，没收到任何交付的也在，各渠道计数缺的当 0
+  for (const r of runs) {
+    const project = nameOf.get(r.project_id);
+    if (project) touch(project, r.host, r.session_id, r.ts);
+  }
   for (const r of rows) {
+    const sk = `${r.host ?? "?"}:${r.session_id}`;
+    if (r.cited) citedIn.add(`${r.prop_id}|${sk}`);
     const project = nameOf.get(r.project_id);
     if (!project) continue;
-    const sk = `${r.host ?? "?"}:${r.session_id}`;
     if (r.path === "recall") {
       const byProp = recent.get(project) ?? new Map();
       recent.set(project, byProp);
-      const e = byProp.get(r.prop_id) ?? { sessions: new Set<string>(), cited: new Set<string>() };
-      byProp.set(r.prop_id, e);
-      e.sessions.add(sk);
-      if (r.cited) e.cited.add(sk);
+      const set = byProp.get(r.prop_id) ?? new Set<string>();
+      byProp.set(r.prop_id, set);
+      set.add(sk);
     }
-    const k = `${project}|${sk}`;
-    const s = sess.get(k) ?? { project, day: r.ts.slice(0, 10), first: r.ts, host: r.host ?? "?", by_path: {}, cited: new Set<string>() };
-    sess.set(k, s);
+    const s = touch(project, r.host, r.session_id, r.ts);
     s.by_path[r.path] = (s.by_path[r.path] ?? 0) + 1;
     if (r.cited) s.cited.add(r.prop_id);
   }
   const recentOut: AgentView["recall"]["recent"] = {};
   for (const [project, byProp] of recent) {
     recentOut[project] = [...byProp.entries()]
-      .map(([id, e]) => ({ id, sessions: e.sessions.size, cited: e.cited.size }))
+      .map(([id, set]) => ({ id, sessions: set.size, cited: [...set].filter((sk) => citedIn.has(`${id}|${sk}`)).length }))
       .sort((a, b) => b.sessions - a.sessions || b.cited - a.cited || (a.id < b.id ? -1 : 1))
       .slice(0, AGENT_ROWS);
   }
@@ -511,7 +523,7 @@ export function buildAgent(store: Store, projection: Projection, sessions: Map<s
     if (list.length < AGENT_ROWS) list.push({ day: s.day, host: s.host, by_path: s.by_path, cited: s.cited.size });
   }
   const prefs = { main: prefOf(false), worker: prefOf(true) };
-  const items: Record<string, AgentItemUsage> = {};
+  const items: AgentView["items"] = {};
   const want = new Set<string>([...prefs.main.ids, ...prefs.worker.ids, ...Object.values(packs).flatMap((p) => p.ids), ...Object.values(recentOut).flatMap((l) => l.map((x) => x.id))]);
   for (const id of want) {
     const u = sessions.get(id);
@@ -958,7 +970,9 @@ $('ag-s').innerHTML='<span class="sub">场景</span> '+AG.scenes.map(x=>'<label 
 const agScenes=()=>[...document.querySelectorAll('.ag-sc')].filter(c=>c.checked).map(c=>c.value).join(',');
 $('ag-p').innerHTML=AG.projects.map(p=>'<option value="'+esc(p)+'">'+esc(p)+'</option>').join('');if(AG.projects.includes('pm'))$('ag-p').value='pm';
 let agPick=null;
-function agLink(text,ids){const m=new Map(ids.map(i=>[short(i),i]));return esc(text).replace(/\\[([0-9a-f]{8})\\]/g,(s,h)=>m.has(h)?'<a class="aid" data-aid="'+m.get(h)+'">['+h+']</a>':s)}
+let agShort=null;
+function agLink(text,ids){if(!agShort){agShort=new Map();for(const i of byId.keys())agShort.set(short(i),agShort.has(short(i))?null:i)}
+ const m=new Map(ids.map(i=>[short(i),i]));return esc(text).replace(/\\[([0-9a-f]{8})\\]/g,(s,h)=>{const id=m.get(h)||agShort.get(h);return id?'<a class="aid" data-aid="'+id+'">['+h+']</a>':s})}
 function agTitle(id){const e=byId.get(id);return e?esc(e.text.split('\\n')[0].slice(0,56)):'（库里找不到）'}
 function agUse(id){return AI[id]||{auto:0,delivered:0,cited:0,last_cited:null}}
 function agTable(rows,head){return '<table><tr>'+head.map(h=>'<th'+(h[1]?' class="num"':'')+'>'+h[0]+'</th>').join('')+'</tr>'+rows+'</table>'}
@@ -981,7 +995,7 @@ function agOpen(id){agPick=id;const e=byId.get(id),u=agUse(id),nd=N.find(x=>x.id
  box.innerHTML=e?'<div class="sub"><a data-ag-close="1">收起</a> · ['+short(id)+'] '+esc(KIND[e.kind])+' · '+esc(e.project)+' · '+STATE[e.state]+'</div><div style="white-space:pre-wrap;margin:6px 0">'+esc(e.text)+'</div><div class="ag-st"><div><b>'+u.auto+'</b><span>自动给（会话）</span></div><div><b>'+u.delivered+'</b><span>交付（会话，含搜索）</span></div><div><b>'+u.cited+'</b><span>被引用（会话）</span></div><div><b>'+(u.last_cited?u.last_cited.slice(0,10):'—')+'</b><span>最近一次引用</span></div></div><a data-go="'+esc(id)+'">在全部记忆里看完整详情和来源原话</a>'+(nd?' · <a data-ag-node="'+esc(nd.id)+'">在知识地图里看</a>':''):'<div class="sub">库里找不到 ['+short(id)+']</div>';
  document.querySelectorAll('#ag tr[data-aid]').forEach(t=>t.classList.toggle('sel',t.dataset.aid===id))}
 ['ag-p','ag-r','ag-s'].forEach(k=>$(k).addEventListener('change',()=>{agPick=null;$('ag-detail').style.display='none';agRender()}));
-$('ag').addEventListener('click',ev=>{const k=ev.target.closest('[data-ag-km]');if(k){const p=k.dataset.agKm;tab('km');requestAnimationFrame(()=>requestAnimationFrame(()=>{const sel=$('kproj');if([...sel.options].some(o=>o.value===p)){sel.value=p;sel.dispatchEvent(new Event('change'))}}));return}
+$('ag').addEventListener('click',ev=>{const k=ev.target.closest('[data-ag-km]');if(k){const p=k.dataset.agKm;tab('km');requestAnimationFrame(()=>requestAnimationFrame(()=>{const sel=$('kproj'),v=p==='pm'?'':p;if([...sel.options].some(o=>o.value===v)){sel.value=v;sel.dispatchEvent(new Event('change'))}}));return}
  const nd=ev.target.closest('[data-ag-node]');if(nd){tab('km');requestAnimationFrame(()=>requestAnimationFrame(()=>goNode(nd.dataset.agNode)));return}
  if(ev.target.closest('[data-ag-close]')){agPick=null;$('ag-detail').style.display='none';document.querySelectorAll('#ag tr.sel').forEach(t=>t.classList.remove('sel'));return}
  const a=ev.target.closest('[data-aid]');if(a)agOpen(a.dataset.aid)});
