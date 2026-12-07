@@ -1,13 +1,14 @@
 /**
  * ab view：把 L2 投影 + 已存向量导出成一个自包含的 HTML 页面（§21 2026-10-13 ab view）。
- * 本文件只读 store（ab view 生成前的引用扫描在 cli.ts，会写统计表）；不发网络请求；引文只存了哈希，页面也只显示定位点。
+ * 本文件只读 store（ab view 生成前的引用扫描在 cli.ts，会写统计表）；不发网络请求。
+ * 页面三块：知识地图（map：搜得到的知识及关联、被引用次数）、全部记忆（entries）、运行状况；来源原话取已存的 evidence.quote，旧记录只有哈希的只显示定位点。
  */
 import type { DatabaseSync } from "node:sqlite";
 import type { Store } from "./store.ts";
-import type { Proposition } from "./l2.ts";
+import type { Projection, Proposition } from "./l2.ts";
 import { cosine } from "./embed.ts";
 import { reviewList, sourceClock, validDays } from "./expiry.ts";
-import { trustOf } from "./visibility.ts";
+import { modelDuplicatesOfConfirmed, recallable, searchable, staleBlocked, trustOf } from "./visibility.ts";
 import { basename } from "node:path";
 import * as intake from "./intake.ts";
 import { listBackups } from "./admin.ts";
@@ -45,14 +46,17 @@ export interface ViewEntry {
   valid_days: number;
   last_used: string | null;
   unreconciled: boolean;
-  evidence: { role: string; anchor: string; quote_sha256: string }[];
+  /** 来源原话：quote 缺省 = 旧记录只存了哈希，页面只显示定位点（口径同 present.ts quoteLines）。 */
+  evidence: { role: string; anchor: string; quote_sha256: string; quote?: string; said_at?: string }[];
+  /** 追加来源的原话，from 是 宿主:会话前 8 位。 */
+  extra_evidence: { role: string; anchor: string; quote?: string; said_at?: string; from: string }[];
+  /** 这条记忆所属的全部主题 id（给"所属主题"一行和地图用）。 */
+  themes: string[];
   code: { head: string; refs: string[]; stale: boolean } | null;
   links: { type: LinkType; id: string }[];
   /** 注入与引用统计（§11.8）；legacy_uses 是 prop_usage 的老累计数（含常驻偏好、brief，2026-10-14 起）。 */
   usage: EntryUsage;
-  g: [number, number] | null;
   neighbors: { id: string; similarity: number }[];
-  xy: [number, number] | null;
 }
 
 export type LinkType = "merged_into" | "merged_from" | "refines" | "refined_by" | "conflicts" | "supersedes" | "supersedes_pending" | "superseded_by" | "pending_correction";
@@ -107,12 +111,43 @@ export interface Ops {
   windows: { failed: number; deferred: number; recent: intake.WindowProblem[] };
 }
 
+export type MapTier = "red" | "auto" | "auto_ondemand" | "search_only";
+
+export interface MapNode {
+  /** 主题 id 或记忆 id。 */
+  id: string;
+  kind: "theme" | Proposition["kind"];
+  project: string;
+  title: string;
+  /** 主题取成员里最高的一档。 */
+  tier: MapTier;
+  /** search_only 的原因（事实 / 有争议 / 与代码不符 / 模型重复）；其它档为 null。 */
+  reason: string | null;
+  members: string[];
+  points: { text: string; conditions: string[]; cites: string[] }[];
+  /** 会话数；主题取真实成员会话的并集。auto 只算 brief / prefs / recall，delivered 含 search / get。 */
+  usage: { auto: number; delivered: number; cited: number; last_cited: string | null };
+}
+
+export interface MapEdge {
+  from: string;
+  to: string;
+  type: "refines" | "conflicts" | "supersedes";
+  n: number;
+}
+
+export interface KnowledgeMap {
+  nodes: MapNode[];
+  edges: MapEdge[];
+}
+
 export interface ViewData {
   generated: string;
   telemetry: Telemetry;
   ops: Ops;
   embed_model: string | null;
   entries: ViewEntry[];
+  map: KnowledgeMap;
   counts: { total: number; active: number; vectors: number };
 }
 
@@ -186,28 +221,46 @@ function telemetryOf(db: DatabaseSync, now: Date, reviewDue: number): Telemetry 
   };
 }
 
-function usageOf(db: DatabaseSync, now: Date): Map<string, Omit<EntryUsage, "legacy_uses">> {
+/** 一条记忆在哪些会话里被交付 / 自动给 / 引用（键同 EntryUsage 的会话数：宿主+会话 id，没有会话 id 的不算一个会话）。 */
+export interface UsageSessions {
+  auto: Set<string>;
+  delivered: Set<string>;
+  cited: Set<string>;
+  last_cited: string | null;
+}
+
+/** 自动给模型的交付路径（src/telemetry.ts InjectPath）；search / get 是模型自己查的，不算。 */
+const AUTO_PATHS: ReadonlySet<string> = new Set(["brief", "prefs", "recall"]);
+
+function usageOf(db: DatabaseSync, now: Date): { usage: Map<string, Omit<EntryUsage, "legacy_uses">>; sessions: Map<string, UsageSessions> } {
   const out = new Map<string, Omit<EntryUsage, "legacy_uses">>();
-  const rows = rowsOf<{ prop_id: string; ts: string; host: string | null; session_id: string | null; path: string; cited: number; title_mismatch: number }>(
-    db, "SELECT prop_id,ts,host,session_id,path,cited,title_mismatch FROM inject_log WHERE failed=0 ORDER BY ts");
+  const sessions = new Map<string, UsageSessions>();
+  const rows = rowsOf<{ prop_id: string; ts: string; host: string | null; session_id: string | null; path: string; cited: number; title_mismatch: number; cited_at: string | null }>(
+    db, "SELECT prop_id,ts,host,session_id,path,cited,title_mismatch,cited_at FROM inject_log WHERE failed=0 ORDER BY ts");
   const start = new Date(now.getTime() - 29 * DAY).toISOString().slice(0, 10);
-  const sess = new Map<string, Set<string>>();
-  const citedSess = new Map<string, Set<string>>();
   for (const r of rows) {
     let u = out.get(r.prop_id);
-    if (!u) {
+    let ss = sessions.get(r.prop_id);
+    if (!u || !ss) {
       u = { inject_sessions: 0, inject_total: 0, by_path: {}, cited_sessions: 0, cited_total: 0, mismatched: 0, last_injected: null, daily: [] };
+      ss = { auto: new Set(), delivered: new Set(), cited: new Set(), last_cited: null };
       out.set(r.prop_id, u);
+      sessions.set(r.prop_id, ss);
     }
     const key = `${r.host ?? "?"}:${r.session_id}`;
     u.inject_total++;
     u.by_path[r.path] = (u.by_path[r.path] ?? 0) + 1;
     u.last_injected = r.ts;
-    if (r.session_id) (sess.get(r.prop_id) ?? sess.set(r.prop_id, new Set()).get(r.prop_id)!).add(key);
+    if (r.session_id) {
+      ss.delivered.add(key);
+      if (AUTO_PATHS.has(r.path)) ss.auto.add(key);
+    }
     if (r.cited) {
       u.cited_total++;
       if (r.title_mismatch) u.mismatched++;
-      if (r.session_id) (citedSess.get(r.prop_id) ?? citedSess.set(r.prop_id, new Set()).get(r.prop_id)!).add(key);
+      if (r.session_id) ss.cited.add(key);
+      const at = r.cited_at ?? r.ts;
+      if (!ss.last_cited || ss.last_cited < at) ss.last_cited = at;
     }
     const day = r.ts.slice(0, 10);
     if (day >= start) {
@@ -218,57 +271,10 @@ function usageOf(db: DatabaseSync, now: Date): Map<string, Omit<EntryUsage, "leg
     }
   }
   for (const [id, u] of out) {
-    u.inject_sessions = sess.get(id)?.size ?? 0;
-    u.cited_sessions = citedSess.get(id)?.size ?? 0;
+    u.inject_sessions = sessions.get(id)!.delivered.size;
+    u.cited_sessions = sessions.get(id)!.cited.size;
   }
-  return out;
-}
-
-/** 关联图布局：每个连通块一个圆，块按大小排成网格。O(点+边)，条目多也不会卡住 ab view。 */
-export function graphLayout(nodes: readonly string[], edges: readonly [string, string][]): Map<string, [number, number]> {
-  const adj = new Map(nodes.map((id) => [id, [] as string[]]));
-  for (const [a, b] of edges) {
-    if (!adj.has(a) || !adj.has(b)) continue;
-    adj.get(a)!.push(b);
-    adj.get(b)!.push(a);
-  }
-  const seen = new Set<string>();
-  const groups: string[][] = [];
-  for (const id of nodes) {
-    if (seen.has(id)) continue;
-    const g: string[] = [];
-    const stack = [id];
-    seen.add(id);
-    while (stack.length) {
-      const cur = stack.pop()!;
-      g.push(cur);
-      for (const n of adj.get(cur)!) if (!seen.has(n)) (seen.add(n), stack.push(n));
-    }
-    groups.push(g);
-  }
-  groups.sort((a, b) => b.length - a.length);
-  const cell = (g: string[]) => 40 + 12 * Math.sqrt(g.length) * 2;
-  const cols = Math.max(1, Math.ceil(Math.sqrt(groups.length)));
-  const out = new Map<string, [number, number]>();
-  let x = 0;
-  let y = 0;
-  let rowH = 0;
-  groups.forEach((g, i) => {
-    if (i % cols === 0 && i) {
-      x = 0;
-      y += rowH;
-      rowH = 0;
-    }
-    const size = cell(g);
-    const r = g.length === 1 ? 0 : size / 2 - 15;
-    g.forEach((id, k) => {
-      const a = (2 * Math.PI * k) / g.length;
-      out.set(id, [Math.round((x + size / 2 + r * Math.cos(a)) * 10) / 10, Math.round((y + size / 2 + r * Math.sin(a)) * 10) / 10]);
-    });
-    x += size;
-    rowH = Math.max(rowH, size);
-  });
-  return out;
+  return { usage: out, sessions };
 }
 
 function statusOf(p: Proposition): ViewStatus {
@@ -279,35 +285,91 @@ function statusOf(p: Proposition): ViewStatus {
 const refText = (r: { path: string; line_start: number; line_end: number; quote: string } | { commit: string; quote: string }) =>
   "path" in r ? `${r.path}:${r.line_start}-${r.line_end} ${r.quote}` : `${r.commit.slice(0, 10)} ${r.quote}`;
 
-/** 前两个主成分（幂迭代 + 去除第一成分），结果确定：初始向量固定。 */
-export function pca2(vecs: Float32Array[]): [number, number][] {
-  const n = vecs.length;
-  if (n === 0) return [];
-  const d = vecs[0].length;
-  const mean = new Float64Array(d);
-  for (const v of vecs) for (let j = 0; j < d; j++) mean[j] += v[j] / n;
-  const X = vecs.map((v) => Float64Array.from(v, (x, j) => x - mean[j]));
-  const comps: Float64Array[] = [];
-  for (let c = 0; c < 2; c++) {
-    let w: Float64Array = Float64Array.from({ length: d }, (_, j) => Math.sin(j + 1 + c * 7));
-    for (let it = 0; it < 100; it++) {
-      const next = new Float64Array(d);
-      for (const x of X) {
-        let s = 0;
-        for (let j = 0; j < d; j++) s += x[j] * w[j];
-        for (let j = 0; j < d; j++) next[j] += s * x[j];
-      }
-      for (const prev of comps) {
-        let s = 0;
-        for (let j = 0; j < d; j++) s += next[j] * prev[j];
-        for (let j = 0; j < d; j++) next[j] -= s * prev[j];
-      }
-      const norm = Math.hypot(...next) || 1;
-      w = next.map((x) => x / norm);
-    }
-    comps.push(w);
+/** 一条搜得到的记忆给模型的档位：不能自动给的是 search_only，并说明原因。 */
+export function tierOf(p: Proposition, dups: ReadonlySet<string>): { tier: MapTier; reason: string | null } {
+  if (!recallable(p, false, dups)) {
+    const reason = staleBlocked(p) ? "与代码不符" : dups.has(p.id) ? "模型重复" : p.kind === "note" ? "事实" : "有争议";
+    return { tier: "search_only", reason };
   }
-  return X.map((x) => comps.map((w) => x.reduce((s, xj, j) => s + xj * w[j], 0)) as [number, number]);
+  if (p.redline) return { tier: "red", reason: null };
+  return { tier: p.on_demand ? "auto_ondemand" : "auto", reason: null };
+}
+
+const TIER_RANK: Record<MapTier, number> = { red: 3, auto: 2, auto_ondemand: 1, search_only: 0 };
+
+/**
+ * 知识地图（只读投影）：节点 = 有收录成员的主题 + 不在任何主题里的记忆；收录范围同 ab search（searchable）。
+ * 边 = refines / conflicts / supersedes 关系折算到节点：两端按各自全部所属节点展开，跳过同节点；
+ * refines / supersedes 按有序 (from, to, type) 合并，conflicts 不分方向；同一条底层关系对同一节点对只算一次。
+ */
+export function buildMap(projection: Projection, names: Map<string, string>, sessions: Map<string, UsageSessions>): KnowledgeMap {
+  const props = projection.props;
+  const dups = modelDuplicatesOfConfirmed(projection);
+  const tiers = new Map<string, { tier: MapTier; reason: string | null }>();
+  for (const p of props.values()) if (searchable(p)) tiers.set(p.id, tierOf(p, dups));
+  const projName = (id: string | null) => (id === null ? "全局" : (names.get(id) ?? "未知项目"));
+  const nodeIdsOf = new Map<string, string[]>();
+  const nodes: MapNode[] = [];
+  const usageOfIds = (ids: string[]): MapNode["usage"] => {
+    const auto = new Set<string>();
+    const delivered = new Set<string>();
+    const cited = new Set<string>();
+    let last: string | null = null;
+    for (const id of ids) {
+      const s = sessions.get(id);
+      if (!s) continue;
+      s.auto.forEach((k) => auto.add(k));
+      s.delivered.forEach((k) => delivered.add(k));
+      s.cited.forEach((k) => cited.add(k));
+      if (s.last_cited && (!last || last < s.last_cited)) last = s.last_cited;
+    }
+    return { auto: auto.size, delivered: delivered.size, cited: cited.size, last_cited: last };
+  };
+  for (const t of projection.themes.values()) {
+    const members = t.members.filter((m) => tiers.has(m));
+    if (!members.length) continue;
+    for (const m of members) nodeIdsOf.set(m, [...(nodeIdsOf.get(m) ?? []), t.id]);
+    const best = members.map((m) => tiers.get(m)!).sort((a, b) => TIER_RANK[b.tier] - TIER_RANK[a.tier])[0];
+    const reasons = best.tier === "search_only" ? [...new Set(members.map((m) => tiers.get(m)!.reason!))] : [];
+    nodes.push({
+      id: t.id,
+      kind: "theme",
+      project: projName(t.project_id),
+      title: t.knowledge?.title ?? t.title,
+      tier: best.tier,
+      reason: reasons.length ? reasons.join("、") : null,
+      members,
+      points: (t.knowledge?.points ?? []).map((q) => ({ text: q.text, conditions: q.conditions, cites: q.cites })),
+      usage: usageOfIds(members),
+    });
+  }
+  for (const p of props.values()) {
+    if (!tiers.has(p.id) || nodeIdsOf.has(p.id)) continue;
+    nodeIdsOf.set(p.id, [p.id]);
+    const t = tiers.get(p.id)!;
+    nodes.push({ id: p.id, kind: p.kind, project: projName(p.project_id), title: p.text.split("\n")[0], tier: t.tier, reason: t.reason, members: [p.id], points: [], usage: usageOfIds([p.id]) });
+  }
+  const edges = new Map<string, MapEdge>();
+  for (const r of projection.relations) {
+    if (r.outcome !== "refines" && r.outcome !== "conflicts" && r.outcome !== "supersedes") continue;
+    const A = nodeIdsOf.get(r.from);
+    const B = nodeIdsOf.get(r.to);
+    if (!A || !B) continue;
+    const seen = new Set<string>();
+    for (const a of A) {
+      for (const b of B) {
+        if (a === b) continue;
+        const [x, y] = r.outcome === "conflicts" && a > b ? [b, a] : [a, b];
+        const key = `${x}|${y}|${r.outcome}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const e = edges.get(key) ?? { from: x, to: y, type: r.outcome, n: 0 };
+        e.n++;
+        edges.set(key, e);
+      }
+    }
+  }
+  return { nodes, edges: [...edges.values()] };
 }
 
 export function buildViewData(store: Store, now: Date = new Date(), env: { home?: string; code?: CodeVersion | null } = {}): ViewData {
@@ -318,7 +380,6 @@ export function buildViewData(store: Store, now: Date = new Date(), env: { home?
   const due = new Set(reviewList(props.values(), usage, now, sourceClock()).map((d) => d.prop.id));
   const vecs = store.currentVectors();
   const ids = [...props.keys()].filter((id) => vecs.has(id));
-  const xy = new Map(pca2(ids.map((id) => vecs.get(id)!)).map((p, i) => [ids[i], p]));
   const reverse = new Map<string, ViewEntry["links"]>();
   const addRev = (target: string | null | undefined, link: ViewEntry["links"][number]) => {
     if (!target || !props.has(target)) return;
@@ -332,7 +393,9 @@ export function buildViewData(store: Store, now: Date = new Date(), env: { home?
     refines.set(rel.from, [...(refines.get(rel.from) ?? []), rel.to]);
     addRev(rel.to, { type: "refined_by", id: rel.from });
   }
-  const inj = usageOf(store.workDb, now);
+  const { usage: inj, sessions: injSessions } = usageOf(store.workDb, now);
+  const themesOf = new Map<string, string[]>();
+  for (const t of projection.themes.values()) for (const m of t.members) themesOf.set(m, [...(themesOf.get(m) ?? []), t.id]);
   let entries: ViewEntry[] = [...props.values()].sort((a, b) => b.seq - a.seq).map((p) => {
     const links: ViewEntry["links"] = [];
     const add = (type: ViewEntry["links"][number]["type"], id: string | null | undefined) => {
@@ -381,19 +444,18 @@ export function buildViewData(store: Store, now: Date = new Date(), env: { home?
       valid_days: validDays(p),
       last_used: usage.get(p.id)?.last_used ?? null,
       unreconciled: p.unreconciled,
-      evidence: p.evidence.map((e) => ({ role: e.role, anchor: e.anchor, quote_sha256: e.quote_sha256 })),
+      evidence: p.evidence.map((e) => ({ role: e.role, anchor: e.anchor, quote_sha256: e.quote_sha256, ...(e.quote !== undefined ? { quote: e.quote } : {}), ...(e.said_at ? { said_at: e.said_at } : {}) })),
+      extra_evidence: p.extra_sources.flatMap((x) => {
+        const from = `${x.host ?? "未知宿主"}:${(x.session_id ?? "?").slice(0, 8)}`;
+        return x.evidence.map((e) => ({ role: e.role, anchor: e.anchor, ...(e.quote !== undefined ? { quote: e.quote } : {}), ...(e.said_at ? { said_at: e.said_at } : {}), from }));
+      }),
+      themes: themesOf.get(p.id) ?? [],
       code: code ? { head: code.head, refs: code.refs.map(refText), stale: !!p.stale } : null,
       links,
       neighbors,
-      xy: xy.get(p.id) ?? null,
       usage: { ...(inj.get(p.id) ?? { inject_sessions: 0, inject_total: 0, by_path: {}, cited_sessions: 0, cited_total: 0, mismatched: 0, last_injected: null, daily: [] }), legacy_uses: usage.get(p.id)?.uses ?? 0 },
-      g: null as [number, number] | null,
     };
   });
-  const linked = entries.filter((e) => e.links.length);
-  const edges: [string, string][] = linked.flatMap((e) => e.links.map((l) => [e.id, l.id] as [string, string]));
-  const pos = graphLayout(linked.map((e) => e.id), edges);
-  for (const e of entries) e.g = pos.get(e.id) ?? null;
   const backups = env.home ? listBackups(env.home) : [];
   const wins = intake.stats(store.workDb, now).windows;
   const ops: Ops = {
@@ -411,6 +473,7 @@ export function buildViewData(store: Store, now: Date = new Date(), env: { home?
     telemetry: telemetryOf(store.workDb, now, entries.filter((e) => e.review_due).length),
     embed_model: store.vectorStatus().model,
     entries,
+    map: buildMap(projection, names, injSessions),
     counts: { total: entries.length, active: entries.filter((e) => e.state === "active").length, vectors: ids.length },
   };
 }
@@ -446,23 +509,34 @@ table{width:100%;border-collapse:collapse;font-size:12px}td,th{padding:6px;borde
 .filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.filters input,.filters select{background:rgba(255,255,255,.05);color:#e6e9f2;border:1px solid rgba(255,255,255,.1);border-radius:8px;padding:5px 8px}
 .item{padding:10px 12px;border-bottom:1px solid rgba(255,255,255,.06);cursor:pointer}.item:hover,.item.sel{background:rgba(255,255,255,.06)}
 .item .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-a{color:#93c5fd;cursor:pointer}#tip{position:fixed;pointer-events:none;background:#111;border:1px solid rgba(255,255,255,.15);color:#fff;padding:6px 9px;border-radius:6px;font-size:12px;max-width:380px;display:none;z-index:9}
+a{color:#93c5fd;cursor:pointer}
+.lk{padding:5px 4px;cursor:pointer;border-radius:5px}.lk:hover{background:#f4f4f2}
+#km.on{display:flex;padding:0;gap:0;height:calc(100vh - 65px);background:#f6f6f4;color:#1f1f1f;font-size:13px}
+#kcol{flex:1;display:flex;flex-direction:column;min-width:0}
+#ktop{padding:9px 16px;background:#fff;border-bottom:1px solid #e5e5e5;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#ktop .sub,#kside .sub{color:#888}#ktop b{font-size:17px;font-weight:500}
+#ktop .pill{padding:3px 9px;border-radius:7px;border:1px solid #ddd;background:#fff;color:#1f1f1f;cursor:pointer;font-size:12px;user-select:none;margin:0}#ktop .pill.off{opacity:.35}#ktop .pill.on{background:#FFF3E6;border-color:#E67E22}
+#ktop input,#ktop select{padding:5px 9px;border:1px solid #ddd;border-radius:7px;background:#fff;color:#1f1f1f}#ktop input{width:200px}
+#krow{flex:1;display:flex;min-height:0}#kwrap{flex:1;position:relative;min-width:0}#kcv{width:100%;height:100%;display:block;cursor:grab}
+#ktip{position:absolute;pointer-events:none;background:#1f1f1f;color:#fff;padding:6px 9px;border-radius:7px;max-width:380px;font-size:12px;display:none;white-space:pre-wrap}
+#khint{position:absolute;left:12px;bottom:10px;background:rgba(255,255,255,.92);border:1px solid #e5e5e5;border-radius:8px;padding:6px 10px;font-size:12px;color:#555}
+#kside{width:390px;background:#fff;border-left:1px solid #e5e5e5;overflow:auto;padding:14px 16px;color:#1f1f1f}
+#kside .id{font-family:ui-monospace,Menlo,monospace;color:#185FA5;font-size:12px;margin-right:6px;cursor:pointer}
+#kside .pt{padding:7px 0;border-top:1px solid #f0f0f0}#kside .tag{font-size:11px;padding:1px 6px;border-radius:6px;margin-right:4px;display:inline-block}
+#kside .st{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:10px}#kside .st div{background:#f6f6f4;border-radius:7px;padding:6px 8px}#kside .st b{display:block;font-size:16px;font-weight:500}#kside .st span{font-size:11px;color:#888}
+#kside .tabs span{cursor:pointer;margin-right:10px;color:#888}#kside .tabs span.on{color:#1f1f1f;font-weight:500;border-bottom:2px solid #E67E22}#kside .cnt{font-size:11px;color:#B85C00;margin-left:2px}
+#kside .h{margin-top:14px;font-weight:500}details.q{margin-top:6px}details.q summary{cursor:pointer;color:#93c5fd;font-size:12px}details.q .qt{white-space:pre-wrap;font-size:12px;color:#aab3d4;border-left:2px solid #334155;padding-left:8px;margin:4px 0}
 </style></head><body>
 <header><div class="logo">ab</div><div><h1>agentbrain 记忆看板</h1><div class="sub" id="sub"></div></div>
-<nav><a data-tab="ov" class="on">概览</a><a data-tab="gr">关联图</a><a data-tab="ls">记忆</a><a data-tab="mp">向量地图</a></nav>
+<nav><a data-tab="km" class="on">知识地图</a><a data-tab="ls">全部记忆</a><a data-tab="ov">运行状况</a></nav>
 <div class="meta" id="meta"></div></header>
-<main id="ov" class="on"></main>
-<main id="gr"><div class="card" style="padding:0;overflow:hidden"><div style="display:flex;gap:14px;padding:12px 16px;border-bottom:1px solid #1e2742;font-size:13px;color:#aab3d4;flex-wrap:wrap">
-<b style="color:#fff">关联图</b><span id="gcount"></span><span class="lg" style="margin:0 0 0 auto"><span><i style="background:#7c5cff"></i>决定</span><span><i style="background:#f472b6"></i>坑</span><span><i style="background:#2dd4bf"></i>规则</span><span><i style="background:#fbbf24"></i>事实</span>
-<span style="color:#64748b">— 补充</span><span style="color:#60a5fa">— 合并</span><span style="color:#ef4444">— 冲突</span><span style="color:#e2e8f0">— 替代（已生效）</span><span style="color:#f59e0b">┄ 替代（未生效）</span><span>白描边=用户确认 · 大小=注入会话数</span></span></div>
-<svg id="gsvg" width="100%" style="display:block;background:radial-gradient(circle at 50% 45%,#0a0a1a,#000)"></svg></div></main>
+<main id="km" class="on"><div id="kcol"><div id="ktop"><div><span class="sub">模型能看到的知识</span> <b id="kv"></b> <span class="sub" id="kv2"></span></div><span class="pill" data-t="red" title="红线：必须常驻的安全红线"><span style="color:#C0392B">●</span> 红线 <span id="kc-red"></span></span><span class="pill" data-t="auto" title="自动给模型：开工 brief 可选入、每轮召回都会带上"><span style="color:#185FA5">●</span> 自动给 <span id="kc-auto"></span></span><span class="pill" data-t="auto_ondemand" title="自动给但设了按需：只走每轮召回和搜索"><span style="color:#185FA5">○</span> 按需 <span id="kc-auto_ondemand"></span></span><span class="pill" data-t="search_only" title="只能搜到：事实、有争议、与代码不符等不自动给的记忆"><span style="color:#8A8A85">◌</span> 只能搜到 <span id="kc-search_only"></span></span><span class="pill" id="klinked">只看有关联的</span><select id="kproj"><option value="">全部项目</option></select><input id="kq" placeholder="搜知识（标题和要点原文）"></div><div id="krow"><div id="kwrap"><canvas id="kcv"></canvas><div id="ktip"></div><div id="khint" onclick="this.style.display='none'" title="点击关闭">红 = 红线　实心 = 自动给模型　空心 = 自动给但设了按需　灰色虚线 = 只能搜到<br>◆ 大点 = 主题（多条记忆归纳）　小点 = 单条记忆　点越大 = 被越多会话引用，标题后的数字是被引用的会话数<br>灰线 = 补充（点中后带箭头，从补充的一方指向被补充的）　红线 = 冲突　紫线 = 替代　弧线 = 跨项目　滚轮放大显示更多标题</div></div><aside id="kside"></aside></div></div></main>
+<main id="ov"></main>
 <main id="ls"><div class="grid" style="grid-template-columns:minmax(360px,1fr) 1.4fr;align-items:start">
 <div class="card" style="padding:0"><div class="filters" style="padding:12px"><input type="search" id="q" placeholder="搜索正文 / id" style="flex:1">
 <select id="fp"></select><select id="fk"></select><select id="fs"></select><select id="fu"><option value="">全部</option><option value="never">从未注入</option><option value="cited">被引用过</option><option value="mismatch">标题不符</option></select><select id="fw"></select>
 <label class="sub"><input type="checkbox" id="fa"> 含归档/已替代</label></div><div class="sub" id="shown" style="padding:0 12px 8px"></div><div id="list" style="max-height:72vh;overflow:auto"></div></div>
 <div id="detail"></div></div></main>
-<main id="mp"><div class="card"><h3>向量地图（PCA 二维投影，按项目着色；点击打开详情）</h3><svg id="map" viewBox="0 0 800 520" width="100%"></svg><div class="lg" id="legend"></div></div></main>
-<div id="tip"></div>
 <script id="data" type="application/json">${embedJson(data)}</script>
 <script>
 const D=JSON.parse(document.getElementById('data').textContent),T=D.telemetry;
@@ -479,7 +553,7 @@ const gen=new Date(D.generated),age=Math.floor((Date.now()-gen.getTime())/864e5)
 $('sub').textContent='本地记忆 · '+D.counts.total+' 条（有效 '+D.counts.active+'）· 向量 '+(D.embed_model||'无');
 $('meta').innerHTML='生成于 '+esc(gen.toLocaleString())+' · <b>'+(age<=0?'今天':'距今 '+age+' 天')+'</b>'+(age>=7?'<span class="badge b-old">数据较旧，重跑 ab view</span>':'');
 document.querySelectorAll('nav a').forEach(a=>a.onclick=()=>tab(a.dataset.tab));
-function tab(t){document.querySelectorAll('nav a').forEach(x=>x.classList.toggle('on',x.dataset.tab===t));document.querySelectorAll('main').forEach(m=>m.classList.toggle('on',m.id===t));if(t==='gr')graph();if(t==='mp')map()}
+function tab(t){document.querySelectorAll('nav a').forEach(x=>x.classList.toggle('on',x.dataset.tab===t));document.querySelectorAll('main').forEach(m=>m.classList.toggle('on',m.id===t));if(t==='km')requestAnimationFrame(kresize)}
 function cnt(list,key){const m={};list.forEach(e=>{const k=key(e);m[k]=(m[k]||0)+1});return m}
 function kpi(t,v,l,d,dc){return '<div class="card kpi"><h3>'+t+'</h3><div class="v">'+v+'</div><div class="l">'+l+'</div>'+(d?'<div class="d"'+(dc?' style="color:'+dc+'"':'')+'>'+d+'</div>':'')+'</div>'}
 function overview(){
@@ -567,43 +641,139 @@ Object.keys(KIND).map(k=>'<div class="row"><span>'+KIND[k]+'</span><div class="b
 '<div class="card"><h3>注入最多的记忆（按会话数）</h3><table><tr><th>记忆</th><th class="num">注入会话</th><th class="num">注入次数</th><th class="num">被引用会话</th></tr>'+
 (top.map(e=>'<tr><td><a data-go="'+e.id+'"><span class="pill k-'+e.kind+'">'+KIND[e.kind]+'</span>'+esc(e.text.split('\\n')[0].slice(0,70))+'</a>'+(e.status==='unconfirmed'?' <span class="pill" style="background:#3b2a0a;color:#fbbf24">未确认</span>':'')+'</td><td class="num">'+e.usage.inject_sessions+'</td><td class="num">'+e.usage.inject_total+'</td><td class="num">'+e.usage.cited_sessions+'</td></tr>').join('')||'<tr><td colspan="4" class="dim">还没有注入记录</td></tr>')+'</table></div>';
 }
-let gdone=false;function graph(){if(gdone)return;gdone=true;
-const N=E.filter(e=>e.g),svg=$('gsvg');$('gcount').textContent=N.length+' 条带关联的记忆';
-if(!N.length){svg.setAttribute('height',120);svg.innerHTML='<text x="20" y="60" fill="#8a93b2">没有带关联的记忆</text>';return}
-const xs=N.map(e=>e.g[0]),ys=N.map(e=>e.g[1]),x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
-const W=1400,H=Math.max(520,Math.min(1000,W*(y1-y0+1)/(x1-x0+1)));svg.setAttribute('viewBox','0 0 '+W+' '+H);svg.setAttribute('height',Math.min(760,H));
-const sx=x=>30+(W-60)*(x-x0)/((x1-x0)||1),sy=y=>30+(H-60)*(y-y0)/((y1-y0)||1);let h='';const seen=new Set();
-for(const e of N)for(const l of e.links){const o=byId.get(l.id);if(!o||!o.g)continue;const k=[e.id,o.id].sort().join()+(l.type.startsWith('supersedes')||l.type==='superseded_by'?'s':l.type);if(seen.has(k))continue;seen.add(k);
-h+='<line x1="'+sx(e.g[0]).toFixed(1)+'" y1="'+sy(e.g[1]).toFixed(1)+'" x2="'+sx(o.g[0]).toFixed(1)+'" y2="'+sy(o.g[1]).toFixed(1)+'" stroke="'+EC[l.type]+'" stroke-width="'+(l.type==='conflicts'?2:1.3)+'" stroke-opacity=".75"'+(l.type==='supersedes_pending'||l.type==='pending_correction'?' stroke-dasharray="5 4"':'')+'/>'}
-for(const e of N){const r=5+Math.min(14,Math.sqrt(e.usage.inject_sessions)*2.2);h+='<circle data-id="'+e.id+'" cx="'+sx(e.g[0]).toFixed(1)+'" cy="'+sy(e.g[1]).toFixed(1)+'" r="'+r.toFixed(1)+'" fill="'+KC[e.kind]+'" fill-opacity="'+(e.state==='active'?.88:.3)+'" stroke="'+(e.status==='user'?'#f8fafc':'#0b1020')+'" stroke-width="'+(e.status==='user'?1.8:1)+'" style="cursor:pointer"/>'}
-svg.innerHTML=h}
-const projects=[...new Set(E.map(e=>e.project))].sort(),pc=p=>'hsl('+(projects.indexOf(p)*137%360)+',65%,55%)';
-let mdone=false;function map(){if(mdone)return;mdone=true;const pts=E.filter(e=>e.xy&&e.state==='active'),svg=$('map');if(!pts.length){svg.innerHTML='<text x="10" y="20" fill="#8a93b2">没有向量</text>';return}
-const xs=pts.map(e=>e.xy[0]),ys=pts.map(e=>e.xy[1]),x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
-svg.innerHTML=pts.map(e=>'<circle data-id="'+e.id+'" cx="'+(15+770*(e.xy[0]-x0)/((x1-x0)||1)).toFixed(1)+'" cy="'+(505-490*(e.xy[1]-y0)/((y1-y0)||1)).toFixed(1)+'" r="4" fill="'+pc(e.project)+'" fill-opacity=".85" style="cursor:pointer"/>').join('');
-$('legend').innerHTML=[...new Set(pts.map(e=>e.project))].map(p=>'<span><i style="background:'+pc(p)+'"></i>'+esc(p)+'</span>').join('')}
+const projects=[...new Set(E.map(e=>e.project))].sort();
 const opt=(el,lab,vals,names)=>{el.innerHTML='<option value="">'+lab+'</option>'+vals.map(v=>'<option value="'+esc(v)+'">'+esc(names?names[v]:v)+'</option>').join('')};
 opt($('fp'),'全部项目',projects);opt($('fk'),'全部类型',Object.keys(KIND),KIND);opt($('fs'),'全部状态',Object.keys(ST),ST);
 const NOACTOR='未记录（旧事件）',actorOf=e=>e.actor||NOACTOR;opt($('fw'),'全部操作者',[...new Set(E.map(actorOf))].sort());
 let sel=null;
 function visible(){const q=$('q').value.trim().toLowerCase(),u=$('fu').value;return E.filter(e=>($('fa').checked||e.state==='active')&&(!$('fp').value||e.project===$('fp').value)&&(!$('fk').value||e.kind===$('fk').value)&&(!$('fs').value||e.status===$('fs').value)&&(!$('fw').value||actorOf(e)===$('fw').value)&&(!u||(u==='never'?e.usage.inject_total===0:u==='cited'?e.usage.cited_total>0:e.usage.mismatched>0))&&(!q||(e.id+' '+e.text+' '+(e.why||'')).toLowerCase().includes(q)))}
 function list(){const v=visible();$('shown').textContent='显示 '+v.length+' 条';$('list').innerHTML=v.slice(0,600).map(e=>'<div class="item'+(e.id===sel?' sel':'')+'" data-go="'+e.id+'"><div class="t"><span class="pill k-'+e.kind+'">'+KIND[e.kind]+'</span>'+esc(e.text.split('\\n')[0])+'</div><div class="sub">['+short(e.id)+'] '+esc(e.project)+' · <span class="s-'+e.status+'">'+ST[e.status]+'</span>'+(e.state!=='active'?' · '+STATE[e.state]:'')+(e.actor?' · '+esc(e.actor):'')+' · 注入 '+e.usage.inject_sessions+' 会话 · 引用 '+e.usage.cited_sessions+'</div></div>').join('')+(v.length>600?'<div class="sub" style="padding:10px">只列前 600 条，请用筛选缩小</div>':'')}
+function themeLinks(e){const ts=e.themes.map(id=>nById.get(id)).filter(Boolean);if(ts.length)return ts.map(t=>'<a data-theme="'+esc(t.id)+'">◆ '+esc(t.title.split('\\n')[0].slice(0,50))+'</a>').join(' · ');return nById.has(e.id)?'没归进主题，在知识地图上是单条记忆 <a data-theme="'+esc(e.id)+'">在地图上看</a>':'无（不在知识地图上：模型搜不到这条）'}
+function quoteRows(e){const one=(v,from)=>{const loc=esc(v.role)+(v.anchor?' @ '+esc(v.anchor):'')+(from?'（来源 '+esc(from)+'）':'');return v.quote!==undefined?'<details class="q"><summary>'+loc+' · 来源原话'+(v.said_at?' · '+esc(v.said_at.slice(0,16).replace('T',' ')):'')+'</summary><div class="qt">'+esc(v.quote)+'</div></details>':'<div class="sub">'+loc+'（旧记录只存了哈希，没有原话）</div>'};return e.evidence.map(v=>one(v)).join('')+e.extra_evidence.map(v=>one(v,v.from)).join('')}
 function ref(id){const e=byId.get(id);return '<a data-go="'+id+'">['+short(id)+']</a> '+(e?esc(e.text.split('\\n')[0].slice(0,60))+(e.state!=='active'?' <span class="dim">('+STATE[e.state]+')</span>':''):'')}
 function detail(id){const e=byId.get(id);if(!e)return;sel=id;const u=e.usage;
 const days=[];for(let i=29;i>=0;i--)days.push(new Date(gen.getTime()-i*864e5).toISOString().slice(0,10));const dm=new Map(u.daily.map(d=>[d.day,d]));const mx=Math.max(1,...u.daily.map(d=>d.recall+d.brief));
 const tl='<svg viewBox="0 0 600 100" width="100%">'+days.map((day,i)=>{const d=dm.get(day);if(!d)return '';let y=92,s='';[['recall','#7c5cff'],['brief','#fbbf24']].forEach(([k,c])=>{const h=80*d[k]/mx;if(h>0){s+='<rect x="'+(i*20+2)+'" y="'+(y-h).toFixed(1)+'" width="16" height="'+h.toFixed(1)+'" fill="'+c+'" rx="2"><title>'+day+' '+PATH[k]+' '+d[k]+'</title></rect>';y-=h}});if(d.cited)s+='<circle cx="'+(i*20+10)+'" cy="'+(y-6)+'" r="3.5" fill="#f8fafc"><title>'+day+' 被引用 '+d.cited+'</title></circle>';return s}).join('')+'</svg>';
 $('detail').innerHTML='<div class="card"><div><span class="pill k-'+e.kind+'">'+KIND[e.kind]+'</span><span class="sub">['+short(e.id)+'] '+esc(e.project)+' · </span><span class="s-'+e.status+'">● '+ST[e.status]+'</span><span class="sub"> · '+STATE[e.state]+' · '+(e.origin==='extract'?'自动沉淀':e.origin==='auto'?'收口提炼':e.origin==='import'?'导入':'手动')+' · '+esc(e.host||'命令行')+' · 记录于 '+e.created.slice(0,10)+'</span></div>'+
 '<div class="sub" style="margin-top:8px"><b>确认：</b>'+esc(e.confirmed_line)+'</div><div class="sub"><b>写入：</b>'+esc(e.written)+'</div>'+
-'<div style="font-size:17px;margin:10px 0;white-space:pre-wrap">'+esc(e.text)+'</div>'+(e.why?'<div class="sub"><b>为什么：</b>'+esc(e.why)+'</div>':'')+(e.trigger?'<div class="sub"><b>触发：</b>'+esc(e.trigger)+'</div>':'')+'<div class="sub"><b>背景：</b>'+esc(e.summary)+'</div>'+
+'<div style="font-size:17px;margin:10px 0;white-space:pre-wrap">'+esc(e.text)+'</div>'+(e.why?'<div class="sub"><b>为什么：</b>'+esc(e.why)+'</div>':'')+(e.trigger?'<div class="sub"><b>触发：</b>'+esc(e.trigger)+'</div>':'')+'<div class="sub"><b>背景：</b>'+esc(e.summary)+'</div>'+'<div class="sub" id="dth"><b>所属主题：</b>'+themeLinks(e)+'</div>'+
 '<div class="grid" style="grid-template-columns:repeat(4,1fr);margin-top:14px">'+kpi('注入会话',u.inject_sessions,'共 '+u.inject_total+' 次')+kpi('被引用会话',u.cited_sessions,'共 '+u.cited_total+' 次',u.mismatched?'标题不符 '+u.mismatched:'',u.mismatched?'#fbbf24':'')+kpi('按路径',Object.entries(u.by_path).map(([k,v])=>(PATH[k]||k)+' '+v).join(' · ')||'—','')+kpi('老累计（prop_usage）',u.legacy_uses,'含常驻偏好与 brief')+'</div>'+
 '<h3 style="margin-top:14px">注入时间线（近 30 天）</h3>'+tl+'<div class="lg"><span><i style="background:#7c5cff"></i>相似度召回</span><span><i style="background:#fbbf24"></i>brief</span><span><i style="background:#f8fafc;border-radius:50%"></i>被引用</span>'+(u.last_injected?'<span>最近注入 '+esc(u.last_injected.slice(0,16).replace('T',' '))+'</span>':'')+'</div></div>'+
 '<div class="grid" style="grid-template-columns:1fr 1fr;margin-top:16px"><div class="card"><h3>关联</h3>'+(e.links.length?e.links.map(l=>'<div style="margin:5px 0"><span class="pill" style="background:#1d2650;color:'+EC[l.type]+'">'+LINK[l.type]+'</span>'+ref(l.id)+'</div>').join(''):'<span class="dim">无</span>')+'</div>'+
 '<div class="card"><h3>向量近邻</h3>'+(e.neighbors.length?e.neighbors.map(x=>'<div style="margin:5px 0"><span class="num" style="color:#5eead4">'+x.similarity.toFixed(2)+'</span> '+ref(x.id)+'</div>').join(''):'<span class="dim">无</span>')+'</div></div>'+
-(e.sessions.length||e.evidence.length||e.code?'<div class="card" style="margin-top:16px"><h3>来源与证据</h3>'+e.sessions.map(s=>'<div class="sub">会话 '+esc(s)+'</div>').join('')+e.evidence.map(v=>'<div class="sub">'+esc(v.role)+(v.anchor?' @ '+esc(v.anchor):'')+'</div>').join('')+(e.code?'<div class="sub">'+(e.code.stale?'与代码不符':'代码证据')+'：'+e.code.refs.map(esc).join('<br>')+'</div>':'')+'</div>':'');list()}
-document.addEventListener('click',ev=>{const f=ev.target.closest('[data-filter]');if(f){const [k,v]=f.dataset.filter.split('=');$(k).value=v;tab('ls');list();return}const tl=ev.target.closest('[data-tab-link]');if(tl){tab(tl.dataset.tabLink);return}const mp=ev.target.closest('[data-go-project]');if(mp){$('fp').value=mp.dataset.goProject;$('fk').value=mp.dataset.goKind;tab('ls');list();return}const t=ev.target.closest('[data-go],[data-id]');if(t){const id=t.dataset.go||t.dataset.id;const e=byId.get(id);if(e&&e.state!=='active')$('fa').checked=true;tab('ls');detail(id)}});
-const tip=$('tip');document.addEventListener('mousemove',ev=>{const id=ev.target.dataset&&ev.target.dataset.id;if(!id){tip.style.display='none';return}const e=byId.get(id);tip.textContent='['+KIND[e.kind]+' · '+e.project+'] '+e.text.slice(0,160);tip.style.display='block';tip.style.left=(ev.clientX+12)+'px';tip.style.top=(ev.clientY+12)+'px'});
+(e.sessions.length||e.evidence.length||e.code?'<div class="card" style="margin-top:16px"><h3>来源与证据</h3>'+e.sessions.map(s=>'<div class="sub">会话 '+esc(s)+'</div>').join('')+quoteRows(e)+(e.code?'<div class="sub">'+(e.code.stale?'与代码不符':'代码证据')+'：'+e.code.refs.map(esc).join('<br>')+'</div>':'')+'</div>':'');list()}
+document.addEventListener('click',ev=>{const f=ev.target.closest('[data-filter]');if(f){const [k,v]=f.dataset.filter.split('=');$(k).value=v;tab('ls');list();return}const th=ev.target.closest('[data-theme]');if(th){tab('km');goNode(th.dataset.theme);return}const tl=ev.target.closest('[data-tab-link]');if(tl){tab(tl.dataset.tabLink);return}const mp=ev.target.closest('[data-go-project]');if(mp){$('fp').value=mp.dataset.goProject;$('fk').value=mp.dataset.goKind;tab('ls');list();return}const t=ev.target.closest('[data-go]');if(t){const id=t.dataset.go;const e=byId.get(id);if(e&&e.state!=='active')$('fa').checked=true;tab('ls');detail(id)}});
 ['q','fp','fk','fs','fu','fw','fa'].forEach(k=>$(k).addEventListener('input',list));
+// ===== 知识地图 =====
+const M=D.map,N=M.nodes,ME=M.edges,nById=new Map(N.map(x=>[x.id,x]));
+const TL={red:'红线',auto:'自动给',auto_ondemand:'按需',search_only:'只能搜到'};
+const TDESC={red:'红线：安全红线，必须常驻',auto:'自动给模型：开工 brief 可选入、每轮召回都会带上',auto_ondemand:'自动给但设了按需：只走每轮召回和搜索，不进开工 brief',search_only:'只能搜到：不会自动给模型，只有 ab search 搜得到'};
+const eout=new Map(),ein=new Map(),edeg=new Map();
+const push=(m,k,v)=>(m.get(k)||m.set(k,[]).get(k)).push(v);
+ME.forEach(e=>{push(eout,e.from,e);push(ein,e.to,e);edeg.set(e.from,(edeg.get(e.from)||0)+1);edeg.set(e.to,(edeg.get(e.to)||0)+1)});
+const deg=id=>edeg.get(id)||0;
+const refOut=id=>(eout.get(id)||[]).filter(e=>e.type==='refines'),refIn=id=>(ein.get(id)||[]).filter(e=>e.type==='refines');
+const tcount={red:0,auto:0,auto_ondemand:0,search_only:0};N.forEach(x=>tcount[x.tier]++);
+Object.keys(tcount).forEach(t=>$('kc-'+t).textContent=tcount[t]);
+$('kv').textContent=N.length+' 项';
+$('kv2').textContent='· 其中主题 '+N.filter(x=>x.kind==='theme').length+' · 自动给过模型 '+N.filter(x=>x.usage.auto>0).length+' 项 · 被引用过 '+N.filter(x=>x.usage.cited>0).length+' 项';
+const kprojs=[...new Set(N.map(x=>x.project))].map(p=>[p,N.filter(x=>x.project===p).length]).sort((a,b)=>b[1]-a[1]);
+kprojs.forEach(([p,c])=>$('kproj').insertAdjacentHTML('beforeend','<option value="'+esc(p)+'">'+esc(p)+'（'+c+'）</option>'));
+const rad=x=>(x.kind==='theme'?4:2.6)+Math.min(14,Math.sqrt(x.usage.cited)*0.85)+(x.kind==='theme'?Math.min(4,Math.sqrt(x.members.length)*.6):0);
+N.forEach(x=>{x.r=rad(x);x.x=0;x.y=0});
+const cv=$('kcv'),cx=cv.getContext('2d'),ktip=$('ktip');
+let G=[],laid=false,sc=.3,ox=10,oy=10,ksel=null,hov=null,koff=new Set(),kpf='',kqs='',onlyLinked=false,RK='cited',TB=[];
+function forceLayout(ns){const ids=new Set(ns.map(x=>x.id)),es=ME.filter(e=>ids.has(e.from)&&ids.has(e.to)).map(e=>[nById.get(e.from),nById.get(e.to)]);
+ ns.forEach((x,i)=>{const a=i*2.39996,d=Math.sqrt(i+.5)*14;x.lx=Math.cos(a)*d;x.ly=Math.sin(a)*d;x.vx=0;x.vy=0});
+ const L=ns.length;for(let it=0;it<260;it++){const k=1-it/260;
+  for(let i=0;i<L;i++){const a=ns[i];for(let j=i+1;j<L;j++){const b=ns[j];let dx=a.lx-b.lx,dy=a.ly-b.ly,d2=dx*dx+dy*dy+.01;const m=(a.r+b.r+6);if(d2>m*m*9)continue;const f=m*m/d2*.6;dx*=f;dy*=f;a.vx+=dx;a.vy+=dy;b.vx-=dx;b.vy-=dy}}
+  es.forEach(([a,b])=>{const dx=b.lx-a.lx,dy=b.ly-a.ly,d=Math.sqrt(dx*dx+dy*dy)+.01,f=(d-(a.r+b.r+18))*.06;a.vx+=dx/d*f;a.vy+=dy/d*f;b.vx-=dx/d*f;b.vy-=dy/d*f});
+  ns.forEach(x=>{x.vx-=x.lx*.012;x.vy-=x.ly*.012;x.lx+=Math.max(-8,Math.min(8,x.vx))*k;x.ly+=Math.max(-8,Math.min(8,x.vy))*k;x.vx*=.5;x.vy*=.5})}
+ let R=0;ns.forEach(x=>R=Math.max(R,Math.hypot(x.lx,x.ly)+x.r));return R+24}
+function layoutAll(){const order=kprojs.map(p=>p[0]);const gi=order.indexOf('全局');if(gi>0){order.splice(gi,1);order.splice(1,0,'全局')}
+ G=order.map(p=>{const ns=N.filter(x=>x.project===p);return {p,ns,n:ns.length,R:Math.max(150,forceLayout(ns))}});
+ G.forEach(g=>{[...g.ns].sort((a,b)=>b.usage.cited-a.usage.cited).slice(0,4).forEach(x=>x.star=true)});laid=true}
+const TF='500 13px sans-serif';
+function titleOf(g){return g.p+'  '+g.n+' 项'}
+// 按窗口宽度把项目圈排成若干行；标题宽度按屏幕像素算进每个圈占的宽度，所以窄窗口下换行而不是叠在一起
+function pack(s,cw){cx.font=TF;let x=0,y=0,rowH=0,X=0;const Wm=cw/s-30,th=30/s;
+ G.forEach(g=>{const tw=cx.measureText(titleOf(g)).width/s+20/s,w=Math.max(2*g.R,tw)+30;if(x>0&&x+w>Wm){x=0;y+=rowH+30;rowH=0}g.cx=x+w/2;g.cy=y+th+g.R;g.w=w;x+=w;X=Math.max(X,x);rowH=Math.max(rowH,2*g.R+th)});
+ return [X,y+rowH]}
+function place(){const r=cv.getBoundingClientRect(),cw=Math.max(300,r.width),ch=Math.max(300,r.height);let lo=.005,hi=3;
+ for(let i=0;i<40;i++){const m=(lo+hi)/2,[X,Y]=pack(m,cw);if(X*m<=cw-30&&Y*m<=ch-30)lo=m;else hi=m}
+ pack(lo,cw);G.forEach(g=>g.ns.forEach(x=>{x.x=x.lx+g.cx;x.y=x.ly+g.cy}));return lo}
+function fitAll(){const r=cv.getBoundingClientRect();sc=place();let X=0,Y=0;G.forEach(g=>{X=Math.max(X,g.cx+g.w/2);Y=Math.max(Y,g.cy+g.R)});ox=(r.width-X*sc)/2;oy=12}
+function kresize(){const r=cv.getBoundingClientRect();if(r.width<10)return;const dp=devicePixelRatio||1;cv.width=r.width*dp;cv.height=r.height*dp;cx.setTransform(dp,0,0,dp,0,0);if(!laid)layoutAll();if(kpf){place();focusProject(kpf)}else fitAll();draw()}
+const shown=x=>!koff.has(x.tier)&&(!kpf||x.project===kpf)&&(!onlyLinked||deg(x.id)>0);
+const hit=x=>{if(!kqs)return false;if(x.title.toLowerCase().includes(kqs)||x.points.some(p=>p.text.toLowerCase().includes(kqs)))return true;const e=x.kind==='theme'?null:byId.get(x.id);return !!e&&e.text.toLowerCase().includes(kqs)};
+const COL=x=>x.tier==='red'?'#C0392B':x.tier==='search_only'?'#8A8A85':x.kind==='theme'?'#185FA5':'#6B8FB5';
+const ECOL={refines:'110,110,110',conflicts:'192,57,43',supersedes:'125,95,190'};
+function label(x,full){const t=x.title.split('\\n')[0].replace(/\\s+/g,' ');const L=full?40:16;return (t.length>L?t.slice(0,L)+'…':t)+'  ·'+x.usage.cited}
+function edgePath(a,b,e){const dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy)||1,cross=a.project!==b.project,k=cross?.2:e.type==='conflicts'?0:.1;return [(a.x+b.x)/2-dy/len*len*k,(a.y+b.y)/2+dx/len*len*k]}
+function draw(){const r=cv.getBoundingClientRect();if(r.width<10||!laid)return;cx.clearRect(0,0,r.width,r.height);cx.save();cx.translate(ox,oy);cx.scale(sc,sc);
+ TB=[];const fs0=13/sc;cx.font='500 '+fs0+'px sans-serif';cx.textAlign='center';
+ [...G].sort((a,b)=>b.n-a.n).forEach(g=>{if(kpf&&g.p!==kpf)return;cx.fillStyle='#fff';cx.strokeStyle='#e4e4df';cx.lineWidth=1/sc;cx.beginPath();cx.arc(g.cx,g.cy,g.R,0,7);cx.fill();cx.stroke();
+  const t=titleOf(g),w=cx.measureText(t).width,y=g.cy-g.R-8/sc,bx=[g.cx-w/2,y-fs0,g.cx+w/2,y+4/sc];
+  if(TB.some(b=>!(bx[2]<b.box[0]||bx[0]>b.box[2]||bx[3]<b.box[1]||bx[1]>b.box[3])))return;TB.push({p:g.p,box:bx});cx.fillStyle='#333';cx.fillText(t,g.cx,y)});
+ const f=ksel||hov,nb=new Set();if(f){(eout.get(f.id)||[]).forEach(e=>nb.add(e.to));(ein.get(f.id)||[]).forEach(e=>nb.add(e.from))}
+ ME.forEach(e=>{const a=nById.get(e.from),b=nById.get(e.to);if(!shown(a)||!shown(b))return;const on=f&&(e.from===f.id||e.to===f.id),cross=a.project!==b.project,[qx,qy]=edgePath(a,b,e);
+  cx.strokeStyle=on?'rgba(230,126,34,.95)':'rgba('+ECOL[e.type]+','+(cross?.25:.4)+')';cx.lineWidth=(on?2.4:1.1)/sc;cx.beginPath();cx.moveTo(a.x,a.y);if(e.type==='conflicts'&&!cross)cx.lineTo(b.x,b.y);else cx.quadraticCurveTo(qx,qy,b.x,b.y);cx.stroke();
+  if(on&&e.type!=='conflicts'){const mx=(a.x+2*qx+b.x)/4,my=(a.y+2*qy+b.y)/4,tx=b.x-a.x,ty=b.y-a.y,tl=Math.hypot(tx,ty)||1,ux=tx/tl,uy=ty/tl,s=7/sc;cx.fillStyle='rgba(230,126,34,.95)';cx.beginPath();cx.moveTo(mx+ux*s,my+uy*s);cx.lineTo(mx-ux*s-uy*s*.6,my-uy*s+ux*s*.6);cx.lineTo(mx-ux*s+uy*s*.6,my-uy*s-ux*s*.6);cx.closePath();cx.fill()}});
+ const anyQ=!!kqs,lab=[];
+ N.forEach(x=>{if(!shown(x))return;const dim=(anyQ&&!hit(x))||(f&&x!==f&&!nb.has(x.id));cx.globalAlpha=dim?.12:1;cx.beginPath();
+  if(x.kind==='theme'){cx.moveTo(x.x,x.y-x.r);cx.lineTo(x.x+x.r,x.y);cx.lineTo(x.x,x.y+x.r);cx.lineTo(x.x-x.r,x.y);cx.closePath()}else cx.arc(x.x,x.y,x.r,0,7);
+  if(x.tier==='auto_ondemand'||x.tier==='search_only'){cx.fillStyle='#fff';cx.fill();cx.strokeStyle=COL(x);cx.lineWidth=1.6/sc;if(x.tier==='search_only')cx.setLineDash([3/sc,2.5/sc]);cx.stroke();cx.setLineDash([])}else{cx.fillStyle=COL(x);cx.fill()}
+  if(x===f||(anyQ&&hit(x))){cx.strokeStyle='#E67E22';cx.lineWidth=3/sc;cx.stroke()}
+  const big=x.r*sc;if(!dim&&(x===f||nb.has(x.id)||(anyQ&&hit(x))||big>7||(x.star&&sc>.12)||(sc>1.3&&deg(x.id)>0)))lab.push(x)});
+ cx.globalAlpha=1;const fs=12/sc;cx.font=fs+'px sans-serif';cx.textAlign='left';cx.lineJoin='round';
+ lab.sort((a,b)=>(b===f)-(a===f)||nb.has(b.id)-nb.has(a.id)||b.usage.cited-a.usage.cited);const boxes=[];
+ lab.forEach(x=>{const t=label(x,sc>.9||x===f),w=cx.measureText(t).width,lx=x.x+x.r+3/sc,ly=x.y+4/sc,bx=[lx,ly-fs,lx+w,ly+3/sc];
+  if(x!==f&&boxes.some(b=>!(bx[2]<b[0]||bx[0]>b[2]||bx[3]<b[1]||bx[1]>b[3])))return;boxes.push(bx);
+  cx.lineWidth=3.5/sc;cx.strokeStyle='rgba(255,255,255,.95)';cx.strokeText(t,lx,ly);cx.fillStyle=x===f?'#B85C00':'#222';cx.fillText(t,lx,ly)});
+ cx.restore()}
+function at(ev){const r=cv.getBoundingClientRect(),mx=(ev.clientX-r.left-ox)/sc,my=(ev.clientY-r.top-oy)/sc;let best=null,bd=1e18;N.forEach(x=>{if(!shown(x))return;const d=(x.x-mx)**2+(x.y-my)**2;if(d<(x.r+5/sc)**2&&d<bd){bd=d;best=x}});return best}
+function groupAt(ev){const r=cv.getBoundingClientRect(),mx=(ev.clientX-r.left-ox)/sc,my=(ev.clientY-r.top-oy)/sc;return G.find(g=>Math.hypot(g.cx-mx,g.cy-my)<g.R)}
+function zoomTo(x,y,s){const r=cv.getBoundingClientRect();sc=s;ox=r.width/2-x*sc;oy=r.height/2-y*sc;draw()}
+function focusProject(p){const g=G.find(g=>g.p===p),r=cv.getBoundingClientRect();if(g)zoomTo(g.cx,g.cy,Math.min(r.width,r.height)/(2.2*g.R))}
+let drag=null,moved=false;
+cv.onmousedown=e=>{drag=[e.clientX,e.clientY,ox,oy];moved=false};
+window.addEventListener('mouseup',e=>{if(drag&&!moved&&e.target===cv){const x=at(e);if(x)openNode(x);else{const g=groupAt(e);if(g&&sc<.8){const r=cv.getBoundingClientRect();zoomTo(g.cx,g.cy,Math.min(r.width,r.height)/(2.2*g.R))}else{ksel=null;home();draw()}}}drag=null});
+cv.onmousemove=e=>{if(drag){const dx=e.clientX-drag[0],dy=e.clientY-drag[1];if(Math.abs(dx)+Math.abs(dy)>3)moved=true;ox=drag[2]+dx;oy=drag[3]+dy;draw();return}
+ const x=at(e);if(x!==hov){hov=x;draw()}const r=cv.getBoundingClientRect();if(x){ktip.style.display='block';ktip.style.left=(e.clientX-r.left+14)+'px';ktip.style.top=(e.clientY-r.top+14)+'px';ktip.textContent=(x.kind==='theme'?'◆ 主题：':'记忆：')+x.title+'\\n被引用 '+x.usage.cited+' 会话 · 自动给 '+x.usage.auto+' 会话 · 关联 '+deg(x.id)+' 条'}else ktip.style.display='none'};
+cv.onmouseleave=()=>{ktip.style.display='none'};
+cv.onwheel=e=>{e.preventDefault();const r=cv.getBoundingClientRect(),mx=e.clientX-r.left,my=e.clientY-r.top,k=e.deltaY<0?1.15:1/1.15;ox=mx-(mx-ox)*k;oy=my-(my-oy)*k;sc*=k;draw()};
+const RANK={cited:['最常被引用',(a,b)=>b.usage.cited-a.usage.cited||b.usage.auto-a.usage.auto,x=>x.usage.cited>0],waste:['推了没人用',(a,b)=>b.usage.auto-a.usage.auto,x=>x.usage.auto>0&&x.usage.cited===0],deg:['关联最多',(a,b)=>deg(b.id)-deg(a.id),x=>deg(x.id)>0]};
+function nrow(x,extra){return '<div class="lk" data-node="'+esc(x.id)+'">'+(x.kind==='theme'?'◆ ':'· ')+esc(x.title.split('\\n')[0].slice(0,64))+' <span class="sub">'+esc(x.project)+' · 引用 '+x.usage.cited+' · 自动给 '+x.usage.auto+(extra?' · '+extra:'')+'</span></div>'}
+function home(){const [,cmp,ok]=RANK[RK],list=N.filter(x=>shown(x)&&ok(x)).sort(cmp);
+ let h='<div style="font-weight:500">怎么看这张图</div><div class="sub">每个圈是一个项目，圈里每个点是一项模型能看到的知识（搜得到的有效记忆）。点越大被引用的会话越多，标题后的数字是被引用的会话数。线表示一条补充、冲突或替代了另一条，点一个点看它的来龙去脉。</div><div class="h tabs">'+Object.entries(RANK).map(([k,v])=>'<span data-rk="'+k+'" class="'+(k===RK?'on':'')+'">'+v[0]+'</span>').join('')+'</div>'+
+ '<div class="sub" id="krk" style="margin:4px 0">'+(RK==='waste'?'自动给过模型、却没有引用记录的 <b id="krk-n">'+list.length+'</b> 项，显示前 '+Math.min(20,list.length)+'。其中会混进其实用过但没写出来的':'共 <b id="krk-n">'+list.length+'</b> 项，显示前 '+Math.min(20,list.length))+'</div>';
+ list.slice(0,20).forEach(x=>h+=nrow(x,RK==='deg'?'关联 '+deg(x.id):''));
+ h+='<div class="sub" style="margin-top:14px;padding-top:8px;border-top:1px dashed #ddd">「被引用」= 模型在回复里写出这条记忆（inject_log cited=1），模型用了没写不算，所以数字只会偏少。主题的数字是它全部成员的会话并集。</div>';side(h);document.querySelectorAll('[data-rk]').forEach(el=>el.onclick=()=>{RK=el.dataset.rk;home()})}
+function side(h){const s=$('kside');s.innerHTML=h;s.scrollTop=0}
+function goNode(id){const x=nById.get(id);if(!x)return;if(!shown(x)){koff.clear();kpf='';onlyLinked=false;$('kproj').value='';$('klinked').classList.remove('on');document.querySelectorAll('.pill[data-t]').forEach(p=>p.classList.remove('off'));kresize()}zoomTo(x.x,x.y,Math.max(sc,1.1));openNode(x)}
+function stat(v,l){return '<div><b>'+v+'</b><span>'+l+'</span></div>'}
+function citeChip(id,cnt){const e=byId.get(id),c=cnt!==undefined?cnt:(e?e.usage.cited_sessions:0);return '<a class="id" data-go="'+esc(id)+'">'+short(id)+'<span class="cnt">引用'+c+'</span></a>'}
+function lkRows(es,dir){return es.map(e=>nrow(nById.get(dir==='out'?e.to:e.from))).join('')||'<div class="sub">无</div>'}
+function openNode(x){ksel=x;draw();const u=x.usage,ro=refOut(x.id),ri=refIn(x.id),isT=x.kind==='theme',e1=isT?null:byId.get(x.id);
+ let h='<div class="sub"><a data-back="1">← 返回排行</a></div><div class="sub" style="margin-top:6px">'+(isT?'◆ 主题 · 由 '+x.members.length+' 条记忆归纳':'单条记忆（没归进主题）· '+esc(KIND[x.kind]||x.kind))+' · '+esc(x.project)+'</div><div style="font-size:15px;font-weight:500;margin:4px 0 8px">'+esc(x.title.split('\\n')[0])+'</div><span class="tag" style="background:#EEF4FB;color:#185FA5">'+TDESC[x.tier]+(x.reason?'（'+esc(x.reason)+'）':'')+'</span>'+
+ '<div class="st">'+stat(u.cited,isT?'被引用（成员会话并集）':'被引用（会话）')+stat(u.auto,'自动推送（会话）')+stat(u.delivered,'交付（会话，含搜索）')+stat(u.last_cited?u.last_cited.slice(0,10):'—','最近一次引用')+stat(ri.length,'被补充')+stat(ro.length,'补充别人')+'</div>';
+ if(isT){h+='<div class="h">要点</div>';if(!x.points.length)h+='<div class="sub">这个主题还没有生成要点</div>';x.points.forEach(p=>{h+='<div class="pt">'+esc(p.text)+(p.conditions.length?'<div class="sub">适用：'+p.conditions.map(esc).join('；')+'</div>':'')+'<div>'+p.cites.map(c=>citeChip(c)).join('')+'</div></div>'});
+  h+='<div class="h">由这些记忆归纳（'+x.members.length+'）</div>';x.members.map(id=>byId.get(id)).filter(Boolean).sort((a,b)=>b.usage.cited_sessions-a.usage.cited_sessions).forEach(m=>{h+='<div class="pt">'+citeChip(m.id)+'<div>'+esc(m.text.split('\\n')[0].slice(0,120))+'</div></div>'})}
+ else if(e1){h+='<div class="pt" style="white-space:pre-wrap">'+esc(e1.text)+'</div>'+(e1.trigger?'<div class="sub" style="margin-top:6px">适用场景：'+esc(e1.trigger)+'</div>':'')+'<div style="margin-top:6px">'+citeChip(e1.id)+'<span class="sub">点短 id 看这条记忆的详情和来源原话</span></div>'}
+ h+='<div class="h">它补充了（'+ro.length+'）</div>'+lkRows(ro,'out')+'<div class="h">补充它的（'+ri.length+'）</div>'+lkRows(ri,'in');
+ const cf=[...(eout.get(x.id)||[]),...(ein.get(x.id)||[])].filter(e=>e.type==='conflicts'),so=(eout.get(x.id)||[]).filter(e=>e.type==='supersedes'),si=(ein.get(x.id)||[]).filter(e=>e.type==='supersedes');
+ if(cf.length)h+='<div class="h">冲突（'+cf.length+'）</div>'+cf.map(e=>nrow(nById.get(e.from===x.id?e.to:e.from))).join('');
+ if(so.length)h+='<div class="h">它替代了（'+so.length+'）</div>'+lkRows(so,'out');
+ if(si.length)h+='<div class="h">替代它的（'+si.length+'）</div>'+lkRows(si,'in');
+ side(h)}
+document.querySelectorAll('.pill[data-t]').forEach(p=>p.onclick=()=>{const t=p.dataset.t;koff.has(t)?koff.delete(t):koff.add(t);p.classList.toggle('off');ksel=null;home();draw()});
+$('klinked').onclick=e=>{onlyLinked=!onlyLinked;ksel=null;home();e.currentTarget.classList.toggle('on');draw()};
+$('kproj').onchange=e=>{kpf=e.target.value;ksel=null;home();if(kpf){place();focusProject(kpf);draw()}else{fitAll();draw()}};
+$('kq').oninput=e=>{kqs=e.target.value.trim().toLowerCase();draw()};
+$('kside').addEventListener('click',ev=>{const n=ev.target.closest('[data-node]');if(n)goNode(n.dataset.node);else if(ev.target.closest('[data-back]')){ksel=null;home();draw()}});
+window.addEventListener('resize',()=>{if($('km').classList.contains('on'))kresize()});
+home();
 overview();list();const first=A.slice().sort((a,b)=>b.usage.inject_sessions-a.usage.inject_sessions)[0];if(first)detail(first.id);
-const h0=location.hash.slice(1);if(h0.startsWith('m=')){tab('ls');detail(h0.slice(2))}else if(h0.startsWith('tab='))tab(h0.slice(4));window.scrollTo(0,0);
+const h0=location.hash.slice(1);if(h0.startsWith('m=')){tab('ls');detail(h0.slice(2))}else if(h0.startsWith('tab=')&&$(h0.slice(4))&&$(h0.slice(4)).tagName==='MAIN')tab(h0.slice(4));else tab('km');window.scrollTo(0,0);
 </script></body></html>`;
 }

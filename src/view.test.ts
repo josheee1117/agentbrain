@@ -1,14 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Store, type Embedder, SCHEMA_VERSION } from "./store.ts";
-import type { RememberBody } from "./l2.ts";
-import { buildViewData, graphLayout, pca2, renderHtml } from "./view.ts";
+import { relateInput, type MemberBody, type RememberBody } from "./l2.ts";
+import { createHash } from "node:crypto";
+import { buildViewData, renderHtml } from "./view.ts";
 import { logInjections } from "./telemetry.ts";
 
 const src: RememberBody["source"] = { host: "pi", session_id: "s1", transcript: null, anchor: null, summary: "讨论端口" };
 const fakeEmbed: Embedder = async (texts) => texts.map((t) => Float32Array.from([/猫/.test(t) ? 1 : 0, /狗/.test(t) ? 1 : 0, /雨/.test(t) ? 1 : 0.1]));
 
-test("buildViewData：状态、关系、近邻、PCA 坐标、默认含归档条目", async () => {
+test("buildViewData：状态、关系、近邻、默认含归档条目", async () => {
   const s = new Store(":memory:", ":memory:");
   const pid = s.ensureProject("proj");
   const a = s.remember(pid, "s1", false, { kind: "rule", text: "猫用 3100 端口", why: "避免冲突", confirmed: true, source: src });
@@ -35,14 +36,6 @@ test("buildViewData：状态、关系、近邻、PCA 坐标、默认含归档条
   assert.deepEqual(get(a).sessions, ["pi:s1"]);
   assert.equal(get(d).neighbors[0].similarity, 1, "同向量的相似度为 1");
   assert.ok(get(d).neighbors.length <= 5 && !get(d).neighbors.some((n) => n.id === d));
-  assert.ok(v.entries.every((e) => e.xy && e.xy.every(Number.isFinite)));
-});
-
-test("pca2：沿方差最大方向展开", () => {
-  const pts = pca2([0, 1, 2, 3].map((i) => Float32Array.from([i, 0, 0.01 * (i % 2)])));
-  const xs = pts.map((p) => Math.abs(p[0]));
-  assert.ok(Math.max(...xs) > 1.4);
-  assert.deepEqual(pca2([]), []);
 });
 
 test("renderHtml：数据里的 </script> 被转义，页面不引外部资源", () => {
@@ -73,25 +66,6 @@ test("buildViewData：没生效的替代单独标出；按会话计注入；排�
   assert.equal(get(old).usage.inject_sessions, 2, "认不出会话的 brief 不算一个会话");
   assert.equal(get(old).usage.inject_total, 4);
   assert.deepEqual(get(old).usage.by_path, { recall: 3, brief: 1 });
-  assert.ok(get(old).g, "带关联的条目有关联图坐标");
-});
-
-test("graphLayout：确定性、坐标有限、同一连通块的点比不同块的近", () => {
-  const nodes = ["a", "b", "c", "d", "e"];
-  const edges: [string, string][] = [["a", "b"], ["b", "c"], ["d", "e"]];
-  const L1 = graphLayout(nodes, edges);
-  assert.deepEqual([...L1], [...graphLayout(nodes, edges)]);
-  assert.equal(L1.size, 5);
-  assert.ok([...L1.values()].every((p) => p.every(Number.isFinite)));
-  const dist = (x: string, y: string) => Math.hypot(L1.get(x)![0] - L1.get(y)![0], L1.get(x)![1] - L1.get(y)![1]);
-  assert.ok(Math.max(dist("a", "b"), dist("a", "c")) < Math.min(dist("a", "d"), dist("c", "e")));
-});
-
-test("graphLayout：两千个点一条链也很快", () => {
-  const nodes = Array.from({ length: 2000 }, (_, i) => `n${i}`);
-  const t0 = performance.now();
-  graphLayout(nodes, nodes.slice(1).map((n, i) => [nodes[i], n] as [string, string]));
-  assert.ok(performance.now() - t0 < 500);
 });
 
 // ---------- §12.6.8 V1–V5 ----------
@@ -134,8 +108,9 @@ test("§12.6.8：看板数据带操作者、确认与写入两行、运行状况
   assert.equal(v.ops.windows.failed, 1);
 
   const html = renderHtml(v);
-  for (const piece of ['id="fw"', "全部操作者", "运行状况", "最近没做成的抽取窗口", "确认来源（有效条目）", "<b>确认：</b>", "<b>写入：</b>", "从有数据的第一天画起"]) assert.ok(html.includes(piece), piece);
+  for (const piece of ['id="fw"', "全部操作者", "运行状况", "知识地图", "全部记忆", "最近没做成的抽取窗口", "确认来源（有效条目）", "<b>确认：</b>", "<b>写入：</b>", "从有数据的第一天画起"]) assert.ok(html.includes(piece), piece);
   assert.ok(!html.includes("打开关联图 →"), "原来只有一个按钮的关系图卡片换掉了");
+  assert.ok(!html.includes("向量地图") && !html.includes('data-tab="gr"') && !html.includes("graphLayout"), "关联图和向量地图已被知识地图取代");
   assert.ok(!/(?:src|href)="(?!#)[^"]+"/.test(html) && !/https?:\/\//.test(html), "仍是单文件、不引外部资源");
   assert.ok(!html.includes(home), "页面里没有本机数据目录");
   s.close();
@@ -149,4 +124,121 @@ test("§12.6.8：不给 home 和 code 时运行状况照样有（库版本、窗
   assert.equal(v.ops.backup, null);
   assert.deepEqual(v.ops.windows, { failed: 0, deferred: 0, recent: [] });
   assert.ok(renderHtml(v).includes("还没有备份，运行 ab backup"));
+});
+
+// ---------- 知识地图（view-layers 03） ----------
+
+/** 内存库夹具：remember / 入主题 / 判关系。 */
+function mapEnv() {
+  const s = new Store(":memory:", ":memory:");
+  const pid = s.ensureProject("proj");
+  const put = (text: string, o: { kind?: "rule" | "pitfall" | "note" | "decision"; confirmed?: boolean; redline?: boolean; onDemand?: boolean; project?: string | null } = {}) => {
+    const id = s.remember(o.project === undefined ? pid : o.project, "s1", false, {
+      kind: o.kind ?? "pitfall", text, confirmed: o.confirmed ?? true, ...(o.redline ? { redline: true } : {}), source: src,
+    });
+    if (o.onDemand) s.lifecycle("tag", id, null, { on_demand: true });
+    return id;
+  };
+  const join = (entry: string, theme: string, title?: string) => {
+    const p = s.project().props.get(entry)!;
+    const body: MemberBody = { theme, op: "join", project_id: p.project_id, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(p), ...(title ? { title } : {}) };
+    s.commit([{ kind: "member", project_id: p.project_id, session_id: null, target_id: entry, body }], () => {});
+  };
+  const relate = (from: string, to: string, outcome: string) =>
+    s.commit([{ kind: "relate", project_id: pid, session_id: null, target_id: from, body: { outcome, target: to, reason: "夹具", model: "fixture" } }], () => {});
+  return { s, pid, put, join, relate };
+}
+
+test("知识地图收录范围：搜得到的有效记忆都收（含事实、按需、有争议），归档的不收；一条记忆属于几个主题就算几个主题的成员", () => {
+  const { s, put, join } = mapEnv();
+  const auto = put("甲坑 重试要幂等");
+  const od = put("乙坑 按需长尾", { onDemand: true });
+  const red = put("丙规则 红线不能删库", { kind: "rule", redline: true });
+  const fact = put("丁事实 端口是 3100", { kind: "note" });
+  const lone = put("戊坑 没归主题");
+  const gone = put("己坑 已归档");
+  s.lifecycle("archive", gone, "s1");
+  join(auto, "th000001", "主题一");
+  join(od, "th000001");
+  join(od, "th000002", "主题二");
+  join(fact, "th000002");
+  const v = buildViewData(s);
+  const node = (id: string) => v.map.nodes.find((n) => n.id === id)!;
+  assert.deepEqual(v.map.nodes.map((n) => n.id).sort(), ["th000001", "th000002", red, lone].sort(), "2 个主题 + 2 条未归主题的记忆；成员不另成节点，归档的不在");
+  assert.deepEqual(node("th000001").members.sort(), [auto, od].sort());
+  assert.deepEqual(node("th000002").members.sort(), [od, fact].sort(), "od 同时是两个主题的成员");
+  assert.deepEqual(v.entries.find((e) => e.id === od)!.themes.sort(), ["th000001", "th000002"]);
+  assert.deepEqual(v.entries.find((e) => e.id === gone)!.themes, []);
+  assert.equal(node(red).tier, "red");
+  assert.equal(node(lone).tier, "auto");
+  assert.equal(node("th000001").tier, "auto", "主题取成员里最高的一档（auto 高于按需）");
+  assert.equal(node("th000002").tier, "auto_ondemand", "按需 + 只能搜到 → 按需");
+  const only = put("庚事实", { kind: "note" });
+  const v2 = buildViewData(s);
+  const n2 = v2.map.nodes.find((n) => n.id === only)!;
+  assert.deepEqual([n2.tier, n2.reason], ["search_only", "事实"]);
+});
+
+test("知识地图的边：refines 保留方向（互相补充是两条），同节点跳过，同一对节点的多条底层关系计数，conflicts 不分方向", () => {
+  const { s, put, join, relate } = mapEnv();
+  const [x1, x2, y1, y2, z1, z2] = ["x1", "x2", "y1", "y2", "z1", "z2"].map((t) => put(`${t} 条目`));
+  join(x1, "th00000a", "甲"); join(x2, "th00000a");
+  join(y1, "th00000b", "乙"); join(y2, "th00000b");
+  join(z1, "th00000c", "丙"); join(z2, "th00000c");
+  relate(x1, y1, "refines"); // 甲 → 乙
+  relate(x2, y2, "refines"); // 甲 → 乙（另一条底层关系）
+  relate(y2, x1, "refines"); // 乙 → 甲（方向相反，不能并成一条）
+  relate(x1, x2, "refines"); // 同一个主题内，跳过
+  relate(z1, x2, "conflicts");
+  relate(y1, z2, "conflicts");
+  relate(z2, y2, "conflicts"); // 同一对节点 乙/丙 的第二条 conflicts（方向与上一条相反）
+  const v = buildViewData(s);
+  const edge = (a: string, b: string, t: string) => v.map.edges.find((e) => e.from === a && e.to === b && e.type === t);
+  assert.equal(edge("th00000a", "th00000b", "refines")!.n, 2);
+  assert.equal(edge("th00000b", "th00000a", "refines")!.n, 1, "反方向是另一条边");
+  assert.equal(v.map.edges.filter((e) => e.type === "refines").length, 2);
+  const cf = v.map.edges.filter((e) => e.type === "conflicts");
+  assert.equal(cf.length, 2, "冲突按无序对合并：甲丙一条、乙丙一条");
+  assert.equal(cf.find((e) => e.from === "th00000b" && e.to === "th00000c")!.n, 2);
+  assert.ok(cf.every((e) => e.from < e.to));
+  assert.ok(v.map.edges.every((e) => e.from !== e.to));
+});
+
+test("知识地图的会话数：自动给只算 brief / prefs / recall，交付含 search / get；主题取成员会话的并集；没有会话 id 的不算一个会话", () => {
+  const { s, pid, put, join } = mapEnv();
+  const a = put("a 条目");
+  const b = put("b 条目");
+  const lone = put("lone 条目");
+  join(a, "th000001", "主题"); join(b, "th000001");
+  const ctx = (sid: string | null) => ({ host: "pi" as const, session_id: sid, transcript: null, project_id: pid });
+  const at = (h: number) => new Date(Date.UTC(2026, 10, 20, h));
+  logInjections(s.workDb, ctx("s1"), "brief", [a], at(1));
+  logInjections(s.workDb, ctx("s1"), "recall", [a, lone], at(2));
+  logInjections(s.workDb, ctx("s2"), "search", [a, lone], at(3));
+  logInjections(s.workDb, ctx("s2"), "recall", [b], at(4));
+  logInjections(s.workDb, ctx(null), "brief", [b], at(5));
+  s.workDb.prepare("UPDATE inject_log SET cited=1, cited_at=? WHERE prop_id=? AND session_id='s2' AND path='search'").run("2026-11-21T08:00:00.000Z", a);
+  s.workDb.prepare("UPDATE inject_log SET cited=1 WHERE prop_id=? AND path='recall'").run(b);
+  const v = buildViewData(s, new Date("2026-11-22T00:00:00Z"));
+  const node = (id: string) => v.map.nodes.find((n) => n.id === id)!;
+  assert.deepEqual(node(lone).usage, { auto: 1, delivered: 2, cited: 0, last_cited: null }, "s1 recall 自动给，s2 search 只算交付");
+  assert.deepEqual(node("th000001").usage, { auto: 2, delivered: 2, cited: 1, last_cited: "2026-11-21T08:00:00.000Z" }, "a、b 都在 s2 被引用：并集算一个会话，不是相加；认不出会话的 brief 不算");
+});
+
+test("记忆详情数据带来源原话（含追加后的引文），旧记录只有哈希时不带 quote；页面有三个页签和所属主题", () => {
+  const { s, pid, join } = mapEnv();
+  const quote = "端口一律用 3100";
+  const sha = (t: string) => createHash("sha256").update(t).digest("hex");
+  const withQuote = s.remember(pid, "s1", false, { kind: "rule", text: "端口规则", confirmed: false, origin: "extract", basis: "user_directive",
+    evidence: [{ anchor: "u3", role: "user", quote_sha256: sha(quote), quote, said_at: "2026-11-01T01:02:03.000Z" }], source: src });
+  const hashOnly = s.remember(pid, "s1", false, { kind: "note", text: "旧记录", confirmed: false, origin: "extract", evidence: [{ anchor: "a9", role: "assistant", quote_sha256: "e".repeat(64) }], source: src });
+  join(withQuote, "th000001", "端口");
+  const v = buildViewData(s);
+  const get = (id: string) => v.entries.find((e) => e.id === id)!;
+  assert.equal(get(withQuote).evidence[0].quote, quote);
+  assert.equal(get(withQuote).evidence[0].said_at, "2026-11-01T01:02:03.000Z");
+  assert.equal("quote" in get(hashOnly).evidence[0], false);
+  assert.deepEqual(get(withQuote).themes, ["th000001"]);
+  const html = renderHtml(v);
+  for (const piece of ['data-tab="km"', 'data-tab="ls"', 'data-tab="ov"', "所属主题", "来源原话"]) assert.ok(html.includes(piece), piece);
 });
