@@ -242,3 +242,68 @@ test("记忆详情数据带来源原话（含追加后的引文），旧记录�
   const html = renderHtml(v);
   for (const piece of ['data-tab="km"', 'data-tab="ls"', 'data-tab="ov"', "所属主题", "来源原话"]) assert.ok(html.includes(piece), piece);
 });
+
+test("Agent 视角：原文 = 项目目录里 brief() 的输出，16 种场景子集各一份，生成不写库；偏好单独一块；线索和会话按近 30 天算", async () => {
+  const { mkdirSync, mkdtempSync, realpathSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { brief } = await import("./brief.ts");
+  const { guidanceBlock } = await import("./recall.ts");
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-view-agent-")));
+  const repos = join(dir, "pm/repos");
+  const alpha = join(dir, "alpha");
+  for (const d of [repos, alpha]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(repos, "alpha.md"), `- 路径：\`${alpha}\`\n`);
+  writeFileSync(join(repos, "pm.md"), `- 路径：\`${join(dir, "pm")}\`\n`);
+  writeFileSync(join(repos, "beta.md"), `- 路径：\`${join(dir, "beta")}\`\n`);
+  const old = process.env.AB_REGISTRY;
+  process.env.AB_REGISTRY = repos;
+  try {
+    const s = new Store(":memory:", ":memory:");
+    const pid = s.ensureProject("alpha");
+    const g = s.remember(null, "s1", false, { kind: "rule", text: "全局规则", confirmed: true, confirmed_by: "user", source: src } as RememberBody);
+    const pref = s.remember(null, "s1", false, { kind: "rule", text: "说人话", confirmed: true, confirmed_by: "user", guidance: true, source: src } as RememberBody);
+    const a = s.remember(pid, "s1", false, { kind: "pitfall", text: "alpha 坑", confirmed: true, source: src });
+    const d1 = s.remember(pid, "s1", false, { kind: "rule", text: "设计场景规则", confirmed: true, scenes: ["design"], source: src });
+    const d2 = s.remember(pid, "s1", false, { kind: "rule", text: "review 场景规则", confirmed: true, scenes: ["review"], source: src });
+    s.remember(pid, "s1", false, { kind: "note", text: "alpha 事实", confirmed: true, source: src });
+    s.ensureProject("pm");
+    const now = new Date("2026-12-07T00:00:00Z");
+    const ctx = { host: "pi" as const, session_id: "sa", transcript: null, project_id: pid };
+    logInjections(s.workDb, ctx, "brief", [a], new Date("2026-12-06T01:00:00Z"));
+    logInjections(s.workDb, ctx, "recall", [a, g], new Date("2026-12-06T02:00:00Z"));
+    logInjections(s.workDb, ctx, "recall", [a], new Date("2026-10-01T02:00:00Z")); // 30 天外
+    s.workDb.prepare("UPDATE inject_log SET cited=1 WHERE prop_id=? AND path='recall' AND ts>'2026-12'").run(a);
+    const count = () => [(s.workDb.prepare("SELECT COUNT(*) AS n FROM inject_log").get() as { n: number }).n, s.eventCount(), s.usage().get(a)?.uses ?? 0];
+    const before = count();
+    const v = buildViewData(s, now);
+    assert.deepEqual(count(), before, "生成看板不写注入日志、不记最近被注入");
+    const ag = v.agent;
+    assert.deepEqual(ag.projects, ["alpha", "beta", "pm"]);
+    const pmText = ag.packs["pm|main|"].text;
+    assert.match(pmText, /^<agentbrain scope="pm">/, "pm 目录里不带项目名跑 brief 是 pm 范围，不是 brief pm");
+    assert.equal(pmText, brief(s, join(dir, "pm"), undefined, false, [], []));
+    assert.equal(Object.keys(ag.packs).filter((k) => k.startsWith("alpha|")).length, 32, "2 身份 × 16 个场景子集");
+    for (const worker of [false, true]) {
+      const role = worker ? "worker" : "main";
+      assert.equal(ag.packs[`alpha|${role}|`].text, brief(s, alpha, undefined, worker, [], []));
+      assert.equal(ag.packs[`alpha|${role}|design,review`].text, brief(s, alpha, undefined, worker, [], ["design", "review"]));
+    }
+    assert.ok(ag.packs["alpha|main|design"].text.includes("设计场景规则") && ag.packs["alpha|main|design"].ids.includes(d1));
+    assert.ok(ag.packs["alpha|main|design,review"].ids.includes(d2) && ag.packs["alpha|main|design,review"].ids.includes(d1));
+    assert.equal(ag.packs["beta|main|"].error, true, "库里没有的项目写原因，不替它建项目");
+    assert.equal(s.listProjects().some((p) => p.name === "beta"), false);
+    const shown: string[] = [];
+    assert.equal(ag.prefs.main.text, guidanceBlock(s.project().props.values(), false, new Set(), shown));
+    assert.deepEqual(ag.prefs.main.ids, shown);
+    assert.ok(ag.prefs.main.ids.includes(pref) && !ag.prefs.main.ids.includes(g));
+    assert.ok(ag.items[a].auto === 1 && ag.items[a].cited === 1 && ag.items[a].last_cited);
+    assert.deepEqual(ag.recall.recent.alpha.map((x) => [x.id, x.sessions, x.cited]), [[a, 1, 1], [g, 1, 0]], "只算近 30 天的 recall 线索");
+    assert.deepEqual(ag.sessions.alpha.map((x) => [x.day, x.by_path, x.cited]), [["2026-12-06", { brief: 1, recall: 2 }, 1]]);
+    assert.equal(ag.recall.pool["alpha|main"], 6, "钩子候选 = 已确认或有召回资格：全局 2 条 + 本项目 4 条（含不可召回的已确认事实）");
+    assert.equal(ag.search.alpha, 6);
+  } finally {
+    if (old === undefined) delete process.env.AB_REGISTRY;
+    else process.env.AB_REGISTRY = old;
+  }
+});

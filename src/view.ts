@@ -14,6 +14,12 @@ import * as intake from "./intake.ts";
 import { listBackups } from "./admin.ts";
 import { confirmedLine, writtenLine } from "./present.ts";
 import type { CodeVersion } from "./status.ts";
+import { brief } from "./brief.ts";
+import { BriefError } from "./inbox.ts";
+import { loadRegistry } from "./registry.ts";
+import { guidanceBlock } from "./recall.ts";
+import { SCENES, type Scene } from "./l2.ts";
+import { existsSync } from "node:fs";
 
 /** "运行状况"里最多列几个没做成的窗口（§12.6.8 V5）。 */
 const OPS_PROBLEM_ROWS = 10;
@@ -141,6 +147,46 @@ export interface KnowledgeMap {
   edges: MapEdge[];
 }
 
+/** 一段 agent 开工时读到的原文：text 是 brief() / guidanceBlock() 的输出，ids 是其中真出现的记忆；出错时 text 是错误原文、ids 为空。 */
+export interface AgentText {
+  text: string;
+  ids: string[];
+  error?: boolean;
+}
+
+export interface AgentItemUsage {
+  auto: number;
+  delivered: number;
+  cited: number;
+  last_cited: string | null;
+}
+
+/**
+ * Agent 视角（只读）：从 agent 自己的角度看记忆怎么到手里（2026-12-07 第 4 轮）。
+ * packs 键 `${项目}|${main|worker}|${场景}`：场景是 SCENES 顺序、逗号连接的子集（无场景为空串），共 16 种；
+ * 多场景的 brief 不是单场景的拼接（场景段共用条数预算），所以每个子集各算一次。
+ * 用量口径同知识地图（usageOf：auto / delivered / cited 都按会话数）。
+ */
+export interface AgentView {
+  projects: string[];
+  scenes: string[];
+  packs: Record<string, AgentText>;
+  /** 首轮常驻偏好（guidanceBlock）；和 brief 是两个独立的块，互不过滤。 */
+  prefs: { main: AgentText; worker: AgentText };
+  recall: {
+    /** `${项目}|${main|worker}` → 每轮钩子（conditionalTriggerHint）候选池：范围内、已确认或有召回资格的有效记忆条数。 */
+    pool: Record<string, number>;
+    /** 项目 → 近 30 天 inject_log path='recall'（每轮钩子线索）的条目前 20（出现会话数、其中被引用的会话数）。 */
+    recent: Record<string, { id: string; sessions: number; cited: number }[]>;
+  };
+  /** 项目 → 近 30 天的会话（最近 20 个）：开始日、宿主、按渠道收到几条、引用了几条不同的记忆。 */
+  sessions: Record<string, { day: string; host: string; by_path: Record<string, number>; cited: number }[]>;
+  /** 项目 → ab search（在该项目目录里不带参数）搜得到的有效记忆条数：pm 是整库，其它是本项目加全局。 */
+  search: Record<string, number>;
+  /** 页面列出的每条记忆（brief 的 used、偏好的 shown、召回线索）的用量。 */
+  items: Record<string, AgentItemUsage>;
+}
+
 export interface ViewData {
   generated: string;
   telemetry: Telemetry;
@@ -148,6 +194,7 @@ export interface ViewData {
   embed_model: string | null;
   entries: ViewEntry[];
   map: KnowledgeMap;
+  agent: AgentView;
   counts: { total: number; active: number; vectors: number };
 }
 
@@ -372,6 +419,107 @@ export function buildMap(projection: Projection, names: Map<string, string>, ses
   return { nodes, edges: [...edges.values()] };
 }
 
+const AGENT_DAYS = 30;
+const AGENT_ROWS = 20;
+
+/**
+ * 只读生成：brief() 是纯函数（写 markUsed / inject_log 在 cli.ts），这里照 agent 的真实调用方式
+ * （在项目目录里、不带项目名）对每个 项目×身份×场景子集 调一次，用一次性的 used 数组取 id，绝不调 markUsed / logInjections。
+ * 库里没有的项目 brief() 会建项目（写库），所以跳过并写明。
+ */
+export function buildAgent(store: Store, projection: Projection, sessions: Map<string, UsageSessions>, now: Date): AgentView {
+  const reg = loadRegistry();
+  const registry = reg.map((e) => e.name);
+  const inStore = new Map(store.listProjects().map((p) => [p.name, p.id]));
+  const nameOf = new Map(store.listProjects().map((p) => [p.id, p.name]));
+  const props = projection.props;
+  const subsets: Scene[][] = [];
+  for (let m = 0; m < 1 << SCENES.length; m++) subsets.push(SCENES.filter((_, i) => m & (1 << i)));
+  const packs: Record<string, AgentText> = {};
+  for (const e of reg) {
+    for (const role of ["main", "worker"] as const) {
+      for (const sc of subsets) {
+        const key = `${e.name}|${role}|${sc.join(",")}`;
+        const fail = (text: string) => (packs[key] = { text, ids: [], error: true });
+        if (!inStore.has(e.name)) { fail(`库里还没有 ${e.name} 的记忆（生成看板不会替它建项目），开工时才会建。`); continue; }
+        if (!e.path || !existsSync(e.path)) { fail(`${e.name} 的清单没有可用的项目路径，没法在项目目录里跑 brief。`); continue; }
+        const used: string[] = [];
+        try {
+          packs[key] = { text: brief(store, e.path, undefined, role === "worker", used, sc), ids: [...new Set(used)] };
+        } catch (err) {
+          if (!(err instanceof BriefError)) throw err;
+          fail(err.message);
+        }
+      }
+    }
+  }
+  const prefOf = (worker: boolean): AgentText => {
+    const ids: string[] = [];
+    const text = guidanceBlock(props.values(), worker, new Set(), ids);
+    return { text, ids };
+  };
+  const dups = modelDuplicatesOfConfirmed(projection);
+  const pool: Record<string, number> = {};
+  const search: Record<string, number> = {};
+  for (const name of registry) {
+    const pid = inStore.get(name);
+    if (!pid) continue;
+    for (const worker of [false, true]) {
+      // 同 conditionalTriggerHint：全局条目子代理只看 for_workers；已确认或有召回资格
+      pool[`${name}|${worker ? "worker" : "main"}`] = [...props.values()].filter(
+        (p) => p.state === "active" && (p.project_id === null ? !worker || p.for_workers : p.project_id === pid) && (p.confirmed || recallable(p, worker, dups)),
+      ).length;
+    }
+    search[name] = [...props.values()].filter((p) => searchable(p) && (name === "pm" || p.project_id === null || p.project_id === pid)).length;
+  }
+  const cutoff = new Date(now.getTime() - AGENT_DAYS * DAY).toISOString();
+  const rows = rowsOf<{ ts: string; host: string | null; session_id: string; project_id: string; prop_id: string; path: string; cited: number }>(
+    store.workDb,
+    "SELECT ts,host,session_id,project_id,prop_id,path,cited FROM inject_log WHERE failed=0 AND session_id IS NOT NULL AND project_id IS NOT NULL AND ts>=? ORDER BY ts",
+    cutoff,
+  );
+  const recent = new Map<string, Map<string, { sessions: Set<string>; cited: Set<string> }>>();
+  const sess = new Map<string, { project: string; day: string; first: string; host: string; by_path: Record<string, number>; cited: Set<string> }>();
+  for (const r of rows) {
+    const project = nameOf.get(r.project_id);
+    if (!project) continue;
+    const sk = `${r.host ?? "?"}:${r.session_id}`;
+    if (r.path === "recall") {
+      const byProp = recent.get(project) ?? new Map();
+      recent.set(project, byProp);
+      const e = byProp.get(r.prop_id) ?? { sessions: new Set<string>(), cited: new Set<string>() };
+      byProp.set(r.prop_id, e);
+      e.sessions.add(sk);
+      if (r.cited) e.cited.add(sk);
+    }
+    const k = `${project}|${sk}`;
+    const s = sess.get(k) ?? { project, day: r.ts.slice(0, 10), first: r.ts, host: r.host ?? "?", by_path: {}, cited: new Set<string>() };
+    sess.set(k, s);
+    s.by_path[r.path] = (s.by_path[r.path] ?? 0) + 1;
+    if (r.cited) s.cited.add(r.prop_id);
+  }
+  const recentOut: AgentView["recall"]["recent"] = {};
+  for (const [project, byProp] of recent) {
+    recentOut[project] = [...byProp.entries()]
+      .map(([id, e]) => ({ id, sessions: e.sessions.size, cited: e.cited.size }))
+      .sort((a, b) => b.sessions - a.sessions || b.cited - a.cited || (a.id < b.id ? -1 : 1))
+      .slice(0, AGENT_ROWS);
+  }
+  const sessOut: AgentView["sessions"] = {};
+  for (const s of [...sess.values()].sort((a, b) => (a.first < b.first ? 1 : a.first > b.first ? -1 : 0))) {
+    const list = (sessOut[s.project] ??= []);
+    if (list.length < AGENT_ROWS) list.push({ day: s.day, host: s.host, by_path: s.by_path, cited: s.cited.size });
+  }
+  const prefs = { main: prefOf(false), worker: prefOf(true) };
+  const items: Record<string, AgentItemUsage> = {};
+  const want = new Set<string>([...prefs.main.ids, ...prefs.worker.ids, ...Object.values(packs).flatMap((p) => p.ids), ...Object.values(recentOut).flatMap((l) => l.map((x) => x.id))]);
+  for (const id of want) {
+    const u = sessions.get(id);
+    items[id] = u ? { auto: u.auto.size, delivered: u.delivered.size, cited: u.cited.size, last_cited: u.last_cited } : { auto: 0, delivered: 0, cited: 0, last_cited: null };
+  }
+  return { projects: registry, scenes: [...SCENES], packs, prefs, recall: { pool, recent: recentOut }, sessions: sessOut, search, items };
+}
+
 export function buildViewData(store: Store, now: Date = new Date(), env: { home?: string; code?: CodeVersion | null } = {}): ViewData {
   const projection = store.project();
   const props = projection.props;
@@ -474,6 +622,7 @@ export function buildViewData(store: Store, now: Date = new Date(), env: { home?
     embed_model: store.vectorStatus().model,
     entries,
     map: buildMap(projection, names, injSessions),
+    agent: buildAgent(store, projection, injSessions, now),
     counts: { total: entries.length, active: entries.filter((e) => e.state === "active").length, vectors: ids.length },
   };
 }
@@ -511,6 +660,17 @@ table{width:100%;border-collapse:collapse;font-size:12px}td,th{padding:6px;borde
 .item .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 a{color:#93c5fd;cursor:pointer}
 .lk{padding:5px 4px;cursor:pointer;border-radius:5px}.lk:hover{background:#f4f4f2}
+#ag.on{display:block;padding:0;background:#f6f6f4;color:#1f1f1f;font-size:13px;min-height:calc(100vh - 65px)}
+#ag .sub{color:#888}#ag a{color:#185FA5}#ag td,#ag th{border-bottom:1px solid #eee;color:#1f1f1f}#ag th{color:#888}
+.ag-bar{padding:9px 20px;background:#fff;border-bottom:1px solid #e5e5e5;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.ag-bar select{padding:5px 9px;border:1px solid #ddd;border-radius:7px;background:#fff;color:#1f1f1f}.ag-bar b{font-size:17px;font-weight:500}
+.ag-cols{display:flex;gap:16px;padding:16px 20px 4px;align-items:flex-start}.ag-l{flex:1.35;min-width:0}.ag-r{flex:1;min-width:380px}
+.ag-box{background:#fff;border:1px solid #e5e5e5;border-radius:10px;padding:12px 14px;margin-bottom:14px}.ag-box h3{margin:0 0 6px;font-size:14px;font-weight:500;color:#1f1f1f}
+.ag-wide{margin:0 20px 14px}
+pre.ag-pre{white-space:pre-wrap;word-break:break-all;font:12px/1.55 ui-monospace,Menlo,monospace;background:#fafaf8;border:1px solid #eee;border-radius:7px;padding:10px;margin:6px 0 0;max-height:60vh;overflow:auto;color:#1f1f1f}
+#ag .aid{cursor:pointer;text-decoration:underline dotted}#ag tr[data-aid]{cursor:pointer}#ag tr[data-aid]:hover,#ag tr.sel{background:#f4f4f2}
+#ag .waste{font-size:11px;padding:1px 6px;border-radius:6px;background:#FFF3E6;color:#B85C00;margin-left:4px;white-space:nowrap}
+#ag .ag-st{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:8px 0}#ag .ag-st div{background:#f6f6f4;border-radius:7px;padding:6px 8px}#ag .ag-st b{display:block;font-size:16px;font-weight:500}#ag .ag-st span{font-size:11px;color:#888}
 #km.on{display:flex;padding:0;gap:0;height:calc(100vh - 65px);background:#f6f6f4;color:#1f1f1f;font-size:13px}
 #kcol{flex:1;display:flex;flex-direction:column;min-width:0}
 #ktop{padding:9px 16px;background:#fff;border-bottom:1px solid #e5e5e5;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
@@ -528,9 +688,18 @@ a{color:#93c5fd;cursor:pointer}
 #kside .h{margin-top:14px;font-weight:500}details.q{margin-top:6px}details.q summary{cursor:pointer;color:#93c5fd;font-size:12px}details.q .qt{white-space:pre-wrap;font-size:12px;color:#aab3d4;border-left:2px solid #334155;padding-left:8px;margin:4px 0}
 </style></head><body>
 <header><div class="logo">ab</div><div><h1>agentbrain 记忆看板</h1><div class="sub" id="sub"></div></div>
-<nav><a data-tab="km" class="on">知识地图</a><a data-tab="ls">全部记忆</a><a data-tab="ov">运行状况</a></nav>
+<nav><a data-tab="ag" class="on">Agent 视角</a><a data-tab="km">知识地图</a><a data-tab="ls">全部记忆</a><a data-tab="ov">运行状况</a></nav>
 <div class="meta" id="meta"></div></header>
-<main id="km" class="on"><div id="kcol"><div id="ktop"><div><span class="sub">模型能看到的知识</span> <b id="kv"></b> <span class="sub" id="kv2"></span></div><span class="pill" data-t="red" title="红线：必须常驻的安全红线"><span style="color:#C0392B">●</span> 红线 <span id="kc-red"></span></span><span class="pill" data-t="auto" title="自动给模型：有资格被每轮召回挑中（按和当前问题的相关度取前几条）；开工 brief 只可能带上没设场景的规则和坑，不是每次都推"><span style="color:#185FA5">●</span> 自动给 <span id="kc-auto"></span></span><span class="pill" data-t="auto_ondemand" title="自动给但设了按需：只走每轮召回和搜索"><span style="color:#185FA5">○</span> 按需 <span id="kc-auto_ondemand"></span></span><span class="pill" data-t="search_only" title="只能搜到：事实、有争议、与代码不符等不自动给的记忆"><span style="color:#8A8A85">◌</span> 只能搜到 <span id="kc-search_only"></span></span><span class="pill" id="klinked">只看有关联的</span><select id="kproj"><option value="">全部项目</option></select><input id="kq" placeholder="搜知识（标题和要点原文）"></div><div id="krow"><div id="kwrap"><canvas id="kcv"></canvas><div id="ktip"></div><div id="khint" onclick="this.style.display='none'" title="点击关闭">红 = 红线　实心 = 自动给模型　空心 = 自动给但设了按需　灰色虚线 = 只能搜到<br>◆ 大点 = 主题（多条记忆归纳）　小点 = 单条记忆　点越大 = 被越多会话引用，标题后的数字是被引用的会话数<br>灰线 = 补充（点中后带箭头，从补充的一方指向被补充的）　红线 = 冲突　紫线 = 替代　粗线带数字 = 两个项目之间跨项目关联的条数（悬停或点中一个点，它的跨项目线才逐条画出来）　滚轮放大显示更多标题</div></div><aside id="kside"></aside></div></div></main>
+<main id="ag" class="on"><div class="ag-bar"><b>Agent 视角</b><span class="sub">我开工时读到什么、用没用上</span>
+<select id="ag-p"></select><select id="ag-r"><option value="main">主会话</option><option value="worker">子代理</option></select><span id="ag-s"></span><span class="sub" id="ag-sum"></span></div>
+<div class="ag-cols"><div class="ag-l"><div class="ag-box"><h3>开工时我读到的原文</h3><div class="sub" id="ag-stat"></div>
+<div class="sub" style="margin-top:8px"><b>首轮常驻偏好</b>（每个会话首轮给一次）</div><pre class="ag-pre" id="ag-prefs" style="max-height:18vh"></pre>
+<div class="sub" style="margin-top:8px"><b>开工 brief</b>（在项目目录里跑 ab brief，不带项目名）</div><pre class="ag-pre" id="ag-brief"></pre></div></div>
+<div class="ag-r"><div class="ag-box" id="ag-detail" style="display:none"></div><div class="ag-box"><h3>这些条目我用得怎么样</h3><div class="sub" id="ag-use-h"></div><div id="ag-use"></div></div></div></div>
+<div class="ag-box ag-wide"><h3>对话中还可能冒出来的</h3><div id="ag-recall"></div></div>
+<div class="ag-box ag-wide"><h3>最近的会话</h3><div id="ag-sess"></div></div>
+<div class="ag-box ag-wide"><h3>需要时能查到的</h3><div id="ag-search"></div></div></main>
+<main id="km"><div id="kcol"><div id="ktop"><div><span class="sub">模型能看到的知识</span> <b id="kv"></b> <span class="sub" id="kv2"></span></div><span class="pill" data-t="red" title="红线：必须常驻的安全红线"><span style="color:#C0392B">●</span> 红线 <span id="kc-red"></span></span><span class="pill" data-t="auto" title="自动给模型：有资格被每轮召回挑中（按和当前问题的相关度取前几条）；开工 brief 只可能带上没设场景的规则和坑，不是每次都推"><span style="color:#185FA5">●</span> 自动给 <span id="kc-auto"></span></span><span class="pill" data-t="auto_ondemand" title="自动给但设了按需：只走每轮召回和搜索"><span style="color:#185FA5">○</span> 按需 <span id="kc-auto_ondemand"></span></span><span class="pill" data-t="search_only" title="只能搜到：事实、有争议、与代码不符等不自动给的记忆"><span style="color:#8A8A85">◌</span> 只能搜到 <span id="kc-search_only"></span></span><span class="pill" id="klinked">只看有关联的</span><select id="kproj"><option value="">全部项目</option></select><input id="kq" placeholder="搜知识（标题和要点原文）"></div><div id="krow"><div id="kwrap"><canvas id="kcv"></canvas><div id="ktip"></div><div id="khint" onclick="this.style.display='none'" title="点击关闭">红 = 红线　实心 = 自动给模型　空心 = 自动给但设了按需　灰色虚线 = 只能搜到<br>◆ 大点 = 主题（多条记忆归纳）　小点 = 单条记忆　点越大 = 被越多会话引用，标题后的数字是被引用的会话数<br>灰线 = 补充（点中后带箭头，从补充的一方指向被补充的）　红线 = 冲突　紫线 = 替代　粗线带数字 = 两个项目之间跨项目关联的条数（悬停或点中一个点，它的跨项目线才逐条画出来）　滚轮放大显示更多标题</div></div><aside id="kside"></aside></div></div></main>
 <main id="ov"></main>
 <main id="ls"><div class="grid" style="grid-template-columns:minmax(360px,1fr) 1.4fr;align-items:start">
 <div class="card" style="padding:0"><div class="filters" style="padding:12px"><input type="search" id="q" placeholder="搜索正文 / id" style="flex:1">
@@ -783,8 +952,42 @@ $('kproj').onchange=e=>{kpf=e.target.value;ksel=null;home();if(kpf){place();focu
 $('kq').oninput=e=>{kqs=e.target.value.trim().toLowerCase();draw()};
 $('kside').addEventListener('click',ev=>{const n=ev.target.closest('[data-node]');if(n)goNode(n.dataset.node);else if(ev.target.closest('[data-back]')){ksel=null;home();draw()}});
 window.addEventListener('resize',()=>{if($('km').classList.contains('on'))kresize()});
+// ===== Agent 视角 =====
+const AG=D.agent,AI=AG.items,PH=['brief','prefs','recall','search','get'];
+$('ag-s').innerHTML='<span class="sub">场景</span> '+AG.scenes.map(x=>'<label style="margin-left:6px"><input type="checkbox" class="ag-sc" value="'+x+'"> '+x+'</label>').join('');
+const agScenes=()=>[...document.querySelectorAll('.ag-sc')].filter(c=>c.checked).map(c=>c.value).join(',');
+$('ag-p').innerHTML=AG.projects.map(p=>'<option value="'+esc(p)+'">'+esc(p)+'</option>').join('');if(AG.projects.includes('pm'))$('ag-p').value='pm';
+let agPick=null;
+function agLink(text,ids){const m=new Map(ids.map(i=>[short(i),i]));return esc(text).replace(/\\[([0-9a-f]{8})\\]/g,(s,h)=>m.has(h)?'<a class="aid" data-aid="'+m.get(h)+'">['+h+']</a>':s)}
+function agTitle(id){const e=byId.get(id);return e?esc(e.text.split('\\n')[0].slice(0,56)):'（库里找不到）'}
+function agUse(id){return AI[id]||{auto:0,delivered:0,cited:0,last_cited:null}}
+function agTable(rows,head){return '<table><tr>'+head.map(h=>'<th'+(h[1]?' class="num"':'')+'>'+h[0]+'</th>').join('')+'</tr>'+rows+'</table>'}
+function agRender(){const p=$('ag-p').value,r=$('ag-r').value,sc=agScenes(),pk=AG.packs[p+'|'+r+'|'+sc]||{text:'',ids:[]},pf=AG.prefs[r];
+ const both=new Set(pk.ids.filter(i=>pf.ids.includes(i))),all=[...pf.ids,...pk.ids.filter(i=>!both.has(i))];
+ $('ag-prefs').innerHTML=pf.text?agLink(pf.text,pf.ids):'（没有常驻偏好）';
+ $('ag-brief').innerHTML=agLink(pk.text,pk.ids);
+ $('ag-stat').textContent=(pk.error?'brief 没生成：':'brief '+pk.text.length+' 字 · '+pk.ids.length+' 条')+'；首轮常驻偏好 '+pf.text.length+' 字 · '+pf.ids.length+' 条'+(both.size?'；两处都有 '+both.size+' 条':'');
+ $('ag-sum').textContent='共读到 '+all.length+' 条，其中自动给了却没引用 '+all.filter(i=>agUse(i).auto>0&&agUse(i).cited===0).length+' 条';
+ const rank=all.map(i=>({id:i,u:agUse(i),src:both.has(i)?'两处都有':pf.ids.includes(i)?'常驻':'brief'})).sort((a,b)=>{const wa=a.u.auto>0&&a.u.cited===0?1:0,wb=b.u.auto>0&&b.u.cited===0?1:0;return wb-wa||b.u.auto-a.u.auto||b.u.cited-a.u.cited||(a.id<b.id?-1:1)});
+ $('ag-use-h').textContent='只列实际注入的（brief 真出现的条目 + 首轮偏好），按「自动给很多、从没被引用」排前面；自动给 = brief / 首轮偏好 / 每轮线索给过的会话数，被引用 = 模型在回复里写出这条的会话数';
+ $('ag-use').innerHTML=rank.length?agTable(rank.map(x=>{const w=x.u.auto>0&&x.u.cited===0;return '<tr data-aid="'+x.id+'"'+(x.id===agPick?' class="sel"':'')+'><td><a class="aid">['+short(x.id)+']</a></td><td>'+agTitle(x.id)+(w?'<span class="waste">占了注意力没用上</span>':'')+' <span class="sub">'+x.src+'</span></td><td class="num">'+x.u.auto+'</td><td class="num">'+x.u.cited+'</td><td>'+(x.u.last_cited?x.u.last_cited.slice(0,10):'—')+'</td></tr>'}).join(''),[['id'],['标题'],['自动给（会话）',1],['被引用（会话）',1],['最近一次引用']]):'<div class="sub">这个组合下没有读到任何记忆条目</div>';
+ const pool=AG.recall.pool[p+'|'+r],rc=AG.recall.recent[p]||[];
+ $('ag-recall').innerHTML='<div>每轮钩子线索：用户每次发话，只有提问命中这个项目（含全局）里某条的高区分词时，才给最多 3 个短 id 线索（不带正文，让我先 ab get）。可能被挑中的候选（已确认或有召回资格）共 <b id="ag-pool">'+(pool===undefined?'—':pool)+'</b> 条。</div><div class="sub" style="margin:6px 0">最近 30 天这个项目真实给过线索的条目（前 20）</div>'+(rc.length?agTable(rc.map(x=>'<tr data-aid="'+x.id+'"><td><a class="aid">['+short(x.id)+']</a></td><td>'+agTitle(x.id)+'</td><td class="num">'+x.sessions+'</td><td class="num">'+x.cited+'</td></tr>').join(''),[['id'],['标题'],['给过线索（会话）',1],['其中被引用（会话）',1]]):'<div class="sub">最近 30 天没有线索记录</div>');
+ const ss=AG.sessions[p]||[];
+ $('ag-sess').innerHTML=ss.length?'<div class="sub" style="margin-bottom:6px">这个项目最近 30 天的会话（最多 20 个）：按渠道收到几条，引用了几条不同的记忆（recall 列 = 每轮线索）</div>'+agTable(ss.map(x=>'<tr><td>'+x.day+'</td><td>'+esc(x.host)+'</td>'+PH.map(k=>'<td class="num">'+(x.by_path[k]||0)+'</td>').join('')+'<td class="num">'+x.cited+'</td></tr>').join(''),[['日期'],['宿主'],...PH.map(k=>[k,1]),['引用',1]]):'<div class="sub">最近 30 天这个项目没有会话记录</div>';
+ const sn=AG.search[p];
+ $('ag-search').innerHTML=sn===undefined?'<div class="sub">库里还没有这个项目</div>':'这个项目搜得到 <b id="ag-sn">'+sn+'</b> 条（'+(p==='pm'?'pm 目录里搜整库':'含全局的有效记忆')+'），<a data-ag-km="'+esc(p)+'">去知识地图看</a>'}
+function agOpen(id){agPick=id;const e=byId.get(id),u=agUse(id),nd=N.find(x=>x.id===id||x.members.includes(id)),box=$('ag-detail');box.style.display='block';
+ box.innerHTML=e?'<div class="sub"><a data-ag-close="1">收起</a> · ['+short(id)+'] '+esc(KIND[e.kind])+' · '+esc(e.project)+' · '+STATE[e.state]+'</div><div style="white-space:pre-wrap;margin:6px 0">'+esc(e.text)+'</div><div class="ag-st"><div><b>'+u.auto+'</b><span>自动给（会话）</span></div><div><b>'+u.delivered+'</b><span>交付（会话，含搜索）</span></div><div><b>'+u.cited+'</b><span>被引用（会话）</span></div><div><b>'+(u.last_cited?u.last_cited.slice(0,10):'—')+'</b><span>最近一次引用</span></div></div><a data-go="'+esc(id)+'">在全部记忆里看完整详情和来源原话</a>'+(nd?' · <a data-ag-node="'+esc(nd.id)+'">在知识地图里看</a>':''):'<div class="sub">库里找不到 ['+short(id)+']</div>';
+ document.querySelectorAll('#ag tr[data-aid]').forEach(t=>t.classList.toggle('sel',t.dataset.aid===id))}
+['ag-p','ag-r','ag-s'].forEach(k=>$(k).addEventListener('change',()=>{agPick=null;$('ag-detail').style.display='none';agRender()}));
+$('ag').addEventListener('click',ev=>{const k=ev.target.closest('[data-ag-km]');if(k){const p=k.dataset.agKm;tab('km');requestAnimationFrame(()=>requestAnimationFrame(()=>{const sel=$('kproj');if([...sel.options].some(o=>o.value===p)){sel.value=p;sel.dispatchEvent(new Event('change'))}}));return}
+ const nd=ev.target.closest('[data-ag-node]');if(nd){tab('km');requestAnimationFrame(()=>requestAnimationFrame(()=>goNode(nd.dataset.agNode)));return}
+ if(ev.target.closest('[data-ag-close]')){agPick=null;$('ag-detail').style.display='none';document.querySelectorAll('#ag tr.sel').forEach(t=>t.classList.remove('sel'));return}
+ const a=ev.target.closest('[data-aid]');if(a)agOpen(a.dataset.aid)});
+agRender();
 home();
 overview();list();const first=A.slice().sort((a,b)=>b.usage.inject_sessions-a.usage.inject_sessions)[0];if(first)detail(first.id);
-const h0=location.hash.slice(1);if(h0.startsWith('m=')){tab('ls');detail(h0.slice(2))}else if(h0.startsWith('tab=')&&$(h0.slice(4))&&$(h0.slice(4)).tagName==='MAIN')tab(h0.slice(4));else tab('km');window.scrollTo(0,0);
+const h0=location.hash.slice(1);if(h0.startsWith('m=')){tab('ls');detail(h0.slice(2))}else if(h0.startsWith('tab=')&&$(h0.slice(4))&&$(h0.slice(4)).tagName==='MAIN')tab(h0.slice(4));else tab('ag');window.scrollTo(0,0);
 </script></body></html>`;
 }
