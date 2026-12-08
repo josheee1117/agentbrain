@@ -4,6 +4,7 @@
 - 会话捕获与坐标登记 (`ab capture --hook`)，登记会话坐标与定位点，SessionEnd 异步拉起后台抽取
 - Codex 压缩会话读时解析（§7.6）：`.jsonl.zst` 读取时解压、不迁移数据，解压前先查完整性（Node 对截断帧不报错），每次读都过准入
 - 会话静置与结束抽取：基于 LLM（DashScope `qwen-plus`）提取候选命题，引文逐字核对，两次脱敏
+- 派活切窗口与来源归属：抽取读取全文后，按真实用户消息里的 `ab brief --worker [--scene <s>] --req <项目>/<需求目录> --task <单名>` 标记行切成多段（忽略交接摘要、助手消息与工具输出，首个标记之前不带归属），每段作为独立抽取窗口并把段内 `scenes` 向下传给抽取层（不落盘）；写 `remember` 与 `evidence` 事件时把所在段的 `req`、`task` 及 Pi 分叉会话沿 `parentSession` 链解析出的根会话 id `root` 写入 `SourcePointer`，`fold()` 投影 `extra_sources` 时同步保留这三个字段
 - 代码只读核验与转正 (`ab work --sweep`)：只读检查代码仓库，验证未确认的坑与事实是否属实，对得上则自动转正
 - 话题模式与断点续抽 (`ab work --session ... [--redo]`, `ab work --runs`, `ab work --undo`)
 - 普通抽取窗口遇到非限流的 embedding 故障时，用 FTS 查近邻，按规范化标题和正文去重。有效候选入库后立即可搜，窗口完成。后一次 `ab work` 在服务恢复时补向量并继续关系判定。

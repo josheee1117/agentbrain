@@ -2,7 +2,7 @@
 
 ## Sub-features
 - `ab recall --hook` 在首轮正常提问时发送偏好。`cite=on` 时，首轮和后续条件命中附带引用说明。明确提供的会话 id 让钩子用 `recall_runs` 判定首轮是否处理过，即使首轮没有偏好可发。
-- 已提供的布尔 `worker` 优先，否则先读取规范转写中的身份。转写未落盘时，首轮偏好按当前提问判断子代理。会话状态仍保留身份待定 `null`。
+- 已提供的布尔 `worker` 优先，否则先读取规范转写中的身份。Claude 顶层会话与事后抽取共用 `isWorkerPrompt`（读头可扩至 262,144 字节并剥离交接摘要），agy 同步识别带 `scene` 属性的 `<agentbrain project="..." worker\b>` 头。转写未落盘时，首轮偏好按当前提问判断子代理。会话状态仍保留身份待定 `null`。
 - 文本检索保留：`ab recall <文本>` 仍支持按关键词和向量召回记忆（供手动查或对照评测使用）
 - 钩子由 Claude Code、Codex、Pi、opencode 和 agy 调用。
 - 钩子按需生成 `<agentbrain-recall>` 和 `<agentbrain-prefs>`。`want_count` 已废弃。

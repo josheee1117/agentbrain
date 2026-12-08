@@ -42,6 +42,12 @@ export interface SourcePointer {
   summary: string; // 一句话：讨论了什么
   /** 主会话转记子代理汇报时，记录当时的主会话。 */
   relayed_by?: { host: Host; session_id: string | null } | null;
+  /** 派活标记里的需求号（`<项目>/<需求目录>`）；非派活段缺省。 */
+  req?: string;
+  /** 派活标记里的单名；非派活段缺省。 */
+  task?: string;
+  /** Pi 分叉会话沿 parentSession 链解析出的根会话 id；非分叉会话缺省。 */
+  root?: string;
 }
 
 /** 切片 3：这条记忆从哪种依据抽出来（§8.2）。user_* 必须引用户原话，observed_failure 必须引工具输出。 */
@@ -387,6 +393,9 @@ export interface ExtraSource {
   basis: Basis;
   /** 追加证据也完整保存原话；旧事件只有哈希，投影出不带 quote 的引用（§8.11.2）。 */
   evidence: EvidenceRef[];
+  req?: string;
+  task?: string;
+  root?: string;
 }
 
 export interface Proposition {
@@ -1037,6 +1046,9 @@ export function fold(rows: EventRow[]): Projection {
         session_id: b.source.session_id,
         basis: b.basis,
         evidence: b.evidence,
+        ...(b.source.req ? { req: b.source.req } : {}),
+        ...(b.source.task ? { task: b.source.task } : {}),
+        ...(b.source.root ? { root: b.source.root } : {}),
       });
       continue;
     }

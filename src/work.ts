@@ -22,7 +22,7 @@ import { THEME_BATCH, backgroundThemeTodo, buildThemeItem, buildThemeMessages, p
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
 import { addHits, sanitize, secretKinds } from "./sanitize.ts";
 import { lexTokens } from "./lexical.ts";
-import { cleanTranscript, isCodexSubagent, type Turn } from "./transcript.ts";
+import { cleanTranscript, isCodexSubagent, sliceDispatchSegments, type DispatchAttribution, type Turn } from "./transcript.ts";
 import { locateTranscript } from "./host.ts";
 import { opencodeId, opencodeRef, opencodeSession, recentOpencodeSessions } from "./opencode.ts";
 import { agyDiscover, agyRoots } from "./agy.ts";
@@ -610,6 +610,11 @@ function quotesIn(p: Proposition, host: Host, sessionId: string): Set<string> {
   return out;
 }
 
+export interface SourceProvenance {
+  attributionByAnchor?: ReadonlyMap<string, DispatchAttribution>;
+  root?: string;
+}
+
 export function admit(
   candidates: (Candidate & { unreconciled: boolean })[],
   s: intake.SessionRow,
@@ -618,15 +623,21 @@ export function admit(
   props: Map<string, Proposition>,
   model: string,
   projectIdOf?: (name: string) => string,
+  provenance?: SourceProvenance,
 ): Admission {
   const out: Admission = { appends: [], keys: [], legacyKeys: [], receipt: { proposals: 0, attached: 0, corrections: 0, unreconciled: 0, corroborated: 0, dropped: {} } };
   for (const c of candidates) {
+    const anchor = c.evidence[c.evidence.length - 1].anchor;
+    const attr = provenance?.attributionByAnchor?.get(anchor)
+      ?? c.evidence.map((e) => provenance?.attributionByAnchor?.get(e.anchor)).find((a) => a !== undefined);
     const source: SourcePointer = {
       host: s.host,
       session_id: s.session_id,
       transcript: s.transcript,
-      anchor: c.evidence[c.evidence.length - 1].anchor,
+      anchor,
       summary: `自动沉淀（ab work）：${c.trigger ?? c.text}`.slice(0, 120),
+      ...(attr ? { req: attr.req, task: attr.task } : {}),
+      ...(provenance?.root ? { root: provenance.root } : {}),
     };
     const target = c.relation.target ? props.get(c.relation.target) : undefined;
     // §8.11.3：候选归属最终项目（global → null，会话项目 → projectId，别的项目 → 该项目的 id）
@@ -817,7 +828,7 @@ function windowProjectIds(deps: WorkDeps, c: Chunk, projectId: string): string[]
   return [...new Set([projectId, ...mentioned])];
 }
 
-async function extractWindow(deps: WorkDeps, c: Chunk, s: intake.SessionRow, projectId: string, receipt: intake.Receipt, report: WorkReport, worker = false): Promise<Admission> {
+async function extractWindow(deps: WorkDeps, c: Chunk, s: intake.SessionRow, projectId: string, receipt: intake.Receipt, report: WorkReport, worker = false, provenance?: SourceProvenance): Promise<Admission> {
   const chat = deps.chat;
   if ("error" in chat) throw new WorkFailure(chat.error, chat.message);
   if (!hasExtractableSignal(c.turns)) {
@@ -828,11 +839,17 @@ async function extractWindow(deps: WorkDeps, c: Chunk, s: intake.SessionRow, pro
   const projects = windowProjectIds(deps, c, projectId);
   const onDegraded = (e: unknown) => reportVectorDegradation(e, report, s);
   const near = await windowNeighbors(deps, c.turns, projects, onDegraded);
-  const win: ExtractWindow = { turns: c.turns, context: c.context, ...(worker ? { worker: true } : {}) };
+  const attr = c.turns.map((t) => provenance?.attributionByAnchor?.get(t.anchor)).find((a) => a !== undefined);
+  const win: ExtractWindow = {
+    turns: c.turns,
+    context: c.context,
+    ...(worker || attr ? { worker: true } : {}),
+    ...(attr?.scenes.length ? { scenes: attr.scenes } : {}),
+  };
   const { candidates, model } = await extractCandidates(deps, chat, win, ctx, near.items, s, c, receipt);
   const checked = await checkWindowCandidates(deps, candidates, near.items, near.useFts, onDegraded);
   receipt.merged += candidates.length - checked.length;
-  return admit(checked, s, projectId, c.id, deps.store.project().props, model, deps.projectId);
+  return admit(checked, s, projectId, c.id, deps.store.project().props, model, deps.projectId, provenance);
 }
 
 async function windowNeighbors(deps: WorkDeps, turns: Turn[], projectIds: string[], onDegraded: (e: unknown) => void) {
@@ -860,17 +877,18 @@ async function extractCandidates(deps: WorkDeps, chat: { chat: Chat; model: stri
     if (!parsed) throw new WorkFailure("invalid_output", "抽取输出两次都不是 JSON");
   }
   const v = validate(parsed, win, neighbors, c.id, ctx);
-  if (deps.debugDir) dumpDebug(deps.debugDir, s, c, r.message.content ?? "", v);
+  if (deps.debugDir) dumpDebug(deps.debugDir, s, c, r.message.content ?? "", v, win.scenes);
   receipt.candidates += Array.isArray((parsed as any).candidates) ? (parsed as any).candidates.length : 0;
   for (const [k, n] of Object.entries(v.dropped)) receipt.dropped[k] = (receipt.dropped[k] ?? 0) + (n ?? 0);
   for (const [k, n] of Object.entries(v.evidenceDropped)) receipt.evidence_dropped[k] = (receipt.evidence_dropped[k] ?? 0) + (n ?? 0);
   return { candidates: v.candidates, model: r.model ?? chat.model };
 }
 
-function dumpDebug(dir: string, s: intake.SessionRow, c: Chunk, raw: string, v: ReturnType<typeof validate>): void {
+function dumpDebug(dir: string, s: intake.SessionRow, c: Chunk, raw: string, v: ReturnType<typeof validate>, scenes?: ExtractWindow["scenes"]): void {
   const body = {
     session: `${s.host}:${s.session_id}`,
     window: c.id,
+    ...(scenes?.length ? { scenes } : {}),
     turns: c.turns.map((t, i) => ({ n: `#${i + 1}`, role: t.role, text: t.text })), // 已脱敏
     raw: sanitize(raw).text,
     dropped: v.dropped,
@@ -890,6 +908,24 @@ interface Backlog {
 }
 
 const isBacklog = (s: intake.SessionRow) => s.via === "scan" || s.via === "backfill";
+
+function buildSessionProvenance(turns: Turn[], root?: string): { provenance?: SourceProvenance; segmentCuts: Set<string> } {
+  const segments = sliceDispatchSegments(turns);
+  const attributionByAnchor = new Map<string, DispatchAttribution>();
+  const segmentCuts = new Set<string>();
+  segments.forEach((seg, idx) => {
+    if (seg.attribution) {
+      for (const t of seg.turns) attributionByAnchor.set(t.anchor, seg.attribution);
+    }
+    if (idx < segments.length - 1 && seg.turns.length) {
+      segmentCuts.add(seg.turns[seg.turns.length - 1].anchor);
+    }
+  });
+  const provenance: SourceProvenance | undefined = attributionByAnchor.size || root
+    ? { ...(attributionByAnchor.size ? { attributionByAnchor } : {}), ...(root ? { root } : {}) }
+    : undefined;
+  return { provenance, segmentCuts };
+}
 
 async function processSession(deps: WorkDeps, s: intake.SessionRow, opts: WorkOptions, report: WorkReport, holder: string, backlog: Backlog): Promise<void> {
   const db = deps.store.workDb;
@@ -928,6 +964,7 @@ async function processSession(deps: WorkDeps, s: intake.SessionRow, opts: WorkOp
   let turns: Turn[];
   let stripped = 0;
   let worker = false;
+  let root: string | undefined;
   try {
     const cleaned = cleanTranscript(s.host, file);
     if (cleaned.subagent) {
@@ -939,6 +976,7 @@ async function processSession(deps: WorkDeps, s: intake.SessionRow, opts: WorkOp
     turns = cleaned.turns.map((t) => (t.role === "assistant" ? { ...t, text: stripAbUsed(t.text) } : t));
     stripped = cleaned.stripped;
     worker = cleaned.worker;
+    root = cleaned.root;
     // 旧版把 Claude 压缩摘要当成一轮，处理进度可能停在它上面；现在它被跳过，进度换成它前面那一轮（两种模式都适用）
     const a = s.processed_anchor;
     if (a !== null && cleaned.aliases?.has(a) && !turns.some((t) => t.anchor === a)) {
@@ -951,6 +989,7 @@ async function processSession(deps: WorkDeps, s: intake.SessionRow, opts: WorkOp
     return;
   }
   if (!opts.dryRun && s.error_code === "source_unavailable") intake.setSessionError(db, s, null);
+  const { provenance, segmentCuts } = buildSessionProvenance(turns, root);
   const hitsByAnchor = new Map<string, Record<string, number>>();
   turns = turns.map((t) => {
     const r = sanitize(t.text);
@@ -975,8 +1014,10 @@ async function processSession(deps: WorkDeps, s: intake.SessionRow, opts: WorkOp
       throw e;
     }
   }
-  if (deps.topic && s.host !== "opencode" && s.host !== "agy") return processTopicSession(deps, deps.topic, s, turns, stripped, hitsByAnchor, worker, opts, report, holder, backlog);
-  const chunks = chunk(s.host, s.session_id, turns, s.processed_anchor, settled(s, now), intake.sessionCuts(db, s.host, s.session_id));
+  if (deps.topic && s.host !== "opencode" && s.host !== "agy") return processTopicSession(deps, deps.topic, s, turns, stripped, hitsByAnchor, worker, opts, report, holder, backlog, provenance);
+  const cuts = new Set(intake.sessionCuts(db, s.host, s.session_id));
+  for (const anchor of segmentCuts) cuts.add(anchor);
+  const chunks = chunk(s.host, s.session_id, turns, s.processed_anchor, settled(s, now), cuts);
   if (chunks === "anchor_missing") {
     if (!opts.dryRun) intake.setSessionError(db, s, "source_unavailable");
     return;
@@ -1009,7 +1050,7 @@ async function processSession(deps: WorkDeps, s: intake.SessionRow, opts: WorkOp
     for (const t of c.turns) addHits(receipt.sanitizer, hitsByAnchor.get(t.anchor) ?? {});
     let adm: Admission;
     try {
-      adm = await extractWindow(deps, c, row, projectId, receipt, report, worker);
+      adm = await extractWindow(deps, c, row, projectId, receipt, report, worker, provenance);
     } catch (e) {
       const code: WorkError = e instanceof WorkFailure ? e.code : "network";
       // 密钥失效（401/403）和没配密钥一样：重试没用，不计失败次数，否则所有窗口 4 次后都被永久跳过（§12.6.6）
@@ -1086,6 +1127,7 @@ async function processTopicSession(
   report: WorkReport,
   holder: string,
   backlog: Backlog,
+  provenance?: SourceProvenance,
 ): Promise<void> {
   const db = deps.store.workDb;
   const now = deps.now();
@@ -1164,7 +1206,7 @@ async function processTopicSession(
     };
     let adm: Admission & { meta: Map<string, TopicWindowReport["created"][number]> };
     try {
-      adm = await onePassWindow(deps, t, c, row, projectId, receipt, worker, holder, wr);
+      adm = await onePassWindow(deps, t, c, row, projectId, receipt, worker, holder, wr, provenance);
     } catch (e) {
       const code: WorkError = e instanceof WorkFailure ? e.code : "network";
       const config = code === "no_config" || code === "no_key" || authFailed(e);
@@ -1239,6 +1281,7 @@ async function onePassWindow(
   worker: boolean,
   holder: string,
   wr: TopicWindowReport,
+  provenance?: SourceProvenance,
 ): Promise<Admission & { meta: Map<string, TopicWindowReport["created"][number]> }> {
   const meta = new Map<string, TopicWindowReport["created"][number]>();
   if (!hasExtractableSignal(c.turns)) {
@@ -1292,6 +1335,7 @@ async function onePassWindow(
     // 模型说 new，但库里有高相似条目（不论模型看没看过）：不由向量自动合并，标关系未判定交给用户（§9.4.4，与抽取器同规则）
     const hits = deps.store.nearestByVector(vecs[i], projectId, RECHECK_TOP, DUP_CHECK_SIM);
     const unreconciled = hits.length > 0;
+    const topicAttr = provenance?.attributionByAnchor?.get(c.to);
     const body: RememberBody = {
       model: r.model ?? chat.model,
       prompt_version: PROMPT_VERSION,
@@ -1305,6 +1349,8 @@ async function onePassWindow(
         transcript: s.transcript,
         anchor: c.to,
         summary: `话题沉淀（ab work，${c.trigger}）：${it.scenario}`.slice(0, 120),
+        ...(topicAttr ? { req: topicAttr.req, task: topicAttr.task } : {}),
+        ...(provenance?.root ? { root: provenance.root } : {}),
       },
       confirmed: false,
       origin: "extract",

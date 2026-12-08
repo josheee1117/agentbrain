@@ -41,6 +41,8 @@ export interface ExtractWindow {
   context: Turn[];
   /** 被委派的 worker 会话：user 轮是父 agent 的派活提示，不算用户原话（§21 2026-10-14 价值审计 B）。 */
   worker?: boolean;
+  /** 当前派活段的场景（来自派活标记行的 --scene），只在抽取阶段使用，不落盘。 */
+  scenes?: Scene[];
 }
 
 export interface ProjectContext {

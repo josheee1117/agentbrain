@@ -1414,6 +1414,43 @@ for (const scenario of ["codex-main-long", "codex-main-short", "codex-worker-lon
   });
 }
 
+test("recall --hook workerIdentity：Claude 顶层带派活标记和 agy worker scene=\"review\" 都判为 worker", () => {
+  const own = join(dir, "recall-worker-claude-agy");
+  const pref = ab(["remember", "--global", "--confirmed", "--kind", "rule", "--text", "只给主会话的偏好-w", "--summary", "偏好"], alpha, own);
+  assert.equal(pref.code, 0, pref.err);
+  assert.equal(ab(["guidance", pref.out.match(/\[([0-9a-f]{8})\]/)![1]], alpha, own).code, 0);
+
+  const claudeSid = "01a332dc-4d5f-7d62-840d-69f94d09f7e1";
+  const claudeDir = join(fakeHome, ".claude/projects/worker-top");
+  mkdirSync(claudeDir, { recursive: true });
+  const claudePath = join(claudeDir, `${claudeSid}.jsonl`);
+  writeFileSync(claudePath, JSON.stringify({
+    isSidechain: false,
+    type: "user",
+    uuid: "u1",
+    message: { role: "user", content: "开工跑 `ab brief --worker --scene code --req demo/a --task 01-code`\n任务" },
+  }) + "\n");
+  const cr = recall(["recall", "--hook"], alpha, own, JSON.stringify({ prompt: "继续", cwd: alpha, transcript_path: claudePath, session_id: claudeSid, want_session_state: true }));
+  assert.equal(cr.code, 0, cr.err);
+  const cJson = JSON.parse(cr.out);
+  assert.equal(cJson.agentbrain.session.worker, true);
+  assert.doesNotMatch(cJson.hookSpecificOutput.additionalContext, /只给主会话的偏好-w/);
+
+  const agySid = "01a332dc-4d5f-7d62-840d-69f94d09f7e2";
+  const agyLogDir = join(fakeHome, ".gemini/antigravity-cli/brain", agySid, ".system_generated/logs");
+  mkdirSync(agyLogDir, { recursive: true });
+  const agyFull = join(agyLogDir, "transcript_full.jsonl");
+  writeFileSync(agyFull, [
+    { type: "SYSTEM_MESSAGE", step_index: 0, content: '<agentbrain project="alpha" worker scene="review">\n规则\n</agentbrain>' },
+    { type: "USER_INPUT", step_index: 1, content: "<USER_REQUEST>审查</USER_REQUEST>" },
+  ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const ar = recall(["recall", "--hook"], alpha, own, JSON.stringify({ prompt: "审查", cwd: alpha, transcript_path: agyFull, session_id: agySid, want_session_state: true }));
+  assert.equal(ar.code, 0, ar.err);
+  const aJson = JSON.parse(ar.out);
+  assert.equal(aJson.agentbrain.session.worker, true);
+  assert.doesNotMatch(aJson.hookSpecificOutput.additionalContext, /只给主会话的偏好-w/);
+});
+
 test("Pi 扩展接真 ab：会话开始挂待办，提醒注入，/ab 打 ab status", async () => {
   const own = join(dir, "pi-ext-home");
   assert.equal(ab(["remember", "--confirmed", "--kind", "pitfall", "--text", "别在 alpha 扩展里用全局锁", "--summary", "扩展"], alpha, own).code, 0);

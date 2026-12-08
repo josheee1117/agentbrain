@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanTranscript, isAbCommand, isWorkerTranscript, stripInjected, workerIdentity } from "./transcript.ts";
+import { cleanTranscript, isAbCommand, isWorkerTranscript, sliceDispatchSegments, stripInjected, workerIdentity } from "./transcript.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-tr-")));
 const file = (name: string, lines: object[]) => {
@@ -303,4 +303,95 @@ test("截断报错输出不会切出孤立代理字符", () => {
     }
   }
   assert.ok(Buffer.byteLength(JSON.stringify({ text }), "utf8") > 0, "JSON 必须能编码成 utf-8");
+});
+
+test("sliceDispatchSegments：按真实用户消息的派活标记切段，忽略交接摘要、助手与工具输出", () => {
+  const segs = sliceDispatchSegments([
+    { anchor: "u0", role: "user", text: "标记前的普通消息" },
+    { anchor: "a0", role: "assistant", text: "好的，开工跑 `ab brief --worker --scene code --req fake/a --task 00-fake`" },
+    { anchor: "u1", role: "user", text: "开工跑 `ab brief --worker --scene code --req demo/a --task 01-code`\n任务 A" },
+    { anchor: "t1", role: "tool", text: "Error: ab brief --worker --scene review --req fake/b --task 99-tool" },
+    { anchor: "a1", role: "assistant", text: "完成 A" },
+    {
+      anchor: "u2",
+      role: "user",
+      text: "Context handoff (full_thread_summary):\n上一单开工跑 `ab brief --worker --scene code --req demo/a --task 01-code`\n\nUser message:\n开工跑 `ab brief --worker --scene review --req demo/b --task 02-review`\n审查 B",
+    },
+    { anchor: "a2", role: "assistant", text: "审查意见 B" },
+    {
+      anchor: "u3",
+      role: "user",
+      text: "Context handoff (full_thread_summary):\n回顾 `ab brief --worker --scene code --req demo/a --task 01-code`\n\nUser message:\n继续补充 B 的细节",
+    },
+    { anchor: "u4", role: "user", text: "开工跑 `ab brief --worker --req demo/c --task 03-prep`\n无 scene" },
+  ]);
+  assert.deepEqual(
+    segs.map((s) => ({ anchors: s.turns.map((t) => t.anchor), attribution: s.attribution })),
+    [
+      { anchors: ["u0", "a0"], attribution: null },
+      { anchors: ["u1", "t1", "a1"], attribution: { req: "demo/a", task: "01-code", scenes: ["code"] } },
+      { anchors: ["u2", "a2", "u3"], attribution: { req: "demo/b", task: "02-review", scenes: ["review"] } },
+      { anchors: ["u4"], attribution: { req: "demo/c", task: "03-prep", scenes: [] } },
+    ],
+  );
+});
+
+test("Pi 分叉会话：顺 parentSession 链解析出根会话 id；非分叉会话不设 root", () => {
+  const rootFile = file("2026-12-08T01-00-00-000Z_pi-root-001.jsonl", [
+    { type: "session", version: 3, id: "pi-root-001", cwd: "/repo" },
+    { type: "message", id: "u1", parentId: null, message: { role: "user", content: "根会话" } },
+  ]);
+  const midFile = file("2026-12-08T01-05-00-000Z_pi-mid-002.jsonl", [
+    { type: "session", version: 3, id: "pi-mid-002", cwd: "/repo", parentSession: rootFile },
+    { type: "message", id: "u2", parentId: null, message: { role: "user", content: "中间分叉" } },
+  ]);
+  const leafFile = file("2026-12-08T01-10-00-000Z_pi-leaf-003.jsonl", [
+    { type: "session", version: 3, id: "pi-leaf-003", cwd: "/repo", parentSession: midFile },
+    { type: "message", id: "u3", parentId: null, message: { role: "user", content: "叶子分叉" } },
+  ]);
+  const missingParentLeaf = file("2026-12-08T01-15-00-000Z_pi-leaf-004.jsonl", [
+    { type: "session", version: 3, id: "pi-leaf-004", cwd: "/repo", parentSession: join(dir, "2026-12-08T00-50-00-000Z_pi-gone-000.jsonl") },
+    { type: "message", id: "u4", parentId: null, message: { role: "user", content: "父文件已删" } },
+  ]);
+  assert.equal(cleanTranscript("pi", rootFile).root, undefined);
+  assert.equal(cleanTranscript("pi", midFile).root, "pi-root-001");
+  assert.equal(cleanTranscript("pi", leafFile).root, "pi-root-001");
+  assert.equal(cleanTranscript("pi", missingParentLeaf).root, "pi-gone-000");
+});
+
+test("worker 识别：Claude 顶层会话带派活标记、agy 带 worker scene=\"review\" 均判为 worker；交接摘要不误判", () => {
+  const claudeWorker = file("claude-top-worker.jsonl", [
+    { isSidechain: false, type: "user", uuid: "u1", message: { role: "user", content: "开工跑 `ab brief --worker --scene code --req demo/a --task 01-code`\n修 bug" } },
+  ]);
+  const claudeMain = file("claude-top-main.jsonl", [
+    { isSidechain: false, type: "user", uuid: "u1", message: { role: "user", content: "帮我看下这个报错" } },
+  ]);
+  const claudeLongWorker = file("claude-top-long-worker.jsonl", [
+    { isSidechain: false, type: "user", uuid: "u1", message: { role: "user", content: "x".repeat(20_000) + "\n开工跑 `ab brief --worker --req demo/a --task 01-code`" } },
+  ]);
+  const claudeHandoffMain = file("claude-handoff-main.jsonl", [
+    {
+      isSidechain: false,
+      type: "user",
+      uuid: "u1",
+      message: { role: "user", content: "Context handoff (full_thread_summary):\n之前跑了 `ab brief --worker --scene code`\n\nUser message:\n正常主会话提问" },
+    },
+  ]);
+  assert.equal(cleanTranscript("claude", claudeWorker).worker, true);
+  assert.equal(workerIdentity(claudeWorker), true);
+  assert.equal(isWorkerTranscript(claudeWorker), true);
+  assert.equal(cleanTranscript("claude", claudeMain).worker, false);
+  assert.equal(workerIdentity(claudeMain), false);
+  assert.equal(cleanTranscript("claude", claudeLongWorker).worker, true);
+  assert.equal(workerIdentity(claudeLongWorker), true);
+  assert.equal(cleanTranscript("claude", claudeHandoffMain).worker, false);
+  assert.equal(workerIdentity(claudeHandoffMain), false);
+
+  const agyReview = file("agy-worker-scene.jsonl", [
+    { type: "SYSTEM_MESSAGE", step_index: 0, content: '<agentbrain project="agentbrain" worker scene="review">\n规则\n</agentbrain>' },
+    { type: "USER_INPUT", step_index: 1, content: "<USER_REQUEST>审查改动</USER_REQUEST>" },
+  ]);
+  assert.equal(cleanTranscript("agy", agyReview).worker, true);
+  assert.equal(workerIdentity(agyReview), true);
+  assert.equal(isWorkerTranscript(agyReview), true);
 });

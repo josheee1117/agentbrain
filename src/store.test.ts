@@ -748,6 +748,41 @@ test("§8.11 投影：证据带原话和时间；追加来源的证据完整保�
   assert.equal(old.body, null);
 });
 
+test("补充来源投影：extra_sources 保留 evidence 来源的 req、task、root", () => {
+  const rows: EventRow[] = [
+    {
+      seq: 1, id: "e1", ts: "2026-12-08T01:00:00Z", kind: "remember", project_id: "p", session_id: "s-a", ephemeral: 0, target_id: null,
+      body: JSON.stringify({
+        kind: "pitfall", text: "缓存键必须带租户前缀", confirmed: false,
+        source: { host: "pi", session_id: "s-a", transcript: null, anchor: "u1", summary: "A 段", req: "demo/a", task: "01-code", root: "pi-root-a" },
+        evidence: [{ anchor: "u1", role: "tool", quote_sha256: "h1", quote: "Error: tenant prefix missing" }],
+      }),
+    },
+    {
+      seq: 2, id: "e2", ts: "2026-12-08T01:10:00Z", kind: "evidence", project_id: "p", session_id: "s-b", ephemeral: 0, target_id: "e1",
+      body: JSON.stringify({
+        source: { host: "pi", session_id: "s-b", transcript: null, anchor: "u2", summary: "B 段", req: "demo/b", task: "02-review", root: "pi-root-b" },
+        basis: "observed_failure",
+        evidence: [{ anchor: "u2", role: "tool", quote_sha256: "h2", quote: "Error: cross-tenant cache read" }],
+        window_id: "w-b",
+      }),
+    },
+  ];
+  const p = fold(rows).props.get("e1")!;
+  assert.equal(p.source.req, "demo/a");
+  assert.equal(p.source.task, "01-code");
+  assert.equal(p.source.root, "pi-root-a");
+  assert.deepEqual(p.extra_sources, [{
+    host: "pi",
+    session_id: "s-b",
+    basis: "observed_failure",
+    evidence: [{ anchor: "u2", role: "tool", quote_sha256: "h2", quote: "Error: cross-tenant cache read" }],
+    req: "demo/b",
+    task: "02-review",
+    root: "pi-root-b",
+  }]);
+});
+
 test("§8.11 detail 事件：补正文和否掉的方案，不换 id、不改确认状态；已有 body 不覆盖并计数", () => {
   const s = mem();
   try {

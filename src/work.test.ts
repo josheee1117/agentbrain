@@ -2161,3 +2161,121 @@ test("§12.6.6 关系判定和代码核验出错：原因进运行报告，不�
     assert.match(r.problems.join("\n"), /^关系判定 1 条这一批没判（[0-9a-f]{8}）: 模型接口 HTTP 503: upstream overloaded$/m);
   } else assert.fail("夹具没有触发关系判定");
 });
+
+test("派活切窗口：同一 Pi 线程两张单各自落 req/task 并把 scenes 传到抽取层，交接摘要不回切", async () => {
+  const e = env();
+  const piDir = join(e.dir, ".pi/agent/sessions/proj");
+  mkdirSync(piDir, { recursive: true });
+  const piFile = join(piDir, "2026-12-08T01-00-00-000Z_pi-win-1.jsonl");
+  const lines = [
+    { type: "session", version: 3, id: "pi-win-1", cwd: e.repo },
+    { type: "message", id: "u1", parentId: null, message: { role: "user", content: "开工跑 `ab brief --worker --scene code --req demo/a --task 01-code`\n实现 A" } },
+    { type: "message", id: "t1", parentId: "u1", message: { role: "toolResult", toolCallId: "c1", isError: true, content: [{ type: "text", text: "Error: alpha-a 缓存键缺少 tenant 前缀导致串读" }] } },
+    { type: "message", id: "a1", parentId: "t1", message: { role: "assistant", content: [{ type: "text", text: "已修复 alpha-a 缓存键。" }] } },
+    {
+      type: "message",
+      id: "u2",
+      parentId: "a1",
+      message: {
+        role: "user",
+        content: "Context handoff (full_thread_summary):\n上一单开工跑 `ab brief --worker --scene code --req demo/a --task 01-code`\n\nUser message:\n开工跑 `ab brief --worker --scene review --req demo/b --task 02-review`\n审查 B",
+      },
+    },
+    { type: "message", id: "t2", parentId: "u2", message: { role: "toolResult", toolCallId: "c2", isError: true, content: [{ type: "text", text: "Error: beta-b 事务回滚后仍发送了异步通知" }] } },
+    { type: "message", id: "a2", parentId: "t2", message: { role: "assistant", content: [{ type: "text", text: "已记录审查坑 beta-b。" }] } },
+  ];
+  writeFileSync(piFile, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const oldTime = new Date(Date.now() - 2 * 3_600_000);
+  utimesSync(piFile, oldTime, oldTime);
+  intake.upsertSession(e.store.workDb, { host: "pi", session_id: "pi-win-1", transcript: piFile, cwd: e.repo, ended: true, ephemeral: false, via: "hook" }, () => "alpha", new Date());
+  const dbgDir = join(e.dir, "dbg-dispatch");
+  let call = 0;
+  const chat = fakeChat(() => {
+    call++;
+    if (call === 1) {
+      return json({
+        candidates: [{
+          kind: "pitfall",
+          text: "alpha-a 缓存键必须带 tenant 前缀否则会串读",
+          why: "工具报错证实缺前缀会串读",
+          basis: "observed_failure",
+          evidence: [{ anchor: "#2", role: "tool", quote: "Error: alpha-a 缓存键缺少 tenant 前缀导致串读" }],
+          relation: { type: "new", target: null },
+        }],
+      });
+    }
+    return json({
+      candidates: [{
+        kind: "pitfall",
+        text: "beta-b 事务回滚后不能再发异步通知",
+        why: "工具报错证实回滚后发通知出错",
+        basis: "observed_failure",
+        evidence: [{ anchor: "#2", role: "tool", quote: "Error: beta-b 事务回滚后仍发送了异步通知" }],
+        relation: { type: "new", target: null },
+      }],
+    });
+  });
+  const r = await runWork(e.deps(chat, { debugDir: dbgDir }), { sweep: false, dryRun: false });
+  assert.equal(r.windows.done, 2, "两张派活单切成两个独立抽取窗口");
+  const all = props(e.store);
+  assert.equal(all.length, 2);
+  const propA = all.find((p) => p.text.includes("alpha-a"))!;
+  const propB = all.find((p) => p.text.includes("beta-b"))!;
+  assert.equal(propA.source.req, "demo/a");
+  assert.equal(propA.source.task, "01-code");
+  assert.equal(propB.source.req, "demo/b");
+  assert.equal(propB.source.task, "02-review");
+  const debugs = readdirSync(dbgDir).map((f) => JSON.parse(readFileSync(join(dbgDir, f), "utf8")));
+  const scenesSet = debugs.map((d) => d.scenes).sort();
+  assert.deepEqual(scenesSet, [["code"], ["review"]], "两段各自传下去的 scenes 分别是 code 和 review");
+});
+
+test("Pi 分叉会话与补充来源：抽取落 root 且 duplicate 追加的 evidence 投影出 B 段 req/task/root", async () => {
+  const e = env();
+  const piDir = join(e.dir, ".pi/agent/sessions/proj");
+  mkdirSync(piDir, { recursive: true });
+  const rootFile = join(piDir, "2026-12-08T01-00-00-000Z_pi-root-99.jsonl");
+  const childFile = join(piDir, "2026-12-08T01-05-00-000Z_pi-child-99.jsonl");
+  writeFileSync(rootFile, [
+    { type: "session", version: 3, id: "pi-root-99", cwd: e.repo },
+    { type: "message", id: "r1", parentId: null, message: { role: "user", content: "根会话" } },
+  ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+  writeFileSync(childFile, [
+    { type: "session", version: 3, id: "pi-child-99", cwd: e.repo, parentSession: rootFile },
+    { type: "message", id: "u1", parentId: null, message: { role: "user", content: "开工跑 `ab brief --worker --scene review --req demo/b --task 02-review`\n复查缓存键" } },
+    { type: "message", id: "t1", parentId: "u1", message: { role: "toolResult", toolCallId: "c1", isError: true, content: [{ type: "text", text: "Error: alpha 缓存键缺 tenant 前缀导致串读" }] } },
+    { type: "message", id: "a1", parentId: "t1", message: { role: "assistant", content: [{ type: "text", text: "复查确认缺前缀。" }] } },
+  ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const oldTime = new Date(Date.now() - 2 * 3_600_000);
+  utimesSync(childFile, oldTime, oldTime);
+  const existingId = e.store.remember(e.pid, "pi-a", false, {
+    kind: "pitfall",
+    text: "alpha 缓存键必须带 tenant 前缀",
+    confirmed: false,
+    origin: "extract",
+    basis: "observed_failure",
+    source: { host: "pi", session_id: "pi-a", transcript: null, anchor: "t0", summary: "A 段", req: "demo/a", task: "01-code" },
+    evidence: [{ anchor: "t0", role: "tool", quote_sha256: sha256("Error: tenant prefix missing") }],
+  });
+  await e.store.syncVectors(fakeEmbed, "fake-embed");
+  intake.upsertSession(e.store.workDb, { host: "pi", session_id: "pi-child-99", transcript: childFile, cwd: e.repo, ended: true, ephemeral: false, via: "hook" }, () => "alpha", new Date());
+  const chat = fakeChat(() => json({
+    candidates: [{
+      kind: "pitfall",
+      text: "alpha 缓存键必须带 tenant 前缀",
+      why: "复查工具报错证实缺 tenant 前缀",
+      basis: "observed_failure",
+      evidence: [{ anchor: "#2", role: "tool", quote: "Error: alpha 缓存键缺 tenant 前缀导致串读" }],
+      relation: { type: "duplicate", target: "m1" },
+    }],
+  }));
+  const r = await runWork(e.deps(chat), { sweep: false, dryRun: false });
+  assert.equal(r.receipt.attached, 1);
+  const p = e.store.project().props.get(existingId)!;
+  assert.equal(p.source.req, "demo/a");
+  assert.equal(p.source.task, "01-code");
+  assert.equal(p.extra_sources.length, 1);
+  assert.equal(p.extra_sources[0].req, "demo/b");
+  assert.equal(p.extra_sources[0].task, "02-review");
+  assert.equal(p.extra_sources[0].root, "pi-root-99");
+});

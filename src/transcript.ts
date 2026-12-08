@@ -4,10 +4,10 @@
  * 只读文件，不脱敏（脱敏在调用方，送模型前与写 L1 前各一次）。
  */
 import { CODEX_INJECTED, linesOf } from "./source.ts";
-import type { Host } from "./l2.ts";
+import { SCENES, type Host, type Scene } from "./l2.ts";
 import { opencodeParts } from "./opencode.ts";
 import { ASSISTANT_CITATIONS, ASSISTANT_QUOTE_MARK, citationComments } from "./extract.ts";
-import { readTranscript, readTranscriptTail } from "./transcript-file.ts";
+import { allowedTranscript, readTranscript, readTranscriptTail } from "./transcript-file.ts";
 
 export type TurnRole = "user" | "assistant" | "tool";
 
@@ -39,6 +39,8 @@ export interface Cleaned {
    * 不能当用户原话证据（§21 2026-10-14 价值审计 B）。
    */
   worker: boolean;
+  /** Pi 分叉会话沿 parentSession 链解析出的根会话 id；非分叉会话缺省。 */
+  root?: string;
   /**
    * 被跳过、但旧版可能已经存成处理进度的锚点 → 它前面最近一个保留下来的轮次（没有为 null）。
    * 目前只有 Claude 压缩摘要（isCompactSummary）：旧版会把它当一轮，处理进度可能正好停在它上面。
@@ -51,6 +53,36 @@ const WORKER_PROMPT_MARK = /\bab brief(?:[ \t]+\S+)*?[ \t]+--worker\b/;
 const T3_WORKER_PREFIX = /^\s*\[T3 Code: (?:the agent in T3 thread "[^"\n]+" sent this message, not the user\.|this message came through T3 Code's tools, not from the user typing in this chat\.)\]/;
 /** pi 会话名：pi-worker、pi-worker: xxx、worker。 */
 const PI_WORKER_NAME = /^(?:pi-)?worker\b/i;
+const HANDOFF_PREFIX = "Context handoff (full_thread_summary):";
+const HANDOFF_BOUNDARY = "\n\nUser message:\n";
+const REQ_VALUE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const TASK_VALUE = /^[A-Za-z0-9._-]+$/;
+const BRIEF_CMD = /\bab[ \t]+brief\b([^\n`'"()（）;；|&。，、]*)/g;
+
+export interface DispatchAttribution {
+  req: string;
+  task: string;
+  scenes: Scene[];
+}
+
+export interface DispatchSegment {
+  turns: Turn[];
+  attribution: DispatchAttribution | null;
+}
+
+function stripHandoffSummary(text: string, truncated = false): string | null {
+  if (!text.startsWith(HANDOFF_PREFIX)) return text;
+  const at = text.lastIndexOf(HANDOFF_BOUNDARY);
+  if (at < 0) return truncated ? null : "";
+  return text.slice(at + HANDOFF_BOUNDARY.length).trimStart();
+}
+
+function stripLeadingSkill(text: string, truncated = false): string | null {
+  if (!/^<skill\b/.test(text)) return text;
+  const end = text.indexOf("</skill>");
+  if (end < 0) return truncated ? null : text;
+  return text.slice(end + "</skill>".length).trimStart();
+}
 
 function textOf(content: unknown): string {
   if (typeof content === "string") return content;
@@ -58,7 +90,7 @@ function textOf(content: unknown): string {
   return content.map((c: any) => (typeof c === "string" ? c : typeof c?.text === "string" ? c.text : "")).join("\n");
 }
 
-/** 只剥输入开头的请求框与 skill，读头未到任务起点时保留待定。 */
+/** 只剥输入开头的请求框、skill 与交接摘要，读头未到任务起点时保留待定。 */
 function workerPromptStart(text: string, truncated = false): string | null {
   let prompt = text;
   if (prompt.startsWith("<USER_REQUEST>")) {
@@ -72,17 +104,92 @@ function workerPromptStart(text: string, truncated = false): string | null {
   } else if (prompt.startsWith("<user_request>")) {
     prompt = prompt.slice("<user_request>".length).trimStart();
   }
-  if (/^<skill\b/.test(prompt)) {
-    const end = prompt.indexOf("</skill>");
-    if (end < 0) return truncated ? null : prompt;
-    return prompt.slice(end + "</skill>".length).trimStart();
-  }
-  return prompt;
+  const afterSkill = stripLeadingSkill(prompt, truncated);
+  if (afterSkill === null) return null;
+  const afterHandoff = stripHandoffSummary(afterSkill, truncated);
+  if (afterHandoff === null) return null;
+  return stripLeadingSkill(afterHandoff, truncated);
 }
 
 export function isWorkerPrompt(content: string, truncated = false): boolean {
   const text = workerPromptStart(content, truncated);
   return text !== null && (WORKER_PROMPT_MARK.test(text) || T3_WORKER_PREFIX.test(text));
+}
+
+function parseDispatchCmd(argsText: string): DispatchAttribution | null {
+  const tokens = argsText.trim().split(/\s+/).filter(Boolean);
+  let hasWorker = false;
+  let req: string | null = null;
+  let task: string | null = null;
+  let scenes: Scene[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok === "--worker") {
+      hasWorker = true;
+      continue;
+    }
+    const readVal = (flag: string): string | null => {
+      if (tok === flag && i + 1 < tokens.length) return tokens[++i];
+      if (tok.startsWith(`${flag}=`)) return tok.slice(flag.length + 1);
+      return null;
+    };
+    const r = readVal("--req");
+    if (r !== null) { req = r; continue; }
+    const t = readVal("--task");
+    if (t !== null) { task = t; continue; }
+    const s = readVal("--scene");
+    if (s !== null) {
+      const parts = s.split(",").map((p) => p.trim()).filter(Boolean);
+      if (!parts.length || parts.some((p) => !(SCENES as readonly string[]).includes(p))) return null;
+      scenes = [...new Set(parts)] as Scene[];
+    }
+  }
+  if (!hasWorker || !req || !task) return null;
+  if (!REQ_VALUE.test(req) || req.split("/").some((p) => p === "." || p === "..")) return null;
+  if (!TASK_VALUE.test(task) || task === "." || task === "..") return null;
+  return { req, task, scenes };
+}
+
+/** 从真实用户消息里提取派活标记行（忽略交接摘要和引用行）。 */
+function parseDispatchMark(text: string): DispatchAttribution | null {
+  const start = workerPromptStart(text, false);
+  if (!start) return null;
+  for (const line of start.split("\n")) {
+    if (/^\s*>/.test(line)) continue;
+    for (const m of line.matchAll(BRIEF_CMD)) {
+      const parsed = parseDispatchCmd(m[1]);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+/** 按真实用户消息里的派活标记把会话切成多段，首个标记前不带归属。 */
+export function sliceDispatchSegments(turns: Turn[]): DispatchSegment[] {
+  const segments: DispatchSegment[] = [];
+  let cur: DispatchSegment | null = null;
+  for (const t of turns) {
+    if (t.role === "user") {
+      const attr = parseDispatchMark(t.text);
+      if (attr) {
+        cur = { turns: [t], attribution: attr };
+        segments.push(cur);
+        continue;
+      }
+    }
+    if (!cur) {
+      cur = { turns: [], attribution: null };
+      segments.push(cur);
+    }
+    cur.turns.push(t);
+  }
+  return segments;
+}
+
+function truncatedPromptIdentity(line: string): true | null {
+  const start = /"(?:content|text)"\s*:\s*"/.exec(line);
+  const content = start ? line.slice(start.index + start[0].length).replace(/\\"/g, '"').replace(/\\n/g, "\n") : "";
+  return isWorkerPrompt(content, true) ? true : null;
 }
 
 /** Pi 与 agy 共用首轮判断，身份识别先于正文去噪。 */
@@ -96,9 +203,7 @@ function piAgyIdentity(lines: any[]): boolean | null {
     if (typeof e === "string") {
       // 读头可能截在首条输入的 JSON 字符串里，只检查这一条，不扫系统提示或后续正文。
       if (!/"type"\s*:\s*"USER_INPUT"/.test(e) && !(/"type"\s*:\s*"message"/.test(e) && /"role"\s*:\s*"user"/.test(e))) continue;
-      const start = /"(?:content|text)"\s*:\s*"/.exec(e);
-      const content = start ? e.slice(start.index + start[0].length).replace(/\\"/g, '"').replace(/\\n/g, "\n") : "";
-      return isWorkerPrompt(content, true) ? true : null;
+      return truncatedPromptIdentity(e);
     }
     const content = e?.type === "USER_INPUT" ? textOf(e.content)
       : e?.type === "message" && e.message?.role === "user" ? textOf(e.message.content) : null;
@@ -109,6 +214,72 @@ function piAgyIdentity(lines: any[]): boolean | null {
 
 export function isPiWorker(lines: any[]): boolean {
   return piAgyIdentity(lines) === true;
+}
+
+/** Claude 顶层会话与子代理共用首轮判断，与 recall --hook 保持同一判据。 */
+function claudeIdentity(lines: any[]): boolean | null {
+  if (lines.some((e) => e?.isSidechain === true)) return true;
+  for (const e of lines) {
+    if (typeof e === "string") {
+      if (!/"type"\s*:\s*"user"/.test(e)) continue;
+      if (/"isSidechain"\s*:\s*true/.test(e)) return true;
+      if (/"isMeta"\s*:\s*true|"isCompactSummary"\s*:\s*true/.test(e)) continue;
+      return truncatedPromptIdentity(e);
+    }
+    if (e?.type !== "user" || e.isMeta || e.isCompactSummary || e.message?.role !== "user") continue;
+    const content = textOf(e.message.content).replace(LOCAL_COMMAND_OUTPUT, "");
+    if (/^\s*<command-(?:name|message)>/.test(content) || !content.trim()) continue;
+    return isWorkerPrompt(content);
+  }
+  return null;
+}
+
+const PI_ROOT_MAX_HOPS = 20;
+const PI_HEADER_READ_BYTES = 4096;
+
+function piIdFromRef(ref: string): string | null {
+  const m = /_([^_/]+)\.jsonl$/.exec(ref);
+  if (m) return m[1];
+  if (!ref.includes("/") && !ref.endsWith(".jsonl") && ref.trim()) return ref.trim();
+  return null;
+}
+
+function readPiSessionHeader(path: string): { id?: string; parentSession?: string } | null {
+  try {
+    const firstLine = readTranscript(path, PI_HEADER_READ_BYTES).split("\n")[0];
+    const parsed = firstLine ? JSON.parse(firstLine) as { type?: unknown; id?: unknown; parentSession?: unknown } : null;
+    if (parsed?.type !== "session") return null;
+    return {
+      ...(typeof parsed.id === "string" && parsed.id.trim() ? { id: parsed.id.trim() } : {}),
+      ...(typeof parsed.parentSession === "string" && parsed.parentSession.trim() ? { parentSession: parsed.parentSession.trim() } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 顺 Pi 分叉会话的 parentSession 链往上解析根会话 id；非分叉会话返回 undefined。 */
+function piRootSession(lines: any[], file: string): string | undefined {
+  const header = lines.find((e) => e?.type === "session");
+  if (!header || typeof header.parentSession !== "string" || !header.parentSession.trim()) return undefined;
+  const selfId = typeof header.id === "string" && header.id.trim() ? header.id.trim() : piIdFromRef(file);
+  const confined = allowedTranscript("pi", file) !== null;
+  const seen = new Set<string>([file]);
+  let cur = header.parentSession.trim();
+  let lastId: string | undefined;
+  for (let hop = 0; hop < PI_ROOT_MAX_HOPS && cur && !seen.has(cur); hop++) {
+    seen.add(cur);
+    const readable = cur.endsWith(".jsonl") ? (confined ? allowedTranscript("pi", cur) : cur) : null;
+    const parsed = readable ? readPiSessionHeader(readable) : null;
+    if (!parsed) {
+      lastId = piIdFromRef(cur) ?? lastId;
+      break;
+    }
+    lastId = parsed.id ?? piIdFromRef(cur) ?? lastId;
+    if (!parsed.parentSession) break;
+    cur = parsed.parentSession;
+  }
+  return lastId && lastId !== selfId ? lastId : undefined;
 }
 
 /** Codex：session_meta 的 source 是子 agent 或 exec，或 originator 是 Claude Code / codex_exec。 */
@@ -340,8 +511,8 @@ function readPi(lines: any[], b: Builder): void {
 // 贪婪取末个闭标签，尾部只允许宿主块；正文中的同名字面标签不截断请求。
 const AGY_USER_REQUEST = /^\s*<USER_REQUEST>([\s\S]*)<\/USER_REQUEST>\s*(?:<([A-Z][A-Z_]*)>[\s\S]*?<\/\2>\s*)*$/;
 const AGY_HOST_BLOCK = /<([A-Z][A-Z_]*)>[\s\S]*?<\/\1>/g;
-/** 插件在 pm 队列任务里跑 `ab brief --worker`，注入的头带 worker（§7.7）。 */
-const AGY_WORKER_BRIEF = /<agentbrain project="[^"]*" worker>/;
+/** 插件在 pm 队列任务里跑 `ab brief --worker`，注入的头带 worker（§7.7），可带 scene 属性。 */
+const AGY_WORKER_BRIEF = /<agentbrain project="[^"]*" worker\b/;
 
 function agyUserText(content: unknown): string {
   let text = typeof content === "string" ? content : "";
@@ -352,11 +523,7 @@ function agyUserText(content: unknown): string {
     const request = end < 0 ? null : /<user_request>([\s\S]*)<\/user_request>\s*<runtime_info>/.exec(text.slice(end + "</t3_code_instructions>".length));
     text = request ? request[1].trim() : "";
   }
-  if (text.startsWith("Context handoff (full_thread_summary):")) {
-    const boundary = "\n\nUser message:\n";
-    const at = text.lastIndexOf(boundary);
-    text = at < 0 ? "" : text.slice(at + boundary.length).trim();
-  }
+  text = (stripHandoffSummary(text, false) ?? "").trim();
   // 只认宿主完成头。Background task completed. 来自 T3 ProviderContinuationService。
   if (/^Delegated task node:delegated-task:\S+(?:[ \t]+\([^\n]*\))?[ \t]+in child thread \S+/.test(text) || /^Background task completed\.(?:\s|$)/.test(text)) return "";
   return text;
@@ -429,7 +596,7 @@ export function cleanTranscript(host: Host, file: string): Cleaned {
         b.push(p.id, "tool", [b.output(p.id, out, state.status === "error")], p.ts);
       }
     }
-    const worker = !!session.parent_id || WORKER_PROMPT_MARK.test(b.turns.find((t) => t.role === "user")?.text ?? "");
+    const worker = !!session.parent_id || isWorkerPrompt(b.turns.find((t) => t.role === "user")?.text ?? "");
     return { turns: b.turns, stripped: b.stripped, cwd: session.directory, subagent: !!session.parent_id, worker };
   }
   const lines = linesOf(file) as any[];
@@ -447,10 +614,19 @@ export function cleanTranscript(host: Host, file: string): Cleaned {
     if (cwd) break;
   }
   const worker =
-    host === "claude" ? lines.some((e) => e?.isSidechain === true)
+    host === "claude" ? claudeIdentity(lines) === true
     : host === "codex" ? isCodexWorkerMeta(lines.find((e) => e?.type === "session_meta")?.payload)
     : isPiWorker(lines);
-  return { turns: b.turns, stripped: b.stripped, cwd, subagent: host === "codex" && isCodexSubagent(lines), worker, ...(b.aliases.size ? { aliases: b.aliases } : {}) };
+  const root = host === "pi" ? piRootSession(lines, file) : undefined;
+  return {
+    turns: b.turns,
+    stripped: b.stripped,
+    cwd,
+    subagent: host === "codex" && isCodexSubagent(lines),
+    worker,
+    ...(root ? { root } : {}),
+    ...(b.aliases.size ? { aliases: b.aliases } : {}),
+  };
 }
 
 /** true 表示宿主信号或首轮阳性标记；false 表示完整首轮无标记；null 表示首轮不完整且无阳性标记。 */
@@ -587,25 +763,27 @@ function readWorkerIdentity(file: string | null | undefined, maxBytes: number): 
   if (/^\{"(?:timestamp|type)"[^\n]*"session_meta"/.test(raw)) {
     return /"originator"\s*:\s*"(?:Claude Code|codex_exec)"/.test(raw) || /"source"\s*:\s*(?:"exec"|\{\s*"subagent")/.test(raw);
   }
-  // Claude 的身份字段在 message 正文之前，不必为超长首轮扩读。
-  const claudeUser = head.find((e) => typeof e === "string" && /"type"\s*:\s*"user"/.test(e));
-  if (claudeUser) return /"isSidechain"\s*:\s*true/.test(claudeUser);
-  const identity = piAgyIdentity(head);
-  if (identity !== null) return identity;
+  const expandWith = (detect: (entries: any[]) => boolean | null): boolean | null => {
+    const id = detect(head);
+    if (id !== null) return id;
+    try {
+      return detect(parseHead(readTranscript(file, TRANSCRIPT_HEAD_MAX_BYTES)));
+    } catch {
+      return null;
+    }
+  };
+  // Claude 顶层会话同样需要按首轮用户消息跑 isWorkerPrompt，超长首轮扩读到同一上限。
+  const isClaude = head.some((e) =>
+    (typeof e === "string" && /"type"\s*:\s*"(?:user|assistant|system|queue-operation|derived-from)"/.test(e)) ||
+    (typeof e === "object" && e !== null && (e.type === "user" || e.type === "assistant" || e.type === "queue-operation" || e.type === "derived-from" || "isSidechain" in e)),
+  );
+  if (isClaude) return expandWith(claudeIdentity);
   const piAgy = head.some((e) => {
     const type = typeof e === "string" ? /"type"\s*:\s*"([^"]+)"/.exec(e)?.[1] : e?.type;
     return /^(?:session|session_info|message|USER_INPUT|SYSTEM_MESSAGE|PLANNER_RESPONSE|GENERIC)$/.test(type);
   });
-  if (piAgy) {
-    // 两宿主的系统提示都可能把首条输入推到 16KB 之后，读头共用同一个上限。
-    try {
-      return piAgyIdentity(parseHead(readTranscript(file, TRANSCRIPT_HEAD_MAX_BYTES)));
-    } catch {
-      return null;
-    }
-  }
+  if (piAgy) return expandWith(piAgyIdentity);
   return head.some((e) =>
-    (e?.type === "user" && !e.isMeta && !e.isCompactSummary && e.message?.role === "user") ||
-    (e?.type === "response_item" && e.payload?.type === "message" && e.payload?.role === "user"),
+    e?.type === "response_item" && e.payload?.type === "message" && e.payload?.role === "user",
   ) ? false : null;
 }
