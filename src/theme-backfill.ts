@@ -12,7 +12,7 @@ import { failureDetail, parseJsonLoose } from "./llm.ts";
 import { FailureGate } from "./backfill-guard.ts";
 import { resolveConcurrency, runOrdered } from "./ordered-pool.ts";
 import { newRunId, runFile, saveRunReport } from "./runs.ts";
-import { ISOLATED_MODEL, ISOLATED_VERDICT, THEME_BATCH, buildThemeItem, buildThemeMessages, obviouslyIsolated, parseThemes, planThemeAppends, relateIsolated, themeTodo, themeVectors, themeViewChanged, type ThemeItem } from "./themes.ts";
+import { ISOLATED_MODEL, ISOLATED_VERDICT, THEME_BATCH, buildThemeItem, buildThemeMessages, obviouslyIsolated, parseThemes, planThemeAppends, relateWontCome, takeThemeBatch, themeTodo, themeVectors, themeViewChanged, type ThemeItem } from "./themes.ts";
 import { resolveProjectId } from "./relate-backfill.ts";
 import { LEASE_LOST_TEXT, LeaseLostError, holdsLease, syncVectorsToEnd, type WorkDeps } from "./work.ts";
 
@@ -162,7 +162,8 @@ function summarize(store: WorkDeps["store"], report: ThemeBackfillReport, create
 /** 算待判和这次要处理的主语数；不调模型、不写库。 */
 function planThemes(store: WorkDeps["store"], opts: ThemeBackfillOptions, projectId: string | undefined): ThemeBackfillReport {
   const memo = new Map<string, boolean>();
-  const todo = themeTodo(store.project(), projectId, (p) => relateIsolated(store, p, memo));
+  const proj = store.project();
+  const todo = themeTodo(proj, projectId, (p) => relateWontCome(store, proj, p, memo));
   const report = emptyThemeBackfillReport();
   report.pending = todo.length;
   report.selected = opts.limit === undefined ? todo.length : Math.min(todo.length, opts.limit);
@@ -189,14 +190,14 @@ async function judgeAllThemeBatches(deps: WorkDeps, chat: BackfillChat, holder: 
   const judged = new Set<string>();
   const attempted = new Set<string>();
   const gate = new FailureGate(report.concurrency);
-  // 关系判定永远不会来的孤立条目也在这里判（含关系判定上线前的存量）；一次回填共用一份判定缓存
+  // 关系判定不会来的条目（孤立，或近邻都是后来者且已判过）也在这里判，含关系判定上线前的存量；一次回填共用一份判定缓存
   const memo = new Map<string, boolean>();
-  const isolated = (p: Proposition) => relateIsolated(store, p, memo);
+  const isolated = (p: Proposition) => relateWontCome(store, store.project(), p, memo);
   const next = () => {
     if (gate.stopped) return null; // 整体故障：不再发新批，没发的留在待判
     const proj = store.project();
     const room = Math.min(THEME_BATCH, report.selected - attempted.size);
-    const batch = themeTodo(proj, projectId, isolated).filter((p) => !attempted.has(p.id)).slice(0, room);
+    const batch = takeThemeBatch(themeTodo(proj, projectId, isolated).filter((p) => !attempted.has(p.id)), room);
     if (!batch.length) return null;
     batch.forEach((p) => attempted.add(p.id));
     const tv = themeVectors(store, proj);

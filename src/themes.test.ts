@@ -17,7 +17,7 @@ import { relateInput, type MemberBody, type PropKind, type RememberBody } from "
 import * as intake from "./intake.ts";
 import { runRelateBackfill } from "./relate-backfill.ts";
 import { revertRun } from "./runs.ts";
-import { buildThemeItem, relateIsolated, themeTodo, THEME_BATCH } from "./themes.ts";
+import { buildThemeItem, relateWontCome, themeTodo, THEME_BATCH } from "./themes.ts";
 import { formatThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
 import { ENV, FIX, MAIL, modelReply, matterVector, type ThemeQuestion } from "./theme-fixtures.ts";
 import { RELATE_WATERMARK_KEY, ensureRelateWatermark, runWork, runWorkDrain, type WorkDeps } from "./work.ts";
@@ -321,7 +321,7 @@ test("相同主题不重复新建：同一批里两条都要求新开同一主�
     ? { themes: [candidates[0].ref], new_themes: [], reason: "测试" }
     : { themes: [], new_themes: [{ title: "同一件事", with: neighbors.map((x) => x.ref) }], reason: "测试" }) });
   await runWorkDrain(e.deps(chat), DRAIN);
-  assert.equal(chat.themeCalls, 2, "第二条的旧答案作废，下一批重判");
+  assert.equal(chat.themeCalls, 3, "第二条的旧答案作废，下一批重判；甲没当过关系主语，最后自己判一次（并进已开的主题）");
   const themes = [...e.store.project().themes.values()];
   assert.equal(themes.length, 1, "只有一个主题");
   assert.deepEqual(themes[0].members, [x, y, z].sort());
@@ -357,7 +357,7 @@ test("孤立条目：模型说没有同一件事的邻居，写一条空主题�
   await runWorkDrain(e.deps(chat), DRAIN);
   assert.equal(e.store.project().themes.size, 0);
   const rows = e.store.workDb.prepare("SELECT target_id, body FROM events WHERE kind='member'").all() as { target_id: string; body: string }[];
-  assert.deepEqual(rows.map((r) => [r.target_id, JSON.parse(r.body).theme, JSON.parse(r.body).op]), [[b, "", "leave"]]);
+  assert.deepEqual(rows.map((r) => [r.target_id, JSON.parse(r.body).theme, JSON.parse(r.body).op]), [[b, "", "leave"], [a, "", "leave"]], "乙判过关系先判；甲被乙判过、自己不会当关系主语，随后也判");
   const calls = chat.themeCalls;
   await runWorkDrain(e.deps(chat), DRAIN);
   assert.equal(chat.themeCalls, calls);
@@ -449,8 +449,8 @@ test("themes --backfill --dry-run：报全库待判数与预计调用，不调�
   const { e, chat } = await relatedFive();
   const before = [e.count("member"), chat.themeCalls];
   const r = await runThemeBackfill(e.deps(chat), { dryRun: true, home: homeOf(e) });
-  assert.equal(r.pending, themeTodo(e.store.project()).length);
-  assert.ok(r.pending >= 3);
+  assert.equal(themeTodo(e.store.project()).length, 4, "判过关系的 4 条");
+  assert.equal(r.pending, 5, "加上最早那条：被后来者判过关系、自己不会当关系主语");
   assert.deepEqual([r.selected, r.batches, r.calls], [r.pending, Math.ceil(r.pending / THEME_BATCH), Math.ceil(r.pending / THEME_BATCH)]);
   assert.deepEqual([e.count("member"), chat.themeCalls], before);
   assert.equal(r.run, null);
@@ -511,7 +511,7 @@ test("themes --backfill：有后台租约时报忙；模型失败记 errors、�
   let released = 0;
   const bad = fakeChat(e.clock, { failTheme: true });
   const r = await runThemeBackfill(e.deps(bad, { afterRelease: () => { released++; } }), { dryRun: false, home: homeOf(e) });
-  assert.equal(r.errors, 1);
+  assert.deepEqual([r.calls, r.errors], [2, 2], "两批（判过关系的 4 条、最早那条）都失败");
   assert.equal(e.count("member"), 0);
   assert.equal(existsSync(join(homeOf(e), "runs")), false, "一条都没写就不留报告");
   assert.equal(released, 1);
@@ -523,7 +523,7 @@ test("themes --backfill --project：只判该项目的条目；库里没有的�
   const { e, chat } = await relatedFive();
   await assert.rejects(runThemeBackfill(e.deps(chat), { project: "nope", dryRun: true, home: homeOf(e) }), /库里没有项目 nope/);
   const r = await runThemeBackfill(e.deps(chat), { project: "alpha", dryRun: true, home: homeOf(e) });
-  assert.equal(r.pending, themeTodo(e.store.project()).length);
+  assert.equal(r.pending, 5);
   e.store.close();
 });
 
@@ -653,12 +653,12 @@ test("存量不被后台抢走：M2 式回填判出的条目，后台排空不�
 
 test("存量之外的新条目照常由后台判：存量条目不动，新条目自己的判定不带运行 id", async () => {
   const { e, chat } = await relatedFive();
-  e.put("无关的甲");
-  const fresh = e.put("无关的乙"); // 两条互为近邻，后到的这条由后台判关系，再判主题
+  const early = e.put("无关的甲");
+  const fresh = e.put("无关的乙"); // 两条互为近邻，后到的这条由后台判关系，再判主题；甲被后台判过、自己不当关系主语，也由后台判主题
   await runWorkDrain(e.deps(chat), DRAIN);
   const rows = e.store.workDb.prepare("SELECT target_id, body FROM events WHERE kind='member'").all() as { target_id: string; body: string }[];
-  assert.deepEqual(rows.map((r) => r.target_id), [fresh], "只有新条目自己写了判定，存量没动");
-  assert.equal(JSON.parse(rows[0].body).run, undefined);
+  assert.deepEqual(rows.map((r) => r.target_id), [fresh, early], "只有两条新条目自己写了判定，存量没动");
+  assert.ok(rows.every((r) => JSON.parse(r.body).run === undefined));
   e.store.close();
 });
 
@@ -770,7 +770,7 @@ test("回填被接管租约：模型返回后旧进程一条 member 都不写，
   const { e } = await relatedFive();
   let other: string | null = null;
   const chat = fakeChat(e.clock, { themeStepMs: 11 * MIN, onTheme: { 1: () => { other = intake.acquireLease(e.store.workDb, new Date(e.clock.t)); } } });
-  const r = await runThemeBackfill(e.deps(chat), { dryRun: false, home: homeOf(e) });
+  const r = await runThemeBackfill(e.deps(chat), { dryRun: false, home: homeOf(e), concurrency: 1 }); // 串行：第一批就失租，看下一批还发不发
   assert.ok(other, "另一持有者接管了租约");
   assert.equal(chat.themeCalls, 1, "失租后不再发下一批");
   assert.equal(e.count("member"), 0);
@@ -855,7 +855,10 @@ test("回复缺字段：回填和后台都整题保留待判，不写孤立记�
   const many = env();
   const [a, b] = [many.put("甲"), many.put("乙")];
   many.judge(b, a);
-  const chat = fakeChat(many.clock, { themeReply: ({ neighbors }) => ({ themes: [], new_themes: ["一", "二", "三", "四"].map((title) => ({ title, with: [neighbors[0].ref] })), reason: "四件事" }) });
+  // 乙先判、开 4 个主题带上甲；甲随后自己判时 4 个主题都是候选，全归进去
+  const chat = fakeChat(many.clock, { themeReply: ({ candidates, neighbors }) => (candidates.length
+    ? { themes: candidates.map((c) => c.ref), new_themes: [], reason: "四件事" }
+    : { themes: [], new_themes: ["一", "二", "三", "四"].map((title) => ({ title, with: [neighbors[0].ref] })), reason: "四件事" }) });
   await runWorkDrain(many.deps(chat), DRAIN);
   assert.equal(many.store.project().themes.size, 4, "第 4 个新主题不再被整题拒收");
   many.store.close();
@@ -865,7 +868,7 @@ test("回填报告：首批请求就抛错也如实计调用，没写事件就�
   const { e } = await relatedFive();
   const bad = fakeChat(e.clock, { failTheme: true });
   const r = await runThemeBackfill(e.deps(bad), { dryRun: false, home: homeOf(e) });
-  assert.deepEqual([r.calls, r.tokens, r.errors, r.file], [1, 0, 1, null]);
+  assert.deepEqual([r.calls, r.tokens, r.errors, r.file], [2, 0, 2, null], "两批都发出、都失败");
   assert.equal(existsSync(join(homeOf(e), "runs")), false);
   assert.match(formatThemeBackfill(r, false), /没有可撤销的运行/);
   assert.doesNotMatch(formatThemeBackfill(r, false), /逐条结论/);
@@ -898,7 +901,7 @@ test("孤立条目也判主题：近邻都不到 0.7、关系判定不会来的�
   assert.deepEqual(e.partition(), [["回复风格", [a, b].sort()]], "A、B 没判过关系也进了同一个主题");
   const P = e.store.project();
   assert.equal(P.props.get(stock)!.themed, null, "水位线之前的孤立存量后台不碰");
-  assert.ok(themeTodo(P, undefined, (p) => relateIsolated(e.store, p)).some((p) => p.id === stock), "回填看得到它");
+  assert.ok(themeTodo(P, undefined, (p) => relateWontCome(e.store, P, p)).some((p) => p.id === stock), "回填看得到它");
   e.store.close();
 });
 
@@ -913,5 +916,20 @@ test("按主题向量补候选：和每个成员都不到 0.6、和主题整体�
   await runWorkDrain(e.deps(chat, { embedder }), DRAIN);
   assert.ok(chat.themePrompts.some((p) => p.includes("「汇报写法」")), "提示词的候选里有按主题向量补进来的主题");
   assert.deepEqual(themesOf(e.store, c), ["th000001"], "C 归入已有主题");
+  e.store.close();
+});
+
+test("先到的条目被后来者判过关系、自己永远不会当主语：也进主题判定，不卡在关系判定上", async () => {
+  const e = env();
+  const a = e.put("#A 先到的条目");
+  const b = e.put("#B 后到的条目"); // 和 A 余弦 0.9：关系判定由后到的 B 去判 A，A 自己的 judged 永远是 null
+  const embedder = labelEmbed({ A: [1, 0, 0, 0], B: [0.9, Math.sqrt(1 - 0.81), 0, 0] });
+  const chat = fakeChat(e.clock, { themeReply: () => ({ themes: [], new_themes: [], reason: "各讲各的" }) });
+  await runWorkDrain(e.deps(chat, { embedder }), DRAIN);
+  const P = e.store.project();
+  assert.equal(chat.relateCalls, 1, "只有 B 当主语判了一次关系");
+  assert.equal(P.props.get(a)!.judged, null, "A 没当过主语");
+  assert.notEqual(P.props.get(b)!.themed, null);
+  assert.notEqual(P.props.get(a)!.themed, null, "A 也判过主题");
   e.store.close();
 });

@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 
 import { cosine } from "./embed.ts";
 import { promptVersion, type ChatMessage } from "./llm.ts";
-import { KIND_LABEL, relateInput, type MemberBody, type Projection, type Proposition, type Theme } from "./l2.ts";
+import { KIND_LABEL, pairKey, relateInput, type MemberBody, type Projection, type Proposition, type Theme } from "./l2.ts";
 import { inProjectScope, type PendingAppend, type Store } from "./store.ts";
 import { sanitize } from "./sanitize.ts";
 
@@ -63,21 +63,52 @@ export function themeTodo(proj: Projection, projectId?: string, isolated?: (p: P
       // 先判便宜的；isolated 要扫向量，放最后
       return p.judged?.input === input || (isolated?.(p) ?? false);
     })
-    .sort((a, b) => a.seq - b.seq);
+    // 判过关系的排前面：被后来者判过的条目常在后来者开新主题时作为邻居一起入题，排在后面就不用再单独问
+    .sort((a, b) => Number(!relateCurrent(a)) - Number(!relateCurrent(b)) || a.seq - b.seq);
+}
+
+const relateCurrent = (p: Proposition): boolean => p.judged?.input === relateInput(p);
+
+/**
+ * 从待判里取一批：判过关系的和没判过的（关系判定不会来的）不混在一批。
+ * 同批的条目互相看不到对方这次开的新主题：先到条目和它的后来者同批，会各开一个同样的主题。
+ */
+export function takeThemeBatch(todo: Proposition[], size: number): Proposition[] {
+  const head = todo.slice(0, size);
+  const cut = head.findIndex((p) => relateCurrent(p) !== relateCurrent(head[0]));
+  return cut < 0 ? head : head.slice(0, cut);
 }
 
 /**
- * 关系判定永远不会来的条目：有当前向量，但没有一个近邻够得上关系门槛（relateTodo 会直接跳过它们，也不留 judged）。
- * 这类条目不必等关系，可以直接判主题。没有当前向量的不算（等向量补齐、关系判过再来）。memo 由调用方按一次排空或一次回填持有。
+ * 关系判定不会再来的条目：主题判定不再等它的 judged。两种：
+ * 1. 孤立：没有近邻够得上关系门槛（RELATE_NEAR_SIM）；
+ * 2. 被后来者判过：够得上门槛的近邻都比它晚写入、且已判过关系（或和它有用户裁决）。关系判定按"后到的那条去判先到的"做，
+ *    先到的这条永远不会再被当主语判（work.ts relateTodo 的 turnComesLater），judged 一直是 null。
+ * 没有当前向量的条目不算（近邻还没算出来，关系判定可能会来）。background：后台排空用，见 byLater。
  */
-export function relateIsolated(store: Store, p: Proposition, memo?: Map<string, boolean>): boolean {
+export function relateWontCome(store: Store, proj: Projection, p: Proposition, memo?: Map<string, boolean>, background = false): boolean {
   const key = `${p.id}\n${relateInput(p)}`;
   const hit = memo?.get(key);
   if (hit !== undefined) return hit;
   const ns = store.neighbors(p.id);
-  const out = ns !== null && !ns.some((n) => n.similarity >= RELATE_NEAR_SIM);
+  // 判过关系后内容变了的（judged 过期）关系判定会按 changed 再来，不算被后来者判过
+  // 后台只认后台判的（不带运行 id）：后来者是 ab relate --backfill 判的，本条和它们一样算存量，留给 ab themes --backfill
+  const byLater = (n: { prop: Proposition }): boolean => p.judged === null && n.prop.seq > p.seq && n.prop.judged !== null && !(background && n.prop.judged.run);
+  const settled = (n: { prop: Proposition }): boolean => byLater(n) || userPair(proj, p.id, n.prop.id);
+  const out = ns !== null && !ns.some((n) => n.similarity >= RELATE_NEAR_SIM && !settled(n));
   memo?.set(key, out);
   return out;
+}
+
+const userPairCache = new WeakMap<Projection, Set<string>>();
+/** 两条之间有用户裁决的关系：关系判定会跳过这一对。按投影缓存。 */
+function userPair(proj: Projection, a: string, b: string): boolean {
+  let pairs = userPairCache.get(proj);
+  if (!pairs) {
+    pairs = new Set(proj.relations.filter((r) => r.source === "user").map((r) => pairKey(r.ids[0], r.ids[1])));
+    userPairCache.set(proj, pairs);
+  }
+  return pairs.has(pairKey(a, b));
 }
 
 /** 每个条目作为一端的有效关系里最新的事件 seq（pairs 已按"用户裁决优先、取最新"收敛）。 */

@@ -18,7 +18,7 @@ import { applyVerdicts, buildRelateMessages, confirmCostly, isCostly, modelRelat
 import { backgroundKnowledgeTodo, publishKnowledge, titleWork, type TitleChange } from "./knowledge.ts";
 import { memberOf } from "./consolidate.ts";
 import type { Titler } from "./retitle.ts";
-import { ISOLATED_MODEL, ISOLATED_VERDICT, THEME_BATCH, backgroundThemeTodo, buildThemeItem, buildThemeMessages, obviouslyIsolated, parseThemes, planThemeAppends, relateIsolated, themeVectors, themeViewChanged, type ThemeItem } from "./themes.ts";
+import { ISOLATED_MODEL, ISOLATED_VERDICT, THEME_BATCH, backgroundThemeTodo, buildThemeItem, buildThemeMessages, obviouslyIsolated, parseThemes, planThemeAppends, relateWontCome, takeThemeBatch, themeVectors, themeViewChanged, type ThemeItem } from "./themes.ts";
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
 import { addHits, sanitize, secretKinds } from "./sanitize.ts";
 import { lexTokens } from "./lexical.ts";
@@ -1691,17 +1691,17 @@ async function themePass(deps: WorkDeps, report: WorkReport, holder: string, dea
     return { ...result, errored: true };
   }
   const attempted = new Set<string>();
-  // 没有近邻够得上关系门槛的新条目，关系判定不会来，直接判主题（关系判定上线前的存量仍留给 ab themes --backfill）
+  // 关系判定不会来的新条目（孤立，或近邻都是后来者且已判过）直接判主题；关系判定上线前的存量仍留给 ab themes --backfill
   const watermark = Number(intake.meta(deps.store.workDb, RELATE_WATERMARK_KEY) ?? Infinity);
   const memo = new Map<string, boolean>();
-  const isolated = (p: Proposition) => relateIsolated(deps.store, p, memo);
+  const isolated = (p: Proposition) => relateWontCome(deps.store, deps.store.project(), p, memo, true);
   for (let calls = 0; calls < MAX_RELATE_CALLS_PER_RUN; calls++) {
     if (deadline && deps.now() >= deadline) {
       result.capped = true;
       break;
     }
     const proj = deps.store.project();
-    const batch = backgroundThemeTodo(proj, isolated, watermark).filter((p) => !attempted.has(p.id)).slice(0, THEME_BATCH);
+    const batch = takeThemeBatch(backgroundThemeTodo(proj, isolated, watermark).filter((p) => !attempted.has(p.id)), THEME_BATCH);
     if (!batch.length) break;
     batch.forEach((p) => attempted.add(p.id));
     const tv = themeVectors(deps.store, proj);
