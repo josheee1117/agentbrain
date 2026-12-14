@@ -82,7 +82,7 @@ test("端到端：邮箱 5 条 ab relate --backfill → ab themes --backfill →
 
   const dry = await ab(["themes", "--backfill", "--dry-run", "--json"]);
   assert.equal(dry.code, 0, dry.err);
-  assert.deepEqual([JSON.parse(dry.out).pending, JSON.parse(dry.out).calls], [4, 1]);
+  assert.deepEqual([JSON.parse(dry.out).pending, JSON.parse(dry.out).calls], [5, 2], "判过关系的 4 条一批，最早那条（被后来者判过、自己不当关系主语）单独一批");
   assert.equal(themeCalls, 0, "dry-run 没调模型");
   assert.equal(memberEvents(), 0, "dry-run 没写库");
 
