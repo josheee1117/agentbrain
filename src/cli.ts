@@ -1302,7 +1302,8 @@ function commitSingleVerify(store: Store, p: Proposition, head: string, result: 
   return appends.length > 0;
 }
 
-function openReadOnlySnapshot(root: string, prefix = "ab-synth-ro-"): { store: Store; cleanup: () => void } {
+/** withIndex：连向量库一起复制（主题回填预演要靠已存向量认孤立条目，空向量库会把它们全算成"等向量"）。 */
+function openReadOnlySnapshot(root: string, prefix = "ab-synth-ro-", withIndex = false): { store: Store; cleanup: () => void } {
   const storeFile = join(root, "store.db");
   if (!existsSync(storeFile)) {
     const store = new Store(":memory:", ":memory:");
@@ -1317,11 +1318,14 @@ function openReadOnlySnapshot(root: string, prefix = "ab-synth-ro-"): { store: S
     };
   }
   const tmpDir = mkdtempSync(join(tmpdir(), prefix));
-  for (const suffix of ["", "-wal", "-shm"]) {
-    const src = `${storeFile}${suffix}`;
-    if (existsSync(src)) copyFileSync(src, join(tmpDir, `store.db${suffix}`));
+  const files = withIndex && existsSync(join(root, "index.db")) ? ["store.db", "index.db"] : ["store.db"];
+  for (const file of files) {
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const src = join(root, `${file}${suffix}`);
+      if (existsSync(src)) copyFileSync(src, join(tmpDir, `${file}${suffix}`));
+    }
   }
-  const store = new Store(join(tmpDir, "store.db"), ":memory:");
+  const store = new Store(join(tmpDir, "store.db"), files.includes("index.db") ? join(tmpDir, "index.db") : ":memory:");
   let cleaned = false;
   return {
     store,
@@ -1690,7 +1694,7 @@ async function cmdThemes(argv: string[]): Promise<void> {
   const { json, ...parsed } = parseThemesArgs(argv);
   const opts = { ...parsed, home: home() };
   // 预演只算计划：读快照，不创建、不迁移真实库，也不初始化模型和向量依赖
-  const handle = opts.dryRun ? openReadOnlySnapshot(home(), "ab-themes-ro-") : null;
+  const handle = opts.dryRun ? openReadOnlySnapshot(home(), "ab-themes-ro-", true) : null;
   const store = handle?.store ?? open();
   try {
     const report = handle ? planThemeBackfill(store, opts) : await runThemeBackfill(workDeps(store, () => kickIfPending(store)), opts);
