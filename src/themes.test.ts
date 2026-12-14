@@ -17,10 +17,10 @@ import { relateInput, type MemberBody, type PropKind, type RememberBody } from "
 import * as intake from "./intake.ts";
 import { runRelateBackfill } from "./relate-backfill.ts";
 import { revertRun } from "./runs.ts";
-import { buildThemeItem, themeTodo, THEME_BATCH } from "./themes.ts";
+import { buildThemeItem, relateIsolated, themeTodo, THEME_BATCH } from "./themes.ts";
 import { formatThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
 import { ENV, FIX, MAIL, modelReply, matterVector, type ThemeQuestion } from "./theme-fixtures.ts";
-import { ensureRelateWatermark, runWork, runWorkDrain, type WorkDeps } from "./work.ts";
+import { RELATE_WATERMARK_KEY, ensureRelateWatermark, runWork, runWorkDrain, type WorkDeps } from "./work.ts";
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-themes-")));
 process.env.HOME = base;
@@ -869,5 +869,49 @@ test("回填报告：首批请求就抛错也如实计调用，没写事件就�
   assert.equal(existsSync(join(homeOf(e), "runs")), false);
   assert.match(formatThemeBackfill(r, false), /没有可撤销的运行/);
   assert.doesNotMatch(formatThemeBackfill(r, false), /逐条结论/);
+  e.store.close();
+});
+
+/** 按标签给向量：正文里带「#标签」的条目取对应向量，其余落在第 4 维（和谁都不近）。 */
+function labelEmbed(vectors: Record<string, number[]>): Embedder {
+  return Object.assign(async (texts: string[]) => texts.map((t) => {
+    const hit = Object.keys(vectors).find((k) => t.includes(`#${k}`));
+    return Float32Array.from(hit ? vectors[hit] : [0, 0, 0, 1]);
+  }), { model: "label-embed" });
+}
+
+test("孤立条目也判主题：近邻都不到 0.7、关系判定不会来的新条目，后台照样判主题；水位线之前的孤立存量留给回填", async () => {
+  const e = env();
+  const stock = e.put("#S 存量里的孤立条目");
+  intake.setMeta(e.store.workDb, RELATE_WATERMARK_KEY, String(e.store.project().props.get(stock)!.seq));
+  const a = e.put("#A 回复要短");
+  const b = e.put("#B 结论先行"); // 和 A 余弦 0.65：不够关系门槛 0.7，够主题邻居下限 0.6
+  const embedder = labelEmbed({ A: [1, 0, 0, 0], B: [0.65, Math.sqrt(1 - 0.65 ** 2), 0, 0], S: [0, 0, 1, 0] });
+  const chat = fakeChat(e.clock, {
+    themeReply: ({ candidates, neighbors }) => {
+      const have = candidates.filter((t) => t.title === "回复风格").map((t) => t.ref);
+      return { themes: have, new_themes: have.length || !neighbors.length ? [] : [{ title: "回复风格", with: neighbors.map((x) => x.ref) }], reason: "同一件事" };
+    },
+  });
+  await runWorkDrain(e.deps(chat, { embedder }), DRAIN);
+  assert.equal(chat.relateCalls, 0, "近邻都不到 0.7，关系判定没有题");
+  assert.deepEqual(e.partition(), [["回复风格", [a, b].sort()]], "A、B 没判过关系也进了同一个主题");
+  const P = e.store.project();
+  assert.equal(P.props.get(stock)!.themed, null, "水位线之前的孤立存量后台不碰");
+  assert.ok(themeTodo(P, undefined, (p) => relateIsolated(e.store, p)).some((p) => p.id === stock), "回填看得到它");
+  e.store.close();
+});
+
+test("按主题向量补候选：和每个成员都不到 0.6、和主题整体相近的条目，候选里有这个主题", async () => {
+  const e = env();
+  const x = e.put("#X 报告列明细");
+  const y = e.put("#Y 汇报带数字");
+  for (const id of [x, y]) e.member(id, "th000001", "join", { title: "汇报写法", input: relateInput(e.store.project().props.get(id)!) });
+  const c = e.put("#C 结果逐条列"); // 和 X、Y 各 0.55，和主题向量（X+Y 归一）0.78
+  const embedder = labelEmbed({ X: [1, 0, 0, 0], Y: [0, 1, 0, 0], C: [0.55, 0.55, Math.sqrt(1 - 2 * 0.55 ** 2), 0] });
+  const chat = fakeChat(e.clock, { themeReply: ({ candidates }) => ({ themes: candidates.filter((t) => t.title === "汇报写法").map((t) => t.ref), new_themes: [], reason: "同一件事" }) });
+  await runWorkDrain(e.deps(chat, { embedder }), DRAIN);
+  assert.ok(chat.themePrompts.some((p) => p.includes("「汇报写法」")), "提示词的候选里有按主题向量补进来的主题");
+  assert.deepEqual(themesOf(e.store, c), ["th000001"], "C 归入已有主题");
   e.store.close();
 });

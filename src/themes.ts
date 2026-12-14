@@ -6,6 +6,7 @@
  */
 import { createHash } from "node:crypto";
 
+import { cosine } from "./embed.ts";
 import { promptVersion, type ChatMessage } from "./llm.ts";
 import { KIND_LABEL, relateInput, type MemberBody, type Projection, type Proposition, type Theme } from "./l2.ts";
 import { inProjectScope, type PendingAppend, type Store } from "./store.ts";
@@ -17,8 +18,16 @@ export const THEME_BATCH = 4;
 export const THEME_CANDIDATES = 5;
 export const THEME_NEIGHBORS = 8;
 export const THEME_MEMBER_SAMPLE = 5;
-/** 向量近邻的余弦下限：和关系判定的近邻规则同值（work.ts 的 RELATE_SIM），这里不引用它以免 work.ts 与本文件循环依赖。 */
-const NEAR_SIM = 0.7;
+/** 关系判定的近邻门槛（work.ts 的 RELATE_SIM 同值，这里不引用它以免循环依赖）：没有一个近邻够得上它的条目，关系判定永远不会来。 */
+const RELATE_NEAR_SIM = 0.7;
+/**
+ * 主题判定里邻居和主题向量候选的余弦下限。比关系门槛低：主题由模型判，这里只管别漏候选。
+ * 2026-12-14 正式库副本实测：同义的回复风格规则两两只有 0.59–0.69（dd9cacff/157ec1e7 0.59、dd9cacff/7bc23c6d 0.64），
+ * 卡 0.7 时它们既判不了关系也开不了主题；成员与本主题向量（去掉自己）低于 0.6 的 1138 条里只有 2 条。
+ */
+const THEME_SIM_FLOOR = 0.6;
+/** 按主题向量额外补的候选主题数（邻居带来的候选之外）。实测按主题向量排序，本主题进前 3 的 86%、前 5 的 92%。 */
+export const THEME_VECTOR_CANDIDATES = 3;
 const MAX_TITLE_CHARS = 40;
 const MAX_REASON_CHARS = 200;
 const SUBJECT_BODY_CHARS = 800;
@@ -43,17 +52,32 @@ export const THEME_PROMPT_VERSION = promptVersion(SYSTEM);
  * 模型把相关改成无关、用户 ab relate 改判）。关系的输入变了要先等关系重判，主题读的是完整的关系。
  * `projectId` 只限制主语所在的项目。
  */
-export function themeTodo(proj: Projection, projectId?: string): Proposition[] {
+export function themeTodo(proj: Projection, projectId?: string, isolated?: (p: Proposition) => boolean): Proposition[] {
   const relatedAt = latestRelationSeq(proj);
   return [...proj.props.values()]
     .filter((p) => {
       if (p.state !== "active" || p.topic_run) return false;
       if (projectId !== undefined && p.project_id !== projectId) return false;
       const input = relateInput(p);
-      if (p.judged?.input !== input) return false;
-      return p.themed?.input !== input || p.themed.seq < (relatedAt.get(p.id) ?? -1);
+      if (p.themed?.input === input && p.themed.seq >= (relatedAt.get(p.id) ?? -1)) return false;
+      // 先判便宜的；isolated 要扫向量，放最后
+      return p.judged?.input === input || (isolated?.(p) ?? false);
     })
     .sort((a, b) => a.seq - b.seq);
+}
+
+/**
+ * 关系判定永远不会来的条目：有当前向量，但没有一个近邻够得上关系门槛（relateTodo 会直接跳过它们，也不留 judged）。
+ * 这类条目不必等关系，可以直接判主题。没有当前向量的不算（等向量补齐、关系判过再来）。memo 由调用方按一次排空或一次回填持有。
+ */
+export function relateIsolated(store: Store, p: Proposition, memo?: Map<string, boolean>): boolean {
+  const key = `${p.id}\n${relateInput(p)}`;
+  const hit = memo?.get(key);
+  if (hit !== undefined) return hit;
+  const ns = store.neighbors(p.id);
+  const out = ns !== null && !ns.some((n) => n.similarity >= RELATE_NEAR_SIM);
+  memo?.set(key, out);
+  return out;
 }
 
 /** 每个条目作为一端的有效关系里最新的事件 seq（pairs 已按"用户裁决优先、取最新"收敛）。 */
@@ -67,8 +91,10 @@ function latestRelationSeq(proj: Projection): Map<string, number> {
  * 后台排空要判的主题：新增或内容变更的条目。关系是 ab relate --backfill（M2）判出的、还没有归属判定的存量，
  * 留给显式的 ab themes --backfill（M3）：它的 member 事件带运行 id，可抽查、可整次撤销。
  */
-export function backgroundThemeTodo(proj: Projection): Proposition[] {
-  return themeTodo(proj).filter((p) => !(p.themed === null && p.judged?.run !== undefined));
+export function backgroundThemeTodo(proj: Projection, isolated?: (p: Proposition) => boolean, relateWatermark = Infinity): Proposition[] {
+  // 孤立条目只收关系判定上线（水位线）之后新增的、或判过关系后内容又变了的；更早的存量从没进过关系判定，一样留给 ab themes --backfill
+  const fresh = isolated && ((p: Proposition) => (p.seq > relateWatermark || p.judged !== null) && isolated(p));
+  return themeTodo(proj, undefined, fresh).filter((p) => !(p.themed === null && p.judged?.run !== undefined));
 }
 
 export interface ThemeNeighbor {
@@ -84,6 +110,8 @@ export interface ThemeItem {
   neighbors: ThemeNeighbor[];
   /** 每个候选主题给模型看的成员（不含本条，最多 THEME_MEMBER_SAMPLE 条，按 id 排序）。 */
   samples: Map<string, Proposition[]>;
+  /** 建题时用的向量快照；themeViewChanged 拿同一份重建，判断候选变没变。 */
+  tv?: ThemeVectors;
 }
 
 /** 主题对本条可见：全局主题谁都能入，项目主题只给本项目；本条已属的不受此限（要让模型能决定去留）。 */
@@ -91,8 +119,54 @@ function visibleTo(theme: Theme, p: Proposition): boolean {
   return theme.project_id === null || theme.project_id === p.project_id;
 }
 
-/** 邻居 = 和本条有非 unrelated / unsure 关系的 active 条目（新的在前）∪ 向量近邻，限本项目加全局，去重取前若干个；候选主题 = 本条已属的 ∪ 邻居所在的主题。 */
-export function buildThemeItem(store: Store, proj: Projection, p: Proposition): ThemeItem {
+/** 一次排空或一次回填用的向量快照：条目当前向量和每个主题的向量（成员向量相加后归一）。只读 index.db，不发网络请求。 */
+export interface ThemeVectors {
+  vecs: Map<string, Float32Array>;
+  themes: Map<string, Float32Array>;
+}
+
+export function themeVectors(store: Store, proj: Projection): ThemeVectors {
+  const vecs = store.currentVectors();
+  const themes = new Map<string, Float32Array>();
+  for (const t of proj.themes.values()) {
+    const members = t.members.map((id) => vecs.get(id)).filter((v): v is Float32Array => v !== undefined);
+    if (!members.length) continue;
+    const sum = new Float32Array(members[0].length);
+    for (const v of members) for (let i = 0; i < sum.length; i++) sum[i] += v[i];
+    let sq = 0;
+    for (const x of sum) sq += x * x;
+    const norm = Math.sqrt(sq) || 1;
+    themes.set(t.id, sum.map((x) => x / norm));
+  }
+  return { vecs, themes };
+}
+
+/** 没有候选主题也没有邻居：模型只能答"孤立"，不必问，直接记孤立记号（leave 空主题）。 */
+export function obviouslyIsolated(item: ThemeItem): boolean {
+  return item.themes.length === 0 && item.neighbors.length === 0;
+}
+
+/** 不问模型时用的结论和来源标记。 */
+export const ISOLATED_VERDICT: ThemeVerdict = { themes: [], created: [], reason: "没有邻居，也没有相近的主题" };
+export const ISOLATED_MODEL = "rule:no-candidates";
+
+/** 按主题向量排的候选：对本条可见、还不在 taken 里、余弦够下限，取前 THEME_VECTOR_CANDIDATES 个。 */
+function vectorCandidates(proj: Projection, p: Proposition, tv: ThemeVectors | undefined, taken: readonly Theme[]): Theme[] {
+  const own = tv?.vecs.get(p.id);
+  if (!tv || !own) return [];
+  return [...tv.themes]
+    .map(([id, v]) => ({ t: proj.themes.get(id), sim: cosine(own, v) }))
+    .filter((x): x is { t: Theme; sim: number } => !!x.t && x.sim >= THEME_SIM_FLOOR && visibleTo(x.t, p) && !taken.includes(x.t))
+    .sort((a, b) => b.sim - a.sim || a.t.id.localeCompare(b.t.id))
+    .slice(0, THEME_VECTOR_CANDIDATES)
+    .map((x) => x.t);
+}
+
+/**
+ * 邻居 = 和本条有非 unrelated / unsure 关系的 active 条目（新的在前）∪ 向量近邻（≥ THEME_SIM_FLOOR），限本项目加全局，去重取前若干个；
+ * 候选主题 = 本条已属的 ∪ 邻居所在的主题 ∪ 按主题向量补的几个（给了 tv 才补）。
+ */
+export function buildThemeItem(store: Store, proj: Projection, p: Proposition, tv?: ThemeVectors): ThemeItem {
   const related = proj.relations
     .filter((r) => r.ids.includes(p.id) && r.outcome !== "unrelated" && r.outcome !== "unsure")
     .sort((a, b) => b.seq - a.seq)
@@ -100,7 +174,7 @@ export function buildThemeItem(store: Store, proj: Projection, p: Proposition): 
       const other = proj.props.get(r.ids[0] === p.id ? r.ids[1] : r.ids[0]);
       return other?.state === "active" && inProjectScope(p, other) ? [{ prop: other, relation: r.outcome as string }] : [];
     });
-  const near = (store.neighbors(p.id) ?? []).filter((n) => n.similarity >= NEAR_SIM).map((n) => ({ prop: n.prop, relation: null as string | null }));
+  const near = (store.neighbors(p.id) ?? []).filter((n) => n.similarity >= THEME_SIM_FLOOR).map((n) => ({ prop: n.prop, relation: null as string | null }));
   const seen = new Set<string>();
   const neighbors = [...related, ...near].filter((n) => !seen.has(n.prop.id) && seen.add(n.prop.id)).slice(0, THEME_NEIGHBORS);
 
@@ -112,10 +186,11 @@ export function buildThemeItem(store: Store, proj: Projection, p: Proposition): 
       if (visibleTo(t, p) && !p.themes.includes(id) && !others.includes(t)) others.push(t);
     }
   }
-  const themes = [...current, ...others.slice(0, THEME_CANDIDATES)];
+  const fromNeighbors = [...current, ...others.slice(0, THEME_CANDIDATES)];
+  const themes = [...fromNeighbors, ...vectorCandidates(proj, p, tv, fromNeighbors)];
   const sampleOf = (t: Theme) => t.members.filter((id) => id !== p.id).map((id) => proj.props.get(id)!).filter((m) => inProjectScope(p, m)).slice(0, THEME_MEMBER_SAMPLE);
   const samples = new Map(themes.map((t) => [t.id, sampleOf(t)]));
-  return { prop: p, themes, neighbors, samples };
+  return { prop: p, themes, neighbors, samples, ...(tv ? { tv } : {}) };
 }
 
 // ---------- 提示词 ----------
@@ -169,7 +244,7 @@ export function themeViewChanged(store: Store, proj: Projection, item: ThemeItem
   const latest = proj.props.get(item.prop.id);
   if (!latest || latest.state !== "active") return false;
   const key = (it: ThemeItem) => `${it.themes.map((t) => t.id).join(",")}\n${renderQuestion(it, 1)}`;
-  return key(buildThemeItem(store, proj, latest)) !== key(item);
+  return key(buildThemeItem(store, proj, latest, item.tv)) !== key(item);
 }
 
 // ---------- 回复校验 ----------

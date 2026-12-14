@@ -18,7 +18,7 @@ import { applyVerdicts, buildRelateMessages, confirmCostly, isCostly, modelRelat
 import { backgroundKnowledgeTodo, publishKnowledge, titleWork, type TitleChange } from "./knowledge.ts";
 import { memberOf } from "./consolidate.ts";
 import type { Titler } from "./retitle.ts";
-import { THEME_BATCH, backgroundThemeTodo, buildThemeItem, buildThemeMessages, parseThemes, planThemeAppends, themeViewChanged, type ThemeItem } from "./themes.ts";
+import { ISOLATED_MODEL, ISOLATED_VERDICT, THEME_BATCH, backgroundThemeTodo, buildThemeItem, buildThemeMessages, obviouslyIsolated, parseThemes, planThemeAppends, relateIsolated, themeVectors, themeViewChanged, type ThemeItem } from "./themes.ts";
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
 import { addHits, sanitize, secretKinds } from "./sanitize.ts";
 import { lexTokens } from "./lexical.ts";
@@ -1691,16 +1691,33 @@ async function themePass(deps: WorkDeps, report: WorkReport, holder: string, dea
     return { ...result, errored: true };
   }
   const attempted = new Set<string>();
+  // 没有近邻够得上关系门槛的新条目，关系判定不会来，直接判主题（关系判定上线前的存量仍留给 ab themes --backfill）
+  const watermark = Number(intake.meta(deps.store.workDb, RELATE_WATERMARK_KEY) ?? Infinity);
+  const memo = new Map<string, boolean>();
+  const isolated = (p: Proposition) => relateIsolated(deps.store, p, memo);
   for (let calls = 0; calls < MAX_RELATE_CALLS_PER_RUN; calls++) {
     if (deadline && deps.now() >= deadline) {
       result.capped = true;
       break;
     }
     const proj = deps.store.project();
-    const batch = backgroundThemeTodo(proj).filter((p) => !attempted.has(p.id)).slice(0, THEME_BATCH);
+    const batch = backgroundThemeTodo(proj, isolated, watermark).filter((p) => !attempted.has(p.id)).slice(0, THEME_BATCH);
     if (!batch.length) break;
     batch.forEach((p) => attempted.add(p.id));
-    const items = batch.map((p) => buildThemeItem(deps.store, proj, p));
+    const tv = themeVectors(deps.store, proj);
+    const built = batch.map((p) => buildThemeItem(deps.store, proj, p, tv));
+    // 明显孤立的不问模型，直接记孤立记号；不占模型调用
+    const lone = built.filter(obviouslyIsolated);
+    if (lone.length) {
+      const committed = commitThemeBatch(deps, report, holder, lone, { verdicts: lone.map(() => ISOLATED_VERDICT), model: ISOLATED_MODEL });
+      committed.deferred.forEach((id) => attempted.delete(id));
+      result.judged += committed.judged;
+    }
+    const items = built.filter((item) => !obviouslyIsolated(item));
+    if (!items.length) {
+      calls--; // 这一轮没问模型，不占调用上限
+      continue;
+    }
     const judged = await judgeThemeBatch(deps, chat, report, holder, items);
     if (!judged) {
       result.errored = true;

@@ -7,11 +7,12 @@
  * 判之前把向量排空到没有积压，持租约期间模型和向量请求返回后都验租，失租立刻结束。
  */
 import * as intake from "./intake.ts";
+import type { Proposition } from "./l2.ts";
 import { failureDetail, parseJsonLoose } from "./llm.ts";
 import { FailureGate } from "./backfill-guard.ts";
 import { resolveConcurrency, runOrdered } from "./ordered-pool.ts";
 import { newRunId, runFile, saveRunReport } from "./runs.ts";
-import { THEME_BATCH, buildThemeItem, buildThemeMessages, parseThemes, planThemeAppends, themeTodo, themeViewChanged, type ThemeItem } from "./themes.ts";
+import { ISOLATED_MODEL, ISOLATED_VERDICT, THEME_BATCH, buildThemeItem, buildThemeMessages, obviouslyIsolated, parseThemes, planThemeAppends, relateIsolated, themeTodo, themeVectors, themeViewChanged, type ThemeItem } from "./themes.ts";
 import { resolveProjectId } from "./relate-backfill.ts";
 import { LEASE_LOST_TEXT, LeaseLostError, holdsLease, syncVectorsToEnd, type WorkDeps } from "./work.ts";
 
@@ -160,7 +161,8 @@ function summarize(store: WorkDeps["store"], report: ThemeBackfillReport, create
 
 /** 算待判和这次要处理的主语数；不调模型、不写库。 */
 function planThemes(store: WorkDeps["store"], opts: ThemeBackfillOptions, projectId: string | undefined): ThemeBackfillReport {
-  const todo = themeTodo(store.project(), projectId);
+  const memo = new Map<string, boolean>();
+  const todo = themeTodo(store.project(), projectId, (p) => relateIsolated(store, p, memo));
   const report = emptyThemeBackfillReport();
   report.pending = todo.length;
   report.selected = opts.limit === undefined ? todo.length : Math.min(todo.length, opts.limit);
@@ -187,14 +189,23 @@ async function judgeAllThemeBatches(deps: WorkDeps, chat: BackfillChat, holder: 
   const judged = new Set<string>();
   const attempted = new Set<string>();
   const gate = new FailureGate(report.concurrency);
+  // 关系判定永远不会来的孤立条目也在这里判（含关系判定上线前的存量）；一次回填共用一份判定缓存
+  const memo = new Map<string, boolean>();
+  const isolated = (p: Proposition) => relateIsolated(store, p, memo);
   const next = () => {
     if (gate.stopped) return null; // 整体故障：不再发新批，没发的留在待判
     const proj = store.project();
     const room = Math.min(THEME_BATCH, report.selected - attempted.size);
-    const batch = themeTodo(proj, projectId).filter((p) => !attempted.has(p.id)).slice(0, room);
+    const batch = themeTodo(proj, projectId, isolated).filter((p) => !attempted.has(p.id)).slice(0, room);
     if (!batch.length) return null;
     batch.forEach((p) => attempted.add(p.id));
-    const items = batch.map((p) => buildThemeItem(store, proj, p));
+    const tv = themeVectors(store, proj);
+    const built = batch.map((p) => buildThemeItem(store, proj, p, tv));
+    // 明显孤立的单独成一批、不问模型（不计调用）；其余的放回待判，下一批再取
+    const lone = built.filter(obviouslyIsolated);
+    if (lone.length && lone.length < built.length) built.filter((item) => !obviouslyIsolated(item)).forEach((item) => attempted.delete(item.prop.id));
+    if (lone.length) return async () => ({ items: lone, answered: { verdicts: lone.map(() => ISOLATED_VERDICT), model: ISOLATED_MODEL } });
+    const items = built;
     return async () => ({ items, answered: await judgeThemeBackfillBatch(deps, chat, holder, items, report, gate) });
   };
   try {
