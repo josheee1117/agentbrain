@@ -222,3 +222,8 @@ test("回答里提到 <agentbrain-recall> 标签不影响后面的 ab-used 行�
   assert.equal(r.cited, 1);
   assert.equal((s.workDb.prepare("SELECT marked FROM recall_runs").get() as { marked: number }).marked, 1);
 });
+
+test("引用说明：常驻偏好不列，只列这次专门用到的记忆", () => {
+  assert.match(CITE_INSTRUCTION, /常驻偏好[^。]*不列/);
+  assert.doesNotMatch(CITE_INSTRUCTION, /包括常驻偏好/);
+});

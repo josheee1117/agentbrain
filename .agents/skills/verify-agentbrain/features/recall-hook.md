@@ -2,6 +2,8 @@
 
 ## Sub-features
 - `ab recall --hook` 在首轮正常提问时发送偏好。`cite=on` 时，首轮和后续条件命中附带引用说明。明确提供的会话 id 让钩子用 `recall_runs` 判定首轮是否处理过，即使首轮没有偏好可发。
+- Claude Code 压缩会话后触发 `SessionStart`（`source: compact`），`ab recall --hook` 立刻补发一次偏好和引用说明；`startup`、`resume`、`clear` 静默。`ab setup` 只给 Claude 装这一条。由 `src/cli.test.ts`「压缩会话后」和 `src/setup.test.ts` 覆盖。
+- 引用说明要求偏好照做但不列在「记忆：」行；引用统计因此不再反映常驻偏好的使用次数。
 - 已提供的布尔 `worker` 优先，否则先读取规范转写中的身份。转写未落盘时，首轮偏好按当前提问判断子代理。会话状态仍保留身份待定 `null`。
 - 文本检索保留：`ab recall <文本>` 仍支持按关键词和向量召回记忆（供手动查或对照评测使用）
 - 钩子由 Claude Code、Codex、Pi、opencode 和 agy 调用。

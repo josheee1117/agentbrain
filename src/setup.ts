@@ -77,7 +77,7 @@ export function keyServiceFor(name: string): string {
 export function mergeHooks(settings: any, host: "claude" | "codex", abCmd: string): { next: any; added: string[] } {
   const next = JSON.parse(JSON.stringify(settings ?? {}));
   next.hooks ??= {};
-  const want: Record<string, { command: string; timeout: number }[]> = {
+  const want: Record<string, { command: string; timeout: number; matcher?: string }[]> = {
     UserPromptSubmit: [
       { command: `${abCmd} recall --hook`, timeout: 5 },
       { command: `${abCmd} capture --hook --host ${host}`, timeout: 5 },
@@ -85,6 +85,8 @@ export function mergeHooks(settings: any, host: "claude" | "codex", abCmd: strin
     SessionEnd: [{ command: `${abCmd} capture --hook --host ${host}`, timeout: host === "claude" ? 1 : 3 }],
     // 话题结束触发（§8.6）：压缩前记一个话题边界并拉起 ab work，立即返回、不挡压缩。开关（extract.json "topic"）关着时这条什么都不做
     PreCompact: [{ command: `${abCmd} capture --hook --host ${host}`, timeout: 5 }],
+    // 压缩后补发偏好。只给 Claude：2026-12-15 在真实会话里看到它压缩后触发 SessionStart（compact）并收下上下文；Codex 没核对过
+    ...(host === "claude" ? { SessionStart: [{ command: `${abCmd} recall --hook`, timeout: 5, matcher: "compact" }] } : {}),
   };
   const added: string[] = [];
   for (const [ev, cmds] of Object.entries(want)) {
@@ -92,7 +94,8 @@ export function mergeHooks(settings: any, host: "claude" | "codex", abCmd: strin
     const existing = groups.flatMap((g) => (Array.isArray(g?.hooks) ? g.hooks : [])).map((h: any) => String(h?.command ?? ""));
     const missing = cmds.filter((c) => !existing.some((e) => normalizeCmd(e) === normalizeCmd(c.command)));
     if (!missing.length) continue;
-    groups.push({ hooks: missing.map((c) => ({ type: "command", command: c.command, timeout: c.timeout })) });
+    const matcher = missing[0].matcher;
+    groups.push({ ...(matcher ? { matcher } : {}), hooks: missing.map((c) => ({ type: "command", command: c.command, timeout: c.timeout })) });
     added.push(...missing.map((c) => `${ev}: ${c.command}`));
   }
   return { next, added };

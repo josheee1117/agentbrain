@@ -1005,6 +1005,29 @@ test("recall --hook 注入常驻偏好与提醒，斜杠命令与不相关目录
   assert.equal(slash.out, "");
 });
 
+test("recall --hook：Claude 压缩会话后（SessionStart compact）补发一次偏好和引用说明，其他 SessionStart 静默", () => {
+  const own = join(dir, "recall-compact-home");
+  const pref = ab(["remember", "--confirmed", "--global", "--kind", "rule", "--text", "压缩后也要说大白话", "--summary", "偏好"], alpha, own);
+  assert.equal(ab(["guidance", pref.out.match(/\[([0-9a-f]{8})\]/)![1]], alpha, own).code, 0);
+  assert.equal(ab(["setup", "--cite", "on"], alpha, own).code, 0);
+  const file = join(transcriptDir, "2026-01-01T00-00-00-000Z_compact-prefs.jsonl");
+  writeFileSync(file, [
+    { type: "message", id: "u1", parentId: null, message: { role: "user", content: "首轮提问" } },
+    { type: "message", id: "a1", parentId: "u1", message: { role: "assistant", content: "首轮回复" } },
+  ].map((x) => JSON.stringify(x)).join("\n") + "\n");
+  const base = { cwd: alpha, session_id: "compact-prefs", transcript_path: file };
+  const start = (source: string) => recall(["recall", "--hook"], alpha, own, JSON.stringify({ ...base, hook_event_name: "SessionStart", source }));
+  const hit = start("compact");
+  assert.equal(hit.code, 0, hit.err);
+  const out = JSON.parse(hit.out).hookSpecificOutput as { hookEventName: string; additionalContext: string };
+  assert.equal(out.hookEventName, "SessionStart", "宿主按事件名认领上下文");
+  assert.match(out.additionalContext, /<agentbrain-prefs>[\s\S]*压缩后也要说大白话/);
+  assert.match(out.additionalContext, /每个最终回答末尾/);
+  for (const source of ["startup", "resume", "clear"]) assert.equal(start(source).out, "", `${source} 不补发`);
+  const next = recall(["recall", "--hook"], alpha, own, JSON.stringify({ ...base, prompt: "接着做", hook_event_name: "UserPromptSubmit" }));
+  assert.equal(JSON.parse(next.out).hookSpecificOutput.additionalContext, "", "补发后的下一轮不再重复");
+});
+
 for (const prompt of ["/plan 做方案", "  /help"]) test(`recall --hook 会话状态：斜杠命令 ${JSON.stringify(prompt)} 只按需返回状态`, (t) => {
   const own = join(dir, `recall-slash-${prompt.trim().split(" ")[0].slice(1)}`);
   const pref = ab(["remember", "--global", "--confirmed", "--kind", "rule", "--text", "斜杠命令不注入这条偏好", "--summary", "偏好"], alpha, own);
