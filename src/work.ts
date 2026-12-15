@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { checkAlternatives, checkBodyField, checkRememberBody, pairKey, parseAnchor, relateInput, sameAlternatives, sameBody } from "./l2.ts";
-import { VEC_MIN_SIM, vectorTextOf, type Store, type Embedder, type PendingAppend } from "./store.ts";
+import { VEC_MIN_SIM, inProjectScope, vectorTextOf, type Store, type Embedder, type PendingAppend } from "./store.ts";
 import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody, SourcePointer, TopicProvenance, VerifyBody } from "./l2.ts";
 import type { FailureGate } from "./backfill-guard.ts";
 import { applyVerdicts, buildRelateMessages, confirmCostly, isCostly, modelRelatedAmong, parseRelate, settleQuestion, shownIds, type RelateItem, type RelateOutcome, type RelateVerdict } from "./relate.ts";
@@ -1349,7 +1349,7 @@ export function ensureRelateWatermark(store: Store): void {
  * - 从没判过，且写入在覆盖水位之后（"new"）；
  * - 判过且判定时记了内容指纹，而内容现在变了（"changed"，比如 detail 补了正文）。
  * 近邻是同范围余弦 ≥ RELATE_SIM 的 active 条目，不限来源和确认状态，用户用 ab relate 裁决过的对不再判。
- * 每对只判一次：新条目不以"同一轮待判或已判过、seq 比自己大"的条目为目标（轮到它们时已经以本条为目标判过了）。
+ * 每对只判一次：新条目不以"同一轮待判或已判过、seq 比自己大、且看得到本条"的条目为目标（轮到它们时已经以本条为目标判过了）。
  * 没有水位（从没跑过 ab work）时没有"新"条目，只剩内容变了的。
  *
  * 回填（ab relate --backfill，A3）：不看水位，从没判过、或判过但没记内容指纹的都算"新"，"内容变了"不算；
@@ -1376,7 +1376,8 @@ export function relateTodo(store: Store, backfill?: { projectId?: string }): Rel
     if (!ns) continue;
     const near = ns.filter((n) => {
       if (n.similarity < RELATE_SIM || userPairs.has(pairKey(p.id, n.prop.id))) return false;
-      const turnComesLater = why.get(p.id) === "new" && n.prop.seq > p.seq && (why.has(n.prop.id) || n.prop.judged !== null);
+      // 后来者看得到本条才会来判它：后写入的全局条目看不到项目条目，这一对只能由本条判
+      const turnComesLater = why.get(p.id) === "new" && n.prop.seq > p.seq && inProjectScope(n.prop, p) && (why.has(n.prop.id) || n.prop.judged !== null);
       return !turnComesLater;
     });
     if (near.length) items.push({ prop: p, neighbors: near.slice(0, RELATE_TOP).map((n) => n.prop) });
