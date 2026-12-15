@@ -13,7 +13,7 @@ export const RETENTION_DAYS = 90;
 /** 标题与条目正文的字面重合低于此值记为"标题不符"（只做提示，不丢引用）。 */
 export const TITLE_MATCH_MIN = 0.3;
 export const CITE_KEY = "cite";
-export const CITE_INSTRUCTION = "每个最终回答末尾单独一行写「记忆：简短标题 (8位id)；…」，只列实际影响结论或做法的记忆，包括常驻偏好、brief、主动查询和前几轮所得；看过、提到或驳斥的不算。没用上写「记忆：本轮未用」。";
+export const CITE_INSTRUCTION = "每个最终回答末尾单独一行写「记忆：简短标题 (8位id)；…」，只列这次专门用到、实际影响结论或做法的记忆，来自 brief、主动查询或前几轮都算；常驻偏好（agentbrain-prefs 里的）照做但不列；看过、提到或驳斥的不算。没用上写「记忆：本轮未用」。";
 
 export type InjectPath = "recall" | "brief" | "search" | "get" | "prefs";
 export type RecallOutcome = "hit" | "nohit" | "error";

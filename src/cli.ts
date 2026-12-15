@@ -312,10 +312,27 @@ async function runCliHook(command: "recall" | "capture", host: Host | undefined,
 }
 
 function recallFromHook(raw: Record<string, unknown>, t0: number): void {
-  if (typeof raw.prompt !== "string") return;
+  const compacted = raw.hook_event_name === "SessionStart" && raw.source === "compact";
+  if (!compacted && typeof raw.prompt !== "string") return;
   const cwd = typeof raw.cwd === "string" && raw.cwd ? raw.cwd : process.cwd();
   const store = open();
-  try { recallHook(store, raw, raw.prompt, cwd, t0); } finally { store.close(); }
+  try {
+    if (compacted) resendAfterCompact(store, raw, cwd, t0);
+    else recallHook(store, raw, raw.prompt as string, cwd, t0);
+  } finally { store.close(); }
+}
+
+/** 会话被压缩后，首轮发的偏好和引用说明可能已不在上下文里：压缩完立刻补发一次，正在做的这一轮也能用上。 */
+function resendAfterCompact(store: Store, raw: Record<string, unknown>, cwd: string, t0: number): void {
+  const ctx = telemetryCtx(store, raw, cwd);
+  const ids: string[] = [];
+  const prefs = guidanceBlock(store.project().props.values(), workerIdentity(ctx.transcript) === true, new Set(), ids);
+  const cite = citeEnabled(store.workDb);
+  const context = (prefs + (cite ? `<agentbrain-recall>\n${CITE_INSTRUCTION}\n</agentbrain-recall>\n` : "")).trimEnd();
+  if (!context) return;
+  writeHookContext(context, undefined, "SessionStart");
+  telemetry(() => recordRecall(store.workDb, ctx, "nohit", [], performance.now() - t0, cite, new Date(), ids));
+  if (ids.length) markUsed(store, ids);
 }
 
 async function cmdRecall(argv: string[]): Promise<void> {
@@ -412,9 +429,9 @@ function hookDeliveryState(store: Store, ctx: TelemetryCtx | null, retryAfter?: 
   return state;
 }
 
-function writeHookContext(additionalContext: string, session?: { worker: boolean | null; brief_present: boolean }): void {
+function writeHookContext(additionalContext: string, session?: { worker: boolean | null; brief_present: boolean }, hookEventName: "UserPromptSubmit" | "SessionStart" = "UserPromptSubmit"): void {
   process.stdout.write(JSON.stringify({
-    hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext },
+    hookSpecificOutput: { hookEventName, additionalContext },
     ...(session ? { agentbrain: { session } } : {}),
   }) + "\n");
 }

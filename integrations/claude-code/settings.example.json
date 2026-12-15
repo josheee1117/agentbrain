@@ -37,6 +37,18 @@
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ab recall --hook",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

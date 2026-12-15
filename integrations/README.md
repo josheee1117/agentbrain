@@ -110,7 +110,7 @@ Claude Code、Codex、Pi、opencode 和 agy 在用户发消息时调用 `ab reca
 
 ## Claude Code
 
-把 `integrations/claude-code/settings.example.json` 里的 `hooks.UserPromptSubmit` 合并进 `~/.claude/settings.json`。不要整文件覆盖，已有的 hooks 要保留。
+把 `integrations/claude-code/settings.example.json` 里的 `hooks.UserPromptSubmit` 和 `hooks.SessionStart`（只匹配 `compact`，会话压缩后补发偏好）合并进 `~/.claude/settings.json`。不要整文件覆盖，已有的 hooks 要保留。
 
 - 格式依据：<https://code.claude.com/docs/en/hooks>（2026-10-10 读）。`UserPromptSubmit` 不支持 matcher；JSON 输出里的 `hookSpecificOutput.additionalContext` 会作为 system reminder 放在 prompt 旁边。
 - 这个事件的命令默认超时 30 秒，样例设为 5 秒。超时时输出被丢弃，prompt 照常发出。
