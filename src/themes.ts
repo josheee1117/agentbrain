@@ -82,8 +82,8 @@ export function takeThemeBatch(todo: Proposition[], size: number): Proposition[]
 /**
  * 关系判定不会再来的条目：主题判定不再等它的 judged。两种：
  * 1. 孤立：没有近邻够得上关系门槛（RELATE_NEAR_SIM）；
- * 2. 被后来者判过：够得上门槛的近邻都比它晚写入、且已判过关系（或和它有用户裁决）。关系判定按"后到的那条去判先到的"做，
- *    先到的这条永远不会再被当主语判（work.ts relateTodo 的 turnComesLater），judged 一直是 null。
+ * 2. 被后来者判过：够得上门槛的近邻都比它晚写入、看得到它、且已判过关系（或和它有用户裁决）。关系判定按"后到的那条去判先到的"做，
+ *    先到的这条永远不会再被当主语判（work.ts relateTodo 的 turnComesLater），judged 一直是 null，或停在没记内容指纹的旧判定上。
  * 没有当前向量的条目不算（近邻还没算出来，关系判定可能会来）。background：后台排空用，见 byLater。
  */
 export function relateWontCome(store: Store, proj: Projection, p: Proposition, memo?: Map<string, boolean>, background = false): boolean {
@@ -91,9 +91,10 @@ export function relateWontCome(store: Store, proj: Projection, p: Proposition, m
   const hit = memo?.get(key);
   if (hit !== undefined) return hit;
   const ns = store.neighbors(p.id);
-  // 判过关系后内容变了的（judged 过期）关系判定会按 changed 再来，不算被后来者判过
+  // 判过关系后内容变了的（judged 过期）关系判定会按 changed 再来，不算被后来者判过；没记内容指纹的旧判定（input 为 null）比不出过期，和没判过一样处理
+  // 后来者看不到本条时（后写入的全局条目）它判不了这一对，关系判定会让本条自己来（relateTodo 同一规则）
   // 后台只认后台判的（不带运行 id）：后来者是 ab relate --backfill 判的，本条和它们一样算存量，留给 ab themes --backfill
-  const byLater = (n: { prop: Proposition }): boolean => p.judged === null && n.prop.seq > p.seq && n.prop.judged !== null && !(background && n.prop.judged.run);
+  const byLater = (n: { prop: Proposition }): boolean => (p.judged?.input ?? null) === null && n.prop.seq > p.seq && inProjectScope(n.prop, p) && n.prop.judged !== null && !(background && n.prop.judged.run);
   const settled = (n: { prop: Proposition }): boolean => byLater(n) || userPair(proj, p.id, n.prop.id);
   const out = ns !== null && !ns.some((n) => n.similarity >= RELATE_NEAR_SIM && !settled(n));
   memo?.set(key, out);
@@ -123,8 +124,8 @@ function latestRelationSeq(proj: Projection): Map<string, number> {
  * 留给显式的 ab themes --backfill（M3）：它的 member 事件带运行 id，可抽查、可整次撤销。
  */
 export function backgroundThemeTodo(proj: Projection, isolated?: (p: Proposition) => boolean, relateWatermark = Infinity): Proposition[] {
-  // 孤立条目只收关系判定上线（水位线）之后新增的、或判过关系后内容又变了的；更早的存量从没进过关系判定，一样留给 ab themes --backfill
-  const fresh = isolated && ((p: Proposition) => (p.seq > relateWatermark || p.judged !== null) && isolated(p));
+  // 孤立条目只收关系判定上线（水位线）之后新增的、或判过关系后内容又变了的；更早的存量（没进过关系判定，或只有没记指纹的旧判定）留给 ab themes --backfill
+  const fresh = isolated && ((p: Proposition) => (p.seq > relateWatermark || (p.judged?.input ?? null) !== null) && isolated(p));
   return themeTodo(proj, undefined, fresh).filter((p) => !(p.themed === null && p.judged?.run !== undefined));
 }
 

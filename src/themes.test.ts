@@ -17,10 +17,10 @@ import { relateInput, type MemberBody, type PropKind, type RememberBody } from "
 import * as intake from "./intake.ts";
 import { runRelateBackfill } from "./relate-backfill.ts";
 import { revertRun } from "./runs.ts";
-import { buildThemeItem, relateWontCome, themeTodo, THEME_BATCH } from "./themes.ts";
+import { backgroundThemeTodo, buildThemeItem, relateWontCome, themeTodo, THEME_BATCH } from "./themes.ts";
 import { formatThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
 import { ENV, FIX, MAIL, modelReply, matterVector, type ThemeQuestion } from "./theme-fixtures.ts";
-import { RELATE_WATERMARK_KEY, ensureRelateWatermark, runWork, runWorkDrain, type WorkDeps } from "./work.ts";
+import { RELATE_WATERMARK_KEY, ensureRelateWatermark, relateTodo, runWork, runWorkDrain, type WorkDeps } from "./work.ts";
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-themes-")));
 process.env.HOME = base;
@@ -931,5 +931,40 @@ test("先到的条目被后来者判过关系、自己永远不会当主语：�
   assert.equal(P.props.get(a)!.judged, null, "A 没当过主语");
   assert.notEqual(P.props.get(b)!.themed, null);
   assert.notEqual(P.props.get(a)!.themed, null, "A 也判过主题");
+  e.store.close();
+});
+
+test("项目条目遇到后写入的全局条目：全局条目看不到它，由项目条目自己当主语判关系，再判主题", async () => {
+  const e = env();
+  const p = e.put("#A 项目条目先到");
+  const g = e.putGlobal("#B 全局条目后到"); // 余弦 0.9，但 g 的近邻只看全局，轮不到它去判 p
+  const embedder = labelEmbed({ A: [1, 0, 0, 0], B: [0.9, Math.sqrt(1 - 0.81), 0, 0] });
+  const chat = fakeChat(e.clock, { themeReply: () => ({ themes: [], new_themes: [], reason: "各讲各的" }) });
+  await runWorkDrain(e.deps(chat, { embedder }), DRAIN);
+  const P = e.store.project();
+  assert.equal(chat.relateCalls, 1, "这一对由项目条目判一次");
+  assert.notEqual(P.props.get(p)!.judged, null, "项目条目当过主语");
+  assert.notEqual(P.props.get(p)!.themed, null, "项目条目判过主题");
+  assert.notEqual(P.props.get(g)!.themed, null, "全局条目判过主题");
+  assert.deepEqual(relateTodo(e.store), [], "判完不再回到待判");
+  e.store.close();
+});
+
+test("旧关系记录没记内容指纹、近邻都是判过的后来者：回填认得出它不会再判关系；水位线之前的后台不碰", async () => {
+  const e = env();
+  const a = e.put("#A 旧记录");
+  const b = e.put("#B 后来者");
+  const far = e.put("#S 不相近的条目");
+  await e.store.syncVectors(labelEmbed({ A: [1, 0, 0, 0], B: [0.9, Math.sqrt(1 - 0.81), 0, 0], S: [0, 0, 1, 0] }), "label-embed");
+  e.store.commit([{ kind: "relate", project_id: e.pid, session_id: null, target_id: a, body: { outcome: "refines", target: far, reason: "旧版", model: "fixture" } }], () => {});
+  e.judge(b, a);
+  const P = e.store.project();
+  assert.equal(P.props.get(a)!.judged?.input, null, "旧记录没有指纹");
+  assert.deepEqual(relateTodo(e.store, {}).map((x) => x.prop.id).filter((id) => id === a), [], "关系回填也不会再判它");
+  const backfill = themeTodo(P, undefined, (x) => relateWontCome(e.store, P, x)).map((x) => x.id);
+  assert.ok(backfill.includes(a), "主题回填看得到它");
+  const watermark = P.props.get(far)!.seq;
+  const background = backgroundThemeTodo(P, (x) => relateWontCome(e.store, P, x, undefined, true), watermark).map((x) => x.id);
+  assert.ok(!background.includes(a), "存量留给回填，后台不碰");
   e.store.close();
 });
