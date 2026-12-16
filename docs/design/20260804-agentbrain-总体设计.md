@@ -876,7 +876,7 @@ T3 输入按以下顺序处理，读取和来源展开共用结果：
   → secret/PII/path sanitizer（送模型前）
   → neighbor lookup / dedup context + 项目背景（仓库文档、pm 档案、已确认记忆）
   → LLM extractor（第 1 层，只生成 Proposal）
-  → 确定性校验：引文逐字、角色、锚点、种类、sanitizer（写 L1 前再跑一次）；worker 派活提示与 Claude 合成的用户轮（`turnOrigin=host_synthetic`）不能当用户原话，按 `worker_prompt` 丢弃
+  → 确定性校验：引文逐字、角色、锚点、种类、sanitizer（写 L1 前再跑一次）
   → 每条候选单独近邻复查 → 关系判定
   → curator decision（准入矩阵，§8.4）
   → append L1 + 窗口完成 + checkpoint 推进（同一事务）
@@ -3390,7 +3390,6 @@ backup/export 与 schema migration 在出现第一次 schema 变更时再冻结�
 
 ## 21. 修订记录
 
-- 2026-12-16 程序代发的消息不算用户原话（pm 需求 `agentbrain/2026-12-16-user-quote-origin`）：Claude 桌面端从旧会话开新会话时首条 user 消息由宿主生成（`turnOrigin: "host_synthetic"`）。`src/transcript.ts` 的 `Turn` 加可选 `synthetic?: true`，`readClaude` 只按该字段标记（轮次保留、角色仍是 user）；`src/extract.ts` 证据校验对 `win.worker || turn.synthetic` 的用户轮沿用 `worker_prompt` 丢弃，同一会话后来的 `human` 用户轮照常算证据。`human`、`sdk`、`scheduled` 与缺失字段不改行为；不加配置、事件、表、命令，不改提示词，`SCHEMA_VERSION` 不变；存量不回溯。
 - 2026-12-01 用户定稿知识层（pm 需求 `agentbrain/2026-12-01-knowledge-layer`，方案第 3 版经 gpt-6.2-astra 两轮反方评审）。§5.1 改为 L1 证据 / L2 条目 / L3 知识，原"运行索引层 L3"改名检索索引；新增 §5.7 知识层：条目指纹 `fp` 代替 `seq` 作版本、多目标关系、主题与成员事件、确定性标脏、原句优先的 `derive` 知识版本、条件覆盖与忠实度校验、早停与比较后发布、自动生效加变更通知与回退、清除按关系与成员判定反查、search 先列知识、brief 逐要点判资格。§9.4.5 关系判定扩到新增和变更条目、不限来源，模型建议与用户确认分开，已确认条目不被自动归档或替代。§10.3 交付层改名注入档位。§11.10.2 场景标签扩到全部种类。§16 TencentDB 内容抽象层改为派生知识层吸收。A1 已实现（条目指纹 `fp`、关系判定输入指纹 `relateInput` 与 `Proposition.judged`、投影输出全部关系对 `Projection.relations`、删掉 `Proposition.related`）。S1 已实现（场景标签对四种 kind 开放：抽取提示词与解析、`ab work` 入库、`ab synthesize`、`ab remember --scene`、`ab tag --scene`、`ab search --scene [--kind]`；brief 场景段改收规则和坑并改名「场景规则与坑（<场景>）：」，无场景时索引行改名「场景条目：」并按全部种类计数；§10.3 档位名 L0–L3 在代码与输出里改成红线 / 常驻 / 按需 / 草稿。存量未回填，归数据线 M1）；A2 已实现（第 2 层关系判定扩到全部来源和确认状态，覆盖水位 `relate_watermark_seq` 挡住存量，模型判定不归档、不替代已确认条目也不覆盖用户 `ab relate` 的裁决，`Relation.source` 加 `"user"`、`Proposition.supersedes_by_relate`，收件箱新增疑似重复和建议替代；存量判定归数据线 M2 / A3）；其余未写代码。
 - 2026-12-02 A2b 已实现：关系判定第 2 层一题多目标（`relations` 数组、`parseRelate` 返回每题结论数组并兼容旧单值格式、`applyVerdicts` 每目标一条 relate 且只做一次合并），提示词版本 `d3b986c0e00e` → `06bb263e0114`；写法见 §9.4.5 修订段"多目标"。
 - 2026-12-02 A2 审查修复（修 A2 向内重要 1、向外重要 1/2/4 与次要）：详见 §9.4.5 修订段"A2 审查修复"；`recallable` 多了一个参数（模型重复集合）。
