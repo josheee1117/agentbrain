@@ -553,8 +553,8 @@ export function validate(raw: unknown, win: ExtractWindow, neighbors: Propositio
         continue;
       }
       let kept = quote;
-      if (turn.role === "user" && win.worker) {
-        evDrop("worker_prompt"); // worker 会话的 user 轮是父 agent 的派活提示，不是用户原话
+      if (turn.role === "user" && (win.worker || turn.synthetic)) {
+        evDrop("worker_prompt"); // worker 派活提示与宿主合成的用户轮（Claude host_synthetic）都不是用户原话
         continue;
       }
       if (turn.role === "user") {

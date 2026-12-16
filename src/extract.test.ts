@@ -235,6 +235,20 @@ test("用户轮里贴进来的代码块、标签块、引用行不算用户的�
   assert.equal(v3.evidenceDropped.quote_not_own, undefined);
 });
 
+test("synthetic 用户轮（宿主合成的首条消息）的证据以 worker_prompt 丢弃；后来用户自己的话照常算", () => {
+  const w: ExtractWindow = { context: [], turns: [
+    { anchor: "u1", role: "user", text: "这个会话是从上一个会话开出来的，接着做", synthetic: true },
+    { anchor: "u2", role: "user", text: "以后 hook 命令都用 node 的绝对路径" },
+  ] };
+  const v = validate({ candidates: [
+    { ...good, text: "会话接着做", why: "宿主自动生成的开场白，不是用户自己说的", evidence: [{ anchor: "#1", role: "user", quote: "这个会话是从上一个会话开出来的" }] },
+    { ...good, evidence: [{ anchor: "#2", role: "user", quote: "以后 hook 命令都用 node 的绝对路径" }] },
+  ] }, w, [], "w-synthetic");
+  assert.deepEqual(v.evidenceDropped, { worker_prompt: 1 });
+  assert.deepEqual(v.dropped, { no_evidence: 1 });
+  assert.deepEqual(v.candidates.map((c) => c.text), [good.text]);
+});
+
 test("prompt 讲明一次性授权与贴进来的内容不能记", () => {
   const sys = buildMessages(win, { name: "p", docs: "", registry: "", confirmed: "" }, [])[0].content!;
   assert.match(sys, /一次性的执行授权/);

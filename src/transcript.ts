@@ -22,6 +22,8 @@ export interface Turn {
   reply?: string;
   /** 已完成的最终回答；进度、工具继续、模型失败的轮不设（缺省即不是最终回答）。 */
   final?: boolean;
+  /** 宿主合成的用户轮（Claude turnOrigin=host_synthetic）：轮次保留、角色仍是 user，证据校验按 worker_prompt 丢弃。 */
+  synthetic?: true;
 }
 
 type Part = string | { call: string };
@@ -205,13 +207,13 @@ class Builder {
   stripped = 0;
   aliases = new Map<string, string | null>();
   abCalls = new Set<string>();
-  push(anchor: string, role: TurnRole, parts: Part[], ts?: unknown, final = false): void {
+  push(anchor: string, role: TurnRole, parts: Part[], ts?: unknown, final = false, synthetic = false): void {
     const joined = parts.map((p) => (typeof p === "string" ? p : p.call)).filter(Boolean).join("\n");
     const s = stripInjected(joined);
     this.stripped += s.stripped;
     const at = typeof ts === "string" && Number.isFinite(Date.parse(ts)) ? new Date(ts).toISOString() : undefined;
     const reply = role === "assistant" ? { reply: parts.filter((p): p is string => typeof p === "string").join("\n").trim(), ...(final ? { final: true } : {}) } : {};
-    if (s.text) this.turns.push({ anchor, role, text: s.text, ...(at ? { ts: at } : {}), ...reply });
+    if (s.text) this.turns.push({ anchor, role, text: s.text, ...(at ? { ts: at } : {}), ...reply, ...(synthetic && role === "user" ? { synthetic: true as const } : {}) });
   }
   call(id: unknown, name: string, input: unknown): Part {
     const c = callLine(name, input);
@@ -253,9 +255,10 @@ function readClaude(lines: any[], b: Builder): void {
       b.aliases.set(e.uuid, b.turns.length ? b.turns[b.turns.length - 1].anchor : null);
       continue;
     }
+    const synthetic = e.type === "user" && e.turnOrigin === "host_synthetic";
     const content = e.message?.content;
     if (typeof content === "string") {
-      b.push(e.uuid, e.type, [content], e.timestamp, e.message?.stop_reason === "end_turn");
+      b.push(e.uuid, e.type, [content], e.timestamp, e.message?.stop_reason === "end_turn", synthetic);
       continue;
     }
     if (!Array.isArray(content)) continue;
@@ -270,7 +273,7 @@ function readClaude(lines: any[], b: Builder): void {
         parts.push(b.output(c.tool_use_id, blockText(c.content), c.is_error === true));
       }
     }
-    b.push(e.uuid, tool ? "tool" : e.type, parts, e.timestamp, e.message?.stop_reason === "end_turn");
+    b.push(e.uuid, tool ? "tool" : e.type, parts, e.timestamp, e.message?.stop_reason === "end_turn", synthetic);
   }
 }
 

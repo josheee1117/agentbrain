@@ -175,6 +175,51 @@ test("会话静置后抽出一条未确认提议；编造引文的候选被丢�
   assert.match(ctx, /业务：个人记忆系统/, "pm 档案进了上下文");
 });
 
+test("Claude 首条 turnOrigin=host_synthetic：引它的证据以 worker_prompt 丢弃、不入库；引后面 human 轮的规则入库", async () => {
+  const e = env();
+  const f = e.transcript("s-synth", [
+    { type: "user", uuid: "u1", turnOrigin: "host_synthetic", message: { role: "user", content: "上一个会话的总结：接着完成记忆抽取的修复" } },
+    { type: "user", uuid: "u2", turnOrigin: "human", message: { role: "user", content: "以后 hook 命令都写 node 绝对路径，别依赖 PATH" } },
+  ]);
+  e.register("s-synth", f);
+  const first = { ...RULE, text: "会话开场要求接着完成抽取修复", why: "宿主替用户写了首条消息，不是用户自己说的", evidence: [{ anchor: "#1", role: "user", quote: "接着完成记忆抽取的修复" }] };
+  const second = { ...RULE, evidence: [{ anchor: "#2", role: "user", quote: "以后 hook 命令都写 node 绝对路径" }] };
+  const chat = fakeChat(() => json({ candidates: [first, second] }));
+  const r = await runWork(e.deps(chat), { sweep: false, dryRun: false });
+  assert.equal(r.windows.done, 1);
+  assert.equal(r.receipt.proposals, 1);
+  assert.deepEqual(r.receipt.dropped, { no_evidence: 1 });
+  assert.deepEqual(r.receipt.evidence_dropped, { worker_prompt: 1 });
+  const rows = e.store.workDb.prepare("SELECT body FROM events WHERE kind = 'remember' ORDER BY seq").all() as { body: string }[];
+  assert.deepEqual(rows.map((row) => JSON.parse(row.body).text), [RULE.text]);
+  assert.deepEqual(props(e.store).map((p) => p.text), [RULE.text]);
+});
+
+test("Claude 首条 turnOrigin=human/sdk/缺失照常入库；human 正文以 system-reminder 开头时后半段用户原话照常算证据", async () => {
+  const cases = [
+    { name: "human", origin: "human", content: "以后 hook 命令都写 node 绝对路径", quote: "以后 hook 命令都写 node 绝对路径" },
+    { name: "sdk", origin: "sdk", content: "以后 hook 命令都写 node 绝对路径", quote: "以后 hook 命令都写 node 绝对路径" },
+    { name: "missing", origin: undefined, content: "以后 hook 命令都写 node 绝对路径", quote: "以后 hook 命令都写 node 绝对路径" },
+    { name: "reminder", origin: "human", content: "<system-reminder>这是宿主注入的提醒，不是用户输入</system-reminder>\n以后汇报只写在回复正文里", quote: "以后汇报只写在回复正文里" },
+  ];
+  for (const c of cases) {
+    const e = env();
+    const line: Record<string, unknown> = { type: "user", uuid: "u1", message: { role: "user", content: c.content } };
+    if (c.origin !== undefined) line.turnOrigin = c.origin;
+    e.register(`s-${c.name}`, e.transcript(`s-${c.name}`, [line]));
+    const chat = fakeChat(() => json({ candidates: [{ ...RULE, text: `规则-${c.name}`, evidence: [{ anchor: "#1", role: "user", quote: c.quote }] }] }));
+    const r = await runWork(e.deps(chat), { sweep: false, dryRun: false });
+    assert.equal(r.receipt.proposals, 1, c.name);
+    assert.deepEqual(r.receipt.evidence_dropped, {}, c.name);
+    const rows = e.store.workDb.prepare("SELECT body FROM events WHERE kind = 'remember'").all() as { body: string }[];
+    assert.equal(rows.length, 1, c.name);
+    const body = JSON.parse(rows[0].body);
+    assert.equal(body.text, `规则-${c.name}`, c.name);
+    assert.equal(body.evidence[0].quote, c.quote, c.name);
+    e.store.close();
+  }
+});
+
 test("没有新内容不再调模型；L1 不因重跑而重复（幂等）", async () => {
   const e = env();
   e.register("s1", e.transcript("s1", [user("u1", "以后 hook 命令都写 node 绝对路径")]));

@@ -4,6 +4,7 @@
 - 会话捕获与坐标登记 (`ab capture --hook`)，登记会话坐标与定位点，SessionEnd 异步拉起后台抽取
 - Codex 压缩会话读时解析（§7.6）：`.jsonl.zst` 读取时解压、不迁移数据，解压前先查完整性（Node 对截断帧不报错），每次读都过准入
 - 会话静置与结束抽取：基于 LLM（DashScope `qwen-plus`）提取候选命题，引文逐字核对，两次脱敏
+- Claude 合成的用户轮：`readClaude` 只认 `turnOrigin === "host_synthetic"` 并给该轮标 `Turn.synthetic`（角色仍是 user、轮次保留）；`extract.ts` 证据校验把它与 worker 派活提示同按 `worker_prompt` 丢弃，同一会话后来 `human`/`sdk`/缺失来源的用户轮照常算证据。由 `src/transcript.test.ts`、`src/extract.test.ts`、`src/work.test.ts` 覆盖
 - 代码只读核验与转正 (`ab work --sweep`)：只读检查代码仓库，验证未确认的坑与事实是否属实，对得上则自动转正
 - 话题模式与断点续抽 (`ab work --session ... [--redo]`, `ab work --runs`, `ab work --undo`)
 - 普通抽取窗口遇到非限流的 embedding 故障时，用 FTS 查近邻，按规范化标题和正文去重。有效候选入库后立即可搜，窗口完成。后一次 `ab work` 在服务恢复时补向量并继续关系判定。

@@ -239,6 +239,25 @@ test("Claude：上下文压缩后写进来的摘要（isCompactSummary）不当�
   assert.equal(r.stripped, 1);
 });
 
+test("Claude：turnOrigin=host_synthetic 的用户轮标 synthetic（角色仍是 user），human/sdk/缺失不标", () => {
+  const p = file("turn-origin.jsonl", [
+    { type: "user", uuid: "u1", turnOrigin: "host_synthetic", message: { role: "user", content: "这是程序代发的首条消息" } },
+    { type: "user", uuid: "u2", turnOrigin: "host_synthetic", message: { role: "user", content: [{ type: "text", text: "数组形式的程序代发消息" }] } },
+    { type: "user", uuid: "u3", turnOrigin: "human", message: { role: "user", content: "用户自己说的话" } },
+    { type: "user", uuid: "u4", turnOrigin: "sdk", message: { role: "user", content: "其他客户端发来的话" } },
+    { type: "user", uuid: "u5", message: { role: "user", content: "旧版记录没有来源字段" } },
+  ]);
+  const turns = cleanTranscript("claude", p).turns;
+  assert.deepEqual(turns.map((t) => [t.anchor, t.role, t.synthetic === true]), [
+    ["u1", "user", true],
+    ["u2", "user", true],
+    ["u3", "user", false],
+    ["u4", "user", false],
+    ["u5", "user", false],
+  ]);
+  assert.equal("synthetic" in turns[2], false, "非 host_synthetic 不写字段");
+});
+
 test("Claude：额度用尽等 API 错误时宿主写的 <synthetic> 提示不算助手回复", () => {
   const p = file("c-err.jsonl", [
     { type: "user", uuid: "u1", timestamp: "2026-10-21T07:51:20.000Z", message: { role: "user", content: "问题" } },
