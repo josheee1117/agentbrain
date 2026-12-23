@@ -2,7 +2,7 @@
  * 知识层读路径（单 41，设计 §5.7"读路径"）：ab search 先列的主题、ab inbox 的"知识更新"。都是对投影的纯读，不写库。
  * brief 的逐要点资格在 brief.ts（要用同一份条目资格判断）。
  */
-import type { KnowledgePoint, Projection, Scene, Theme } from "./l2.ts";
+import type { KnowledgePoint, Projection, Theme } from "./l2.ts";
 
 export const SEARCH_MAX_THEMES = 5;
 export const KNOWLEDGE_UPDATE_DAYS = 7;
@@ -23,22 +23,6 @@ export function themesOfHits(proj: Projection, hitIds: readonly string[], inScop
     .sort((a, b) => b.n - a.n || (a.theme.id < b.theme.id ? -1 : 1))
     .slice(0, max)
     .map((x) => x.theme);
-}
-
-/**
- * --scene：范围内有匹配要点的主题，带匹配的要点数。逐要点按读时的引用条目判：全部还是 active、全部在范围内（全局主题不能把别的项目的要点带进来）、
- * 引用条目的实时场景并集含所给场景；任一引用条目没有场景，整个要点就是全阶段（和 knowledge.ts 的 scenesOf 同一规则），不算进具体场景。
- */
-export function themesOfScenes(proj: Projection, scenes: readonly Scene[], inScope: InScope): { theme: Theme; points: number }[] {
-  const qualifies = (p: KnowledgePoint): boolean => {
-    const cites = p.cites.map((id) => proj.props.get(id));
-    return cites.length > 0 && cites.every((c) => c !== undefined && c.state === "active" && inScope(c.project_id)) && cites.every((c) => c!.scenes.length > 0) && cites.some((c) => c!.scenes.some((s) => scenes.includes(s)));
-  };
-  return [...proj.themes.values()]
-    .filter((t) => live(t) && inScope(t.project_id) && t.knowledge)
-    .map((theme) => ({ theme, points: theme.knowledge!.points.filter(qualifies).length }))
-    .filter((x) => x.points > 0)
-    .sort((a, b) => (a.theme.id < b.theme.id ? -1 : 1));
 }
 
 /** 主题一行：id、标题、要点数；标脏时标"更新中"（读的是上一版）。points 不给就取当前版全部要点数。 */

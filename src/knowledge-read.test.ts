@@ -15,7 +15,6 @@ import { relateInput, type MemberBody, type PropKind, type RememberBody, type Sc
 import { knowledgeTodo, pinPreviousKnowledge, publishKnowledge } from "./knowledge.ts";
 import { knowledgeUpdates } from "./knowledge-read.ts";
 import { brief } from "./brief.ts";
-import { themesOfScenes } from "./knowledge-read.ts";
 import { purge } from "./admin.ts";
 import { logInjections, parseAbUsed, scanSession, setCite } from "./telemetry.ts";
 import { runLifecyclePass } from "./lifecycle.ts";
@@ -281,7 +280,7 @@ test("ab search：先列主题（每条一行：id、标题、要点数，标脏
   assert.match(r.out, /ab get <主题 id>/);
 });
 
-test("ab search --scene code：先列有匹配要点的主题（要点数是匹配的要点），再列该场景的条目", async () => {
+test("ab search --scene 不再列主题：不带 --kind 只报其余种类条数，--kind 才列该种类条目", async () => {
   const c = cliEnv();
   const s = c.open();
   const k = mk(s);
@@ -296,12 +295,18 @@ test("ab search --scene code：先列有匹配要点的主题（要点数是匹�
   s.close();
   const r = await c.ab(["search", "--scene", "code"]);
   assert.equal(r.code, 0, r.err);
-  assert.match(r.out, /\[th000001\] 开发主题（2 个要点）/);
-  assert.doesNotMatch(r.out, /th000002|th000003/);
-  assert.ok(r.out.indexOf("th000001") < r.out.indexOf(`[${a.slice(0, 8)}]`), "先知识后条目");
-  const test = await c.ab(["search", "--scene", "test"]);
-  assert.match(test.out, /\[th000001\] 开发主题（1 个要点）/, "要点场景含 test 的才算，数的是匹配的要点");
-  assert.match(test.out, /\[th000002\] 测试主题（1 个要点）/);
+  assert.doesNotMatch(r.out, /知识（主题）|th000001|th000002|th000003/, "不带 --kind 不再列主题");
+  assert.doesNotMatch(r.out, /开发坑甲|开发坑乙/);
+  assert.match(r.out, /其余 2 条：[^\n]*坑 2 条/);
+  const pit = await c.ab(["search", "--scene", "code", "--kind", "pitfall"]);
+  assert.equal(pit.code, 0, pit.err);
+  assert.match(pit.out, /开发坑甲/);
+  assert.match(pit.out, /开发坑乙/);
+  assert.doesNotMatch(pit.out, /测试坑丙|无场景坑丁/);
+  const test = await c.ab(["search", "--scene", "test", "--kind", "pitfall"]);
+  assert.match(test.out, /开发坑乙/);
+  assert.match(test.out, /测试坑丙/);
+  assert.doesNotMatch(test.out, /开发坑甲|无场景坑丁/);
 });
 
 test("ab knowledge revert：钉回上一版，ab get 标明；ab inbox 的知识更新列出增删；非法参数一行报错", async () => {
@@ -349,7 +354,7 @@ test("ab knowledge revert：钉回上一版，ab get 标明；ab inbox 的知识
 const asOf = (store: Store, id: string) => store.project().props.get(id)!;
 const alphaLines = (out: string) => out.split("\n");
 
-test("exp1 红线与单场景规则不被普通要点挤掉：9 个泛化要点 + 红线规则，--worker --scene review 首条仍是红线，放不下的只计一次", () => {
+test("exp1 用户确认的红线与单场景规则全部保留：10 条规则全出、红线排首条，不被要点折叠", () => {
   const store = new Store(":memory:", ":memory:");
   const k = mk(store);
   const red = k.put("红线 不准删生产库", { kind: "rule", global: true, forWorkers: true, scenes: ["review"] });
@@ -360,8 +365,9 @@ test("exp1 红线与单场景规则不被普通要点挤掉：9 个泛化要点 
   const out = brief(store, alpha, "alpha", true, [], ["review"]);
   const rows = alphaLines(out).filter((l) => l.startsWith("- ["));
   assert.match(rows[0], /红线 不准删生产库/, "场景段首条是红线规则");
-  assert.equal(rows.length, 8, "条数上限 8 不变");
-  assert.match(out, /场景还有 2 条放不下/, "10 个候选放 8 个，只计一次 hidden");
+  assert.equal(rows.length, 10, "用户确认的规则不受 8 条上限");
+  assert.doesNotMatch(out, /场景还有 \d+ 条放不下/);
+  for (const id of generic) assert.ok(out.includes(`[${id.slice(0, 8)}]`), id);
   store.close();
 });
 
@@ -506,23 +512,6 @@ test("exp4 旧库里已有的钉回版（会话只有当前的）清除时按 pi
   store.close();
 });
 
-test("exp5 search --scene：全局主题不把别的项目的要点带进来；成员归档后重算前也不列已失效要点", () => {
-  const store = new Store(":memory:", ":memory:");
-  const k = mk(store);
-  const g1 = k.put("全局规则 一", { kind: "rule", global: true, scenes: ["review"] });
-  const g2 = k.put("全局规则 二", { kind: "rule", global: true });
-  const betaPid = store.ensureProject("beta");
-  const other = store.remember(betaPid, null, false, { kind: "pitfall", text: "beta 的坑 review 用", scenes: ["review"], confirmed: true, origin: "manual", basis: "user_directive", evidence: [], source });
-  k.theme("th000001", "混合主题", g1, g2, other);
-  k.publishAll();
-  const alphaOnly = (id: string | null) => id === null || id === k.pid;
-  const hit = themesOfScenes(store.project(), ["review"], alphaOnly);
-  assert.deepEqual(hit.map((x) => [x.theme.id, x.points]), [["th000001", 1]], "只数范围内的全局要点，beta 的要点不算");
-  store.lifecycle("archive", g1, null);
-  assert.equal(themesOfScenes(store.project(), ["review"], alphaOnly).length, 0, "引用的条目归档后，标脏未重算也不列");
-  store.close();
-});
-
 test("exp5 撤销生成上一版的批量运行后，钉回它的版本跟着失效", () => {
   const store = new Store(":memory:", ":memory:");
   const k = mk(store);
@@ -558,19 +547,5 @@ test("次要 1 跨段的要点归到更窄的段：全局规则与项目坑合�
   const at = lines.findIndex((l) => l.includes("（主题 th000001）"));
   if (at >= 0) assert.ok(proj >= 0 && at > proj, "要点在项目段里");
   assert.ok(glob < 0 || at < 0 || at > glob);
-  store.close();
-});
-
-test("S1 search --scene：要点引用里有一条没有场景，整个要点就是全阶段，不算进任何具体场景（和 knowledge.ts 的 scenesOf 同一规则）", () => {
-  const store = new Store(":memory:", ":memory:");
-  const k = mk(store);
-  const a = k.put("坑甲 同一件事说法一", { scenes: ["review"] });
-  const b = k.put("坑乙 同一件事说法二"); // 无场景 = 全阶段
-  k.theme("th000001", "同一件事", a, b);
-  k.duplicate(b, a);
-  k.publishAll();
-  const pts = store.project().themes.get("th000001")!.knowledge!.points;
-  assert.ok(pts.some((p) => p.cites.includes(a) && p.cites.includes(b)), "夹具：a、b 在同一个要点里");
-  assert.deepEqual(themesOfScenes(store.project(), ["review"], () => true), [], "混合要点不算 review");
   store.close();
 });

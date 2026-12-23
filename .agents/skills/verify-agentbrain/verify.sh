@@ -252,7 +252,7 @@ db.close();
     step cli-scene-search-mixed bash -c "! env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene code 测试 >/dev/null 2>&1"
     step cli-scene-search-archived bash -c "! env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene code --archived >/dev/null 2>&1"
     step cli-scene-remember-unconfirmed env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" remember --global --kind rule --text "未确认场景规则（verify）" --summary "场景标签" --scene code
-    step cli-scene-search-unconfirmed env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" search --scene code
+    step cli-scene-search-unconfirmed env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" search --scene code --kind rule
     step cli-scene-search-unconfirmed-mark bash -c "grep -qE '\[未确认.*\].*未确认场景规则（verify）' '$EV/cli-scene-search-unconfirmed.log'"
     # 2026-12-01：场景对全部种类开放。坑进场景段、决定只在 search 里列、tag 对坑开放（§11.10.2）
     drive_scene_pitfall(){
@@ -267,7 +267,7 @@ db.close();
     step cli-scene-brief-test bash -c "(cd '$REPO' && env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' brief --scene test) > '$EV/cli-scene-brief-test.log' 2>&1; grep -qF '场景规则与坑（测试）：' '$EV/cli-scene-brief-test.log' && grep -qF '场景坑：测试先起测试环境（verify）' '$EV/cli-scene-brief-test.log'"
     step cli-scene-brief-test-decision-out bash -c "! grep -qF '场景决定：验收走真实环境（verify）' '$EV/cli-scene-brief-test.log'"
     step cli-scene-brief-test-general-out bash -c "! grep -B100 '场景规则与坑（测试）：' '$EV/cli-scene-brief-test.log' | grep -qF '场景坑：测试先起测试环境（verify）'"
-    step cli-scene-search-test bash -c "(cd '$REPO' && env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene test) > '$EV/cli-scene-search-test.log' 2>&1; grep -qF '场景坑：测试先起测试环境（verify）' '$EV/cli-scene-search-test.log' && grep -qF '场景决定：验收走真实环境（verify）' '$EV/cli-scene-search-test.log'"
+    step cli-scene-search-test bash -c "(cd '$REPO' && env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene test) > '$EV/cli-scene-search-test.log' 2>&1; grep -qF '其余 2 条：坑 1 条、决定 1 条' '$EV/cli-scene-search-test.log' && ! grep -qF '场景坑：测试先起测试环境（verify）' '$EV/cli-scene-search-test.log' && (cd '$REPO' && env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene test --kind decision) > '$EV/cli-scene-search-test-decision.log' 2>&1 && grep -qF '场景决定：验收走真实环境（verify）' '$EV/cli-scene-search-test-decision.log'"
     step cli-scene-search-test-kind bash -c "(cd '$REPO' && env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search --scene test --kind pitfall) > '$EV/cli-scene-search-test-kind.log' 2>&1; grep -qF '场景坑：测试先起测试环境（verify）' '$EV/cli-scene-search-test-kind.log' && ! grep -qF '场景决定：验收走真实环境（verify）' '$EV/cli-scene-search-test-kind.log'"
     step cli-scene-tag-pitfall env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" tag "$SCENE_PIT_ID" --scene code
     # 边界报错：未知场景值、未知 --kind、场景与 guidance 互斥

@@ -3,16 +3,18 @@ import type { Store } from "./store.ts";
 import { SCENES, type KnowledgePoint, type PropKind, type Projection, type Proposition, type Scene, type Theme } from "./l2.ts";
 import { isRegistryHome, loadRegistry, resolveProject } from "./registry.ts";
 import { active, disputed, short, stalePrefix, TRUST_LABEL } from "./present.ts";
-import { staleBlocked, staleWarning } from "./visibility.ts";
+import { staleBlocked, staleWarning, trustOf } from "./visibility.ts";
 import { reviewList } from "./expiry.ts";
 import { BriefError, briefInboxBlock } from "./inbox.ts";
 
 export { BriefError };
 
 export const BRIEF_MAX_CHARS = 2000;
-/** 场景段的单独预算（§11.10，写死的常量；整个 brief 的上限是两段之和）。 */
-export const BRIEF_SCENE_MAX_CHARS = 3000;
-/** 每个场景被动注入的规则与坑上限（Progressive Disclosure）：高信号核心留 brief，长尾走按需触发器。 */
+/** 场景段的硬上限（用户确认规则全列 + 其余条目补位 + 触发器）。 */
+export const BRIEF_SCENE_MAX_CHARS = 7000;
+/** 场景段里其余条目（非用户确认的规则与坑）沿用原来的字数预算。 */
+export const BRIEF_SCENE_REST_MAX_CHARS = 3000;
+/** 其余条目每个场景被动注入的条数上限（Progressive Disclosure）。 */
 export const BRIEF_SCENE_MAX_RULES = 8;
 export const BRIEF_WORKER_GLOBAL_MAX_RULES = 8;
 
@@ -74,17 +76,23 @@ interface Candidate {
  * 再吃条数和字数预算：普通要点挤不掉红线规则；放不下的候选只计一次 hidden。
  * covered 是所有合格要点引用的条目：它们以要点出现，不再单独成行。
  */
+/** 条目的单行候选（包含红线、场景数、序号，供统一排序）。 */
+function rowCandidate(p: Proposition): Candidate {
+  // §12.6.7 T1：不是用户确认的条目标出转正来源；没标的就是用户确认过的（见 TRUST_LEGEND）
+  const trust = p.confirmed_by && p.confirmed_by !== "user" ? `（${TRUST_LABEL[p.confirmed_by]}）` : "";
+  const line = `- [${short(p.id)}] ${stalePrefix(p)}${p.text.split(/\n+/).map((s) => s.trim()).filter(Boolean).join(" / ")}${trust}${disputed(p)}\n`;
+  return { redline: p.redline, minScenes: p.scenes.length, seq: p.seq, line, ids: [p.id] };
+}
+
+const byCandidateOrder = (bySpecificity: boolean) => (a: Candidate, b: Candidate): number =>
+  (Number(b.redline) - Number(a.redline)) || (bySpecificity ? (a.minScenes - b.minScenes) || (b.seq - a.seq) : b.seq - a.seq);
+
 function lines(list: Proposition[], kinds: PropKind[], budget: number, used: string[], maxItems = Infinity, bySpecificity = false, points: PointRow[] = [], covered: ReadonlySet<string> = new Set()): { text: string; hidden: number } {
   const rowCands = list
     .filter((p) => kinds.includes(p.kind) && !covered.has(p.id))
-    .map((p): Candidate => {
-      // §12.6.7 T1：不是用户确认的条目标出转正来源；没标的就是用户确认过的（见 TRUST_LEGEND）
-      const trust = p.confirmed_by && p.confirmed_by !== "user" ? `（${TRUST_LABEL[p.confirmed_by]}）` : "";
-      const line = `- [${short(p.id)}] ${stalePrefix(p)}${p.text.split(/\n+/).map((s) => s.trim()).filter(Boolean).join(" / ")}${trust}${disputed(p)}\n`;
-      return { redline: p.redline, minScenes: p.scenes.length, seq: p.seq, line, ids: [p.id] };
-    });
+    .map(rowCandidate);
   const pointCands = points.map((r): Candidate => ({ redline: r.redline, minScenes: Math.min(...r.cites.map((c) => c.scenes.length)), seq: r.seq, line: pointLine(r), ids: r.cites.map((c) => c.id) }));
-  const queue = [...pointCands, ...rowCands].sort((a, b) => (Number(b.redline) - Number(a.redline)) || (bySpecificity ? (a.minScenes - b.minScenes) || (b.seq - a.seq) : b.seq - a.seq));
+  const queue = [...pointCands, ...rowCands].sort(byCandidateOrder(bySpecificity));
   let text = "";
   let shown = 0;
   let hidden = 0;
@@ -401,18 +409,31 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
   if (sceneRows.length) {
     const rawTrigger = buildSceneTriggerLine(onDemandInScope, scenes);
     const triggerCost = rawTrigger ? rawTrigger.length + 2 : 0;
-    const got = lines(
-      sceneRows,
-      ["rule", "pitfall"],
-      Math.max(0, BRIEF_SCENE_MAX_CHARS - sceneTitle.length - 1 - SCENE_OVERHEAD_RESERVE - triggerCost),
-      used,
-      BRIEF_SCENE_MAX_RULES,
-      true,
-      pointsFor[sections.length],
-      covered,
+    // 场景段先全列用户确认过的规则（不受 8 条上限），再用原有 8 条 / 3000 字预算补其余条目；整段硬上限 7000 字。
+    const hardBudget = Math.max(0, BRIEF_SCENE_MAX_CHARS - sceneTitle.length - 1 - triggerCost - SCENE_OVERHEAD_RESERVE);
+    const userRuleIds = new Set(sceneRows.filter((p) => p.kind === "rule" && trustOf(p) === "user").map((p) => p.id));
+    const userRules = sceneRows.filter((p) => userRuleIds.has(p.id)).map(rowCandidate).sort(byCandidateOrder(true));
+    const restRows = sceneRows.filter((p) => !userRuleIds.has(p.id));
+    const scenePoints = pointsFor[sections.length].filter((r) => !r.cites.some((c) => userRuleIds.has(c.id)));
+    const sceneCovered = new Set(scenePoints.flatMap((r) => r.cites.map((c) => c.id)));
+    let sceneText = "";
+    let usedLen = 0;
+    let hidden = 0;
+    for (const c of userRules) {
+      if (usedLen + c.line.length > hardBudget) { hidden++; continue; }
+      sceneText += c.line;
+      usedLen += c.line.length;
+      used.push(...c.ids);
+    }
+    const restBudget = Math.min(
+      Math.max(0, BRIEF_SCENE_REST_MAX_CHARS - sceneTitle.length - 1 - SCENE_OVERHEAD_RESERVE - triggerCost),
+      Math.max(0, hardBudget - usedLen),
     );
-    if (got.text) body.push(sceneTitle + "\n" + got.text.trimEnd());
-    if (got.hidden) sceneNote = `场景还有 ${got.hidden} 条放不下，用 ab search --scene ${scenes.join(",")} 查。`;
+    const got = lines(restRows, ["rule", "pitfall"], restBudget, used, BRIEF_SCENE_MAX_RULES, true, scenePoints, sceneCovered);
+    hidden += got.hidden;
+    sceneText += got.text;
+    if (sceneText) body.push(sceneTitle + "\n" + sceneText.trimEnd());
+    if (hidden) sceneNote = `场景还有 ${hidden} 条放不下，用 ab search --scene ${scenes.join(",")} 查。`;
     if (rawTrigger) sceneTrigger = rawTrigger;
   }
   const note = hidden ? noteFor(hidden) : "";

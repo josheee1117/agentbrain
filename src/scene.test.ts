@@ -209,7 +209,7 @@ test("跨项目隔离：同场景的规则只出现在自己的项目里（项�
   }
 });
 
-test("预算：通用段和场景段同时挤满，场景段正文不超场景预算；请求的场景没有条目时总上限仍是 2000", () => {
+test("预算：通用段和场景段同时挤满时 80 条用户确认规则全在场景段，总长不超两段之和；请求的场景没有条目时总上限仍是 2000", () => {
   const { s } = seeded();
   try {
     for (let i = 0; i < 80; i++) {
@@ -223,6 +223,7 @@ test("预算：通用段和场景段同时挤满，场景段正文不超场景�
       .filter((l) => l.startsWith("- ["))
       .join("\n");
     assert.ok(sceneBody.length > 0 && sceneBody.length <= BRIEF_SCENE_MAX_CHARS, `场景段正文 ${sceneBody.length}`);
+    assert.equal(sceneBody.split("\n").length, 3 + 80, "80 条新用户确认规则全列出（加上种子里的 3 条）");
     assert.ok(out.length <= BRIEF_MAX_CHARS + BRIEF_SCENE_MAX_CHARS, `总长 ${out.length}`);
     assert.doesNotMatch(out, /已截断/);
     // 问一个没有条目的场景：场景段空，总上限不能因此放大到 4000
@@ -235,7 +236,7 @@ test("预算：通用段和场景段同时挤满，场景段正文不超场景�
   }
 });
 
-test("场景段有自己的预算，放不下给 ab search --scene 提示，总长不超两段之和", () => {
+test("场景段有自己的预算：80 条用户确认规则全列不截，总长不超两段之和，标记与输出一致", () => {
   const { s } = seeded();
   try {
     const text2id = new Map<string, string>();
@@ -247,7 +248,7 @@ test("场景段有自己的预算，放不下给 ab search --scene 提示，总�
     const out = brief(s, alpha, undefined, false, used, ["code"]);
     assert.ok(out.length <= BRIEF_MAX_CHARS + BRIEF_SCENE_MAX_CHARS, `长度 ${out.length}`);
     assert.ok(out.includes(SEARCH_HINT), "尾部提示还在");
-    assert.match(out, /条放不下，用 ab search --scene code 查。/);
+    assert.doesNotMatch(out, /条放不下/);
     assert.doesNotMatch(out, /已截断/);
     const sceneBody = out.split("场景规则与坑（")[1] ?? "";
     assert.ok(sceneBody.length <= BRIEF_SCENE_MAX_CHARS + 200, `场景段 ${sceneBody.length}`);
@@ -257,6 +258,61 @@ test("场景段有自己的预算，放不下给 ab search --scene 提示，总�
     for (const [text, id] of text2id) {
       if (out.includes(text)) assert.ok(printed.has(id.slice(0, 8)), text);
     }
+  } finally {
+    s.close();
+  }
+});
+
+test("场景段先放齐用户确认的规则，不受 8 条上限；坑按原 8 条补位并提示少了几条", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    const ruleIds: string[] = [];
+    for (let i = 0; i < 12; i++) ruleIds.push(s.remember(null, "s", false, { kind: "rule", text: `场景规则全列 ${i}`, confirmed: true, scenes: ["code"], source: src }));
+    for (let i = 0; i < 10; i++) s.remember(null, "s", false, { kind: "pitfall", text: `场景坑补位 ${i}`, confirmed: true, scenes: ["code"], source: src });
+    const used: string[] = [];
+    const out = brief(s, alpha, undefined, false, used, ["code"]);
+    for (let i = 0; i < 12; i++) assert.match(out, new RegExp(`场景规则全列 ${i}`));
+    const sceneLines = (out.split("场景规则与坑（开发）：")[1] ?? "").split("\n").filter((l) => l.startsWith("- ["));
+    assert.equal(sceneLines.length, 12 + 8, "12 条规则全出，坑最多 8 条");
+    assert.match(out, /场景还有 2 条放不下，用 ab search --scene code 查。/);
+    assert.ok(out.length <= BRIEF_MAX_CHARS + BRIEF_SCENE_MAX_CHARS, `总长 ${out.length}`);
+    for (const id of ruleIds) assert.ok(used.includes(id), "规则全部记账");
+  } finally {
+    s.close();
+  }
+});
+
+test("只有用户确认的规则不受上限；代码核验转正的规则和坑一样按 8 条补位", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    s.remember(null, "s", false, { kind: "rule", text: "用户规则必须保留", confirmed: true, scenes: ["code"], source: src });
+    for (let i = 0; i < 10; i++) {
+      const id = s.remember(null, "s", false, { kind: "rule", text: `代码核验规则 ${i}`, confirmed: false, scenes: ["code"], source: src });
+      s.lifecycle("confirm", id, null, { by: "code" });
+    }
+    const out = brief(s, alpha, undefined, false, [], ["code"]);
+    assert.match(out, /用户规则必须保留/);
+    const sceneLines = (out.split("场景规则与坑（开发）：")[1] ?? "").split("\n").filter((l) => l.startsWith("- ["));
+    assert.equal(sceneLines.length, 1 + 8, "1 条用户规则 + 8 条代码核验规则");
+    assert.match(out, /场景还有 2 条放不下，用 ab search --scene code 查。/);
+  } finally {
+    s.close();
+  }
+});
+
+test("场景段硬上限 7000 字：用户确认规则太多也截，并写明少了几条", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    for (let i = 0; i < 30; i++) {
+      s.remember(null, "s", false, { kind: "rule", text: `长规则 ${i} ${"细".repeat(300)}`, confirmed: true, scenes: ["code"], source: src });
+    }
+    const out = brief(s, alpha, undefined, false, [], ["code"]);
+    assert.ok(out.length <= BRIEF_MAX_CHARS + BRIEF_SCENE_MAX_CHARS, `总长 ${out.length}`);
+    const note = /场景还有 (\d+) 条放不下，用 ab search --scene code 查。/.exec(out);
+    assert.ok(note, out.slice(-300));
+    const shown = (out.match(/^- \[[0-9a-f]{8}\]/gm) ?? []).length;
+    assert.ok(shown > 0 && shown < 30, `shown=${shown}`);
+    assert.equal(shown + Number(note![1]), 30);
   } finally {
     s.close();
   }

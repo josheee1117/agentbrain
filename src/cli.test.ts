@@ -1624,7 +1624,14 @@ test("场景标签：remember --scene、ab tag 改与清空、brief/search 按�
   assert.doesNotMatch(testScene.out, /测试走真实环境|测试库每晚重建/);
   const testList = ab(["search", "--scene", "test"], alpha, own);
   assert.equal(testList.code, 0, testList.err);
-  for (const text of ["先起测试环境", "测试走真实环境", "测试库每晚重建"]) assert.match(testList.out, new RegExp(text));
+  // 不帶 --kind 只列用户确认规则，其余种类只报条数；--kind 照旧全列该种类
+  assert.doesNotMatch(testList.out, /先起测试环境|测试走真实环境|测试库每晚重建/);
+  assert.match(testList.out, /其余 3 条：[^\n]*坑 1 条[^\n]*决定 1 条[^\n]*事实 1 条[^\n]*--kind/);
+  for (const [kind, text] of [["pitfall", "先起测试环境"], ["decision", "测试走真实环境"], ["note", "测试库每晚重建"]] as const) {
+    const only = ab(["search", "--scene", "test", "--kind", kind], alpha, own);
+    assert.equal(only.code, 0, only.err);
+    assert.match(only.out, new RegExp(text));
+  }
   // 索引行按范围内全部种类计数
   assert.match(ab(["brief"], alpha, own).out, /场景条目：[^\n]*测试 3 [/条]/);
   const bad = ab(["remember", "--confirmed", "--global", "--kind", "rule", "--text", "x", "--summary", "场景", "--scene", "bogus"], alpha, own);
@@ -1674,8 +1681,12 @@ test("search --scene 列未确认规则并带标记；brief 的已确认门槛�
   const listed = ab(["search", "--scene", "code"], alpha, own);
   assert.equal(listed.code, 0, listed.err);
   assert.match(listed.out, /已确认的开发规范/);
-  assert.match(listed.out, /未确认的开发规范待认可/);
-  const line = listed.out.split("\n").find((l) => l.includes("未确认的开发规范待认可"))!;
+  assert.doesNotMatch(listed.out, /未确认的开发规范待认可/, "默认只列用户确认过的规则");
+  assert.match(listed.out, /其余 1 条：[^\n]*规则 1 条/);
+  const byKind = ab(["search", "--scene", "code", "--kind", "rule"], alpha, own);
+  assert.equal(byKind.code, 0, byKind.err);
+  assert.match(byKind.out, /未确认的开发规范待认可/);
+  const line = byKind.out.split("\n").find((l) => l.includes("未确认的开发规范待认可"))!;
   assert.match(line, /\[未确认\]/, line);
   assert.match(line, new RegExp(uid));
 
@@ -1695,7 +1706,9 @@ test("search --scene 列出全部种类，配 --kind 按种类再筛；配 --arc
   }
   const all = ab(["search", "--scene", "code"], alpha, own);
   assert.equal(all.code, 0, all.err);
-  for (const text of ["找到的开发规范", "找到的开发坑", "找到的开发决定", "找到的开发事实"]) assert.match(all.out, new RegExp(text));
+  assert.match(all.out, /找到的开发规范/);
+  for (const text of ["找到的开发坑", "找到的开发决定", "找到的开发事实"]) assert.doesNotMatch(all.out, new RegExp(text));
+  assert.match(all.out, /其余 3 条：[^\n]*坑 1 条[^\n]*决定 1 条[^\n]*事实 1 条/);
   for (const [kind, text] of [["pitfall", "找到的开发坑"], ["decision", "找到的开发决定"], ["note", "找到的开发事实"], ["rule", "找到的开发规范"]]) {
     const only = ab(["search", "--scene", "code", "--kind", kind], alpha, own);
     assert.equal(only.code, 0, only.err);
@@ -1709,6 +1722,62 @@ test("search --scene 列出全部种类，配 --kind 按种类再筛；配 --arc
   const unknownKind = ab(["search", "--scene", "code", "--kind", "bogus"], alpha, own);
   assert.equal(unknownKind.code, 1);
   assert.match(unknownKind.err, /--kind/);
+});
+
+test("search --scene 顺序全局→当前项目→其他项目，只列用户确认规则，按需进触发器，记账等于打印条目", async () => {
+  const own = join(dir, "scene-order");
+  const mkRule = (cwd: string, text: string, extra: string[] = []) => {
+    const r = ab(["remember", "--confirmed", ...extra, "--kind", "rule", "--text", text, "--summary", "场景", "--scene", "code"], cwd, own);
+    assert.equal(r.code, 0, r.err);
+    return /\[([0-9a-f]{8})\]/.exec(r.out)![1];
+  };
+  const gid = mkRule(alpha, "全局顺序规则", ["--global"]);
+  const aid = mkRule(alpha, "当前顺序规则");
+  const bid = mkRule(beta, "其他顺序规则");
+  const longText = `长规则不截断 ${"尾字".repeat(40)}`;
+  const lid = mkRule(alpha, `当前长规则 ${longText}`);
+  for (const [kind, text] of [["pitfall", "顺序坑"], ["decision", "顺序决定"], ["note", "顺序事实"]] as const) {
+    const r = ab(["remember", "--confirmed", "--kind", kind, "--text", text, "--summary", "场景", "--scene", "code"], alpha, own);
+    assert.equal(r.code, 0, r.err);
+  }
+  const unconf = ab(["remember", "--kind", "rule", "--text", "未确认顺序规则", "--summary", "场景", "--scene", "code"], alpha, own);
+  assert.equal(unconf.code, 0, unconf.err);
+  const { Store } = await import("./store.ts");
+  const s = new Store(join(own, "store.db"), join(own, "index.db"));
+  const pid = s.ensureProject("alpha");
+  const od = s.remember(pid, null, false, { kind: "rule", text: "按需顺序规则", confirmed: true, scenes: ["code"], trigger: "当顺序测试时", on_demand: true, source: { host: null, session_id: null, transcript: null, anchor: null, summary: "场景" } });
+  s.close();
+
+  const db0 = new DatabaseSync(join(own, "store.db"));
+  db0.exec("DELETE FROM inject_log");
+  db0.close();
+  const all = ab(["search", "--scene", "code", "--all"], alpha, own);
+  assert.equal(all.code, 0, all.err);
+  assert.doesNotMatch(all.out, /知识（主题）/);
+  assert.ok(all.out.indexOf("全局顺序规则") < all.out.indexOf("当前顺序规则"));
+  assert.ok(all.out.indexOf("当前顺序规则") < all.out.indexOf("其他顺序规则"));
+  assert.match(all.out, new RegExp(longText));
+  assert.doesNotMatch(all.out, /按需顺序规则|未确认顺序规则/);
+  assert.match(all.out, /其余 5 条：[^\n]*规则 2 条[^\n]*坑 1 条[^\n]*决定 1 条[^\n]*事实 1 条/);
+  assert.match(all.out, new RegExp(`按需触发器（命中场景先 ab get <id>）：\\[${od.slice(0, 8)}\\] 顺序测试`));
+  const printed = (all.out.match(/^\[[0-9a-f]{8}\]/gm) ?? []).length;
+  assert.equal(printed, 4);
+  const db = new DatabaseSync(join(own, "store.db"));
+  const logged = db.prepare("SELECT prop_id FROM inject_log WHERE path='search'").all() as { prop_id: string }[];
+  db.close();
+  assert.equal(logged.length, printed, "inject_log 只记打印出来的条目");
+  assert.deepEqual(new Set(logged.map((x) => x.prop_id.slice(0, 8))), new Set([gid, aid, bid, lid]));
+
+  const ownOnly = ab(["search", "--scene", "code"], alpha, own);
+  assert.match(ownOnly.out, /全局顺序规则/);
+  assert.match(ownOnly.out, /当前顺序规则/);
+  assert.doesNotMatch(ownOnly.out, /其他顺序规则/);
+
+  const byKind = ab(["search", "--scene", "code", "--all", "--kind", "rule"], alpha, own);
+  assert.equal(byKind.code, 0, byKind.err);
+  assert.match(byKind.out, /按需顺序规则/);
+  assert.match(byKind.out, /未确认顺序规则/);
+  assert.equal((byKind.out.match(/^\[[0-9a-f]{8}\]/gm) ?? []).length, 6);
 });
 
 test("brief --scene 的交付记录（prop_usage / inject_log）与场景段实际输出的 id 完全一致", () => {

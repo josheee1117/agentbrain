@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store, SCHEMA_VERSION } from "./store.ts";
 import { SCENES, type RememberBody } from "./l2.ts";
-import { brief, BRIEF_SCENE_MAX_RULES } from "./brief.ts";
+import { brief } from "./brief.ts";
 import { collectNoiseRules } from "./inbox.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-truth-jit-")));
@@ -131,7 +131,7 @@ test("用户标了共存再确认纠正条，旧条留着；创建时写下的�
   }
 });
 
-test("Progressive Disclosure：--on-demand 移出被动 brief、专属性优先截 8 条 + 按需触发器，--noise 识别零引用高注入规则", () => {
+test("Progressive Disclosure：--on-demand 移出被动 brief，用户确认规则按场景全列，--noise 识别零引用高注入规则", () => {
   const abHome = join(dir, "jit-home");
   mkdirSync(abHome, { recursive: true });
   const s = new Store(join(abHome, "store.db"), join(abHome, "index.db"));
@@ -188,14 +188,14 @@ test("Progressive Disclosure：--on-demand 移出被动 brief、专属性优先�
   const briefOut = runCli(abHome, "brief", "--worker", "--scene", "code");
   assert.equal(briefOut.status, 0, briefOut.stderr);
   assert.doesNotMatch(briefOut.stdout, /MySQL 767 字节/);
-  // 单场景专属规则（KW9..KW2）优先于三场景跨标规则（KW11, KW10）
+  // 用户确认的规则按场景全列，不受 8 条上限；单场景在前、跨场景在后
   assert.match(briefOut.stdout, /KW9/);
-  assert.doesNotMatch(briefOut.stdout, /KW11/);
+  assert.match(briefOut.stdout, /KW11/);
   const sceneLines = (briefOut.stdout.split("场景规则与坑（开发）：")[1] ?? "")
     .split("\n")
     .filter((l) => l.startsWith("- ["));
-  assert.equal(sceneLines.length, BRIEF_SCENE_MAX_RULES);
-  assert.match(briefOut.stdout, /场景还有 4 条放不下，用 ab search --scene code 查。/);
+  assert.equal(sceneLines.length, 12);
+  assert.doesNotMatch(briefOut.stdout, /条放不下/);
   assert.match(briefOut.stdout, /按需触发器：跨层DTO/);
 
   const searchOut = runCli(abHome, "search", "MySQL 767");

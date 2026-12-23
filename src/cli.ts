@@ -27,7 +27,7 @@ import { formatThemeBackfill, planThemeBackfill, runThemeBackfill } from "./them
 import { formatKnowledgeBuild, formatRetitle, planKnowledgeBuild, runKnowledgeBuild, runKnowledgeRetitle } from "./knowledge-build.ts";
 import { createTitler } from "./retitle.ts";
 import { pinPreviousKnowledge } from "./knowledge.ts";
-import { formatKnowledgeUpdates, themeLine as themeRow, themesOfHits, themesOfScenes } from "./knowledge-read.ts";
+import { formatKnowledgeUpdates, themeLine as themeRow, themesOfHits } from "./knowledge-read.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
 import { BACKLOG_WINDOWS_PER_SWEEP, MAX_MANUAL_VERIFY_PER_RUN, RELATE_BATCH, RELATE_SIM, RELATE_TOP, formatRecheck, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject, type ChangeScanResult } from "./changeverify.ts";
@@ -36,7 +36,7 @@ import * as intake from "./intake.ts";
 import { buildViewData, renderHtml } from "./view.ts";
 import { applyNotes, type NoteAction } from "./notes.ts";
 import { citeEnabled, setCite, logInjections, logQuery, recordRecall, refreshCitations, withCiteInstruction, CITE_INSTRUCTION, type Ctx as TelemetryCtx } from "./telemetry.ts";
-import { brief, BriefError } from "./brief.ts";
+import { brief, BriefError, buildSceneTriggerLine } from "./brief.ts";
 import { collectInbox, collectNoiseRules, formatInboxText, formatNoiseText, INBOX_DEFAULT_LIMIT, INBOX_KINDS, type InboxKind } from "./inbox.ts";
 import { countActiveRedlines, formatLifecycleReport, REDLINE_MAX, runLifecyclePass } from "./lifecycle.ts";
 import { conditionalTriggerHint, guidanceBlock, recall } from "./recall.ts";
@@ -55,6 +55,7 @@ import { runSetup, STEPS, type Step } from "./setup.ts";
 import { reviewList, sourceClock } from "./expiry.ts";
 import { fmtCounts, statusLine, statusReport } from "./status.ts";
 import { confirmedLine, disputed, KIND_LABEL, quoteLines, short, trustMark, writtenLine } from "./present.ts";
+import { trustOf } from "./visibility.ts";
 import { execFileSync } from "node:child_process";
 import { displayPath, importPensieve, planImport, type PlanInput } from "./pensieve.ts";
 import { agentbrainHome as home, recordHookError, type HookReason, type HookSite } from "../integrations/agy/hook-errors.ts";
@@ -790,7 +791,8 @@ async function cmdSearch(argv: string[]): Promise<void> {
     }
     // §8.11.4：只在项目目录里搜、且没指定范围时带跨项目段；pm 目录本来就搜全库，--scene 列举不算搜索
     const crossProject = hereId && !values.project && !values.all ? { excludeProjectId: hereId } : undefined;
-    const scope: SearchScope = { store, projects, includeGlobal, crossProject };
+    const focusProjectId = values.project ? (projects as string[])[0] : hereId;
+    const scope: SearchScope = { store, projects, includeGlobal, crossProject, focusProjectId };
     if (scenes.length) searchByScene(scope, scenes, values.kind as PropKind | undefined);
     else await searchByQuery(scope, query, values);
   } finally {
@@ -804,6 +806,8 @@ interface SearchScope {
   projects: string[] | "all";
   includeGlobal: boolean;
   crossProject?: { excludeProjectId: string };
+  /** 当前项目（项目目录或 --project），用于 --scene 排序：全局在前、当前项目其次、其他项目最后。 */
+  focusProjectId?: string | null;
 }
 
 const projectInScope = (s: SearchScope) => (id: string | null): boolean => s.projects === "all" || (id === null ? s.includeGlobal : s.projects.includes(id));
@@ -816,24 +820,40 @@ function printThemeBlock(rows: { theme: Theme; points?: number }[]): void {
   console.log(SEARCH_THEME_HINT);
 }
 
-/** --scene：先列有匹配要点的主题，再列范围内该场景的全部条目；--kind 只筛条目，不筛主题。 */
+/** --scene：不带 --kind 只列用户确认的规则原句（按需只进触发器），其余种类报条数；--kind 照旧全列该种类。 */
 function searchByScene(scope: SearchScope, scenes: Scene[], onlyKind: PropKind | undefined): void {
   const { store } = scope;
   const names = namesOf(store);
   const projection = store.project();
   const props = projection.props;
   const inScope = projectInScope(scope);
-  // 场景内条目少，全列即可；不走混合检索（两条通道先截断再融合，事后过滤会漏，§11.10）。
-  // 未确认的也列（带 [未确认] 标记）：场景内条目本来就少，用户要看得全。
-  const rows = [...props.values()]
-    .filter((p) => p.state === "active" && (!onlyKind || p.kind === onlyKind) && p.scenes.some((s) => scenes.includes(s)) && inScope(p.project_id))
-    .sort((a, b) => b.seq - a.seq);
-  // 先列知识（单 41）：范围内有匹配该场景要点的主题；--kind 只筛条目，不筛主题
-  printThemeBlock(themesOfScenes(projection, scenes, inScope));
-  if (!rows.length) console.log(`没有该场景的${onlyKind ? KIND_LABEL[onlyKind] : "条目"}。`);
+  // 不走混合检索（两条通道先截断再融合，事后过滤会漏，§11.10）；当前场景条目全查。
+  const all = [...props.values()]
+    .filter((p) => p.state === "active" && p.scenes.some((s) => scenes.includes(s)) && inScope(p.project_id));
+  const projectRank = (id: string | null): number => (id === null ? 0 : id === scope.focusProjectId ? 1 : 2);
+  all.sort((a, b) => projectRank(a.project_id) - projectRank(b.project_id) || b.seq - a.seq);
   const links = linkIndex(props, projection.relations);
-  for (const p of rows) {
-    console.log(`[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${oneLine(p.text)}${linkCount(links, p.id)}`);
+  const rowLine = (p: Proposition) =>
+    `[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${oneLine(p.text)}${linkCount(links, p.id)}`;
+  const rows = onlyKind
+    ? all.filter((p) => p.kind === onlyKind)
+    : all.filter((p) => p.kind === "rule" && trustOf(p) === "user" && !p.on_demand);
+  for (const p of rows) console.log(rowLine(p));
+  if (onlyKind) {
+    if (!rows.length) console.log(`没有该场景的${KIND_LABEL[onlyKind]}。`);
+  } else {
+    const printed = new Set(rows.map((p) => p.id));
+    const rest = all.filter((p) => !printed.has(p.id));
+    if (rest.length) {
+      const counts = (["rule", "pitfall", "decision", "note"] as PropKind[])
+        .map((k) => [KIND_LABEL[k], rest.filter((p) => p.kind === k).length] as const)
+        .filter(([, n]) => n > 0)
+        .map(([label, n]) => `${label} ${n} 条`);
+      console.log(`其余 ${rest.length} 条：${counts.join("、")}；用 --kind <${KINDS.join("|")}> 或关键词查。`);
+    } else if (!rows.length) {
+      console.log("没有该场景的条目。");
+    }
+    if (rows.length || rest.length) console.log(buildSceneTriggerLine(all.filter((p) => p.on_demand), scenes));
   }
   if (rows.length) console.log(SEARCH_EXPAND_HINT);
   telemetry(() => {
@@ -2647,7 +2667,8 @@ function cmdStatus(argv: string[] = []): void {
 const USAGE = `用法:
   ab brief [项目名] [--worker] [--scene design,code,test,review]
                                     开工先跑：全局规则 + 当前项目的坑与规则；--worker 给被派活的子代理
-                                    --scene 另加载该场景的规则与坑（设计/开发/测试/review，可逗号多选）；不给只多一行索引
+                                    --scene 另加载该场景的规则与坑（设计/开发/测试/review，可逗号多选）：先全列用户确认的规则原句
+                                    （不受 8 条上限，场景段硬上限 7000 字），再用原 8 条 / 3000 字补其余条目；不给只多一行索引
   ab inbox [项目名] [--all] [--noise] [--kind stale|correction|synth|review|conflict|duplicate] [--limit <n>] [--json]
                                     只读列出高信号待用户拍板清单（不符/纠正/收口提炼/复审/冲突）；--noise 扫描高注入低引用规则；不写库
   ab remember --kind <rule|decision|pitfall|note> --text <内容> --summary <当时在讨论什么>
@@ -2676,7 +2697,9 @@ const USAGE = `用法:
                                     每条一行：前 8 条完整正文，第 9–16 名截断；背景用 ab get <id>，原话加 --expand
                                     在已登记项目目录里还会多出一段「其他项目里相近的」（相似度 ≥0.65 的前 3 条）
   ab search --scene <design,code,test,review> [--kind <种类>]
-                                    只列出该场景的全部条目（含未确认；--kind 再按种类筛；不和关键词、--archived 同用）
+                                    不带 --kind：只列当前范围内用户确认的规则原句（全局在前、当前项目其次、其他项目最后），
+                                    按需规则只进按需触发器行；其余种类报条数，用 --kind 或关键词查；不再列主题
+                                    带 --kind：列出该场景该种类的全部条目（含未确认；不和关键词、--archived 同用）
   ab get <id 前缀>… [--expand]      看一条或多条：为什么、否掉的方案、详情正文、全部原话（带角色和时间），
                                     再列双向关联（补充/合并/纠正/冲突，含已归档的）、所属主题、待确认的纠正、向量近邻；
                                     编号可混用条目与主题（id 以 th 开头，列标题、范围和全部成员，成员前列知识要点）；
