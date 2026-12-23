@@ -1252,7 +1252,7 @@ export function fold(rows: EventRow[]): Projection {
     const target = props.get(p.supersedes);
     if (target?.state !== "active" || target.confirmed || target.origin !== "extract" || target.project_id !== p.project_id) continue;
     const last = pairs.get(pairKey(p.id, target.id));
-    if (last && last.outcome !== "supersedes") continue;
+    if (last && !(last.outcome === "supersedes" && last.from === p.id)) continue;
     markUpdated(target.id, p.id);
   }
   const conflict_pairs: ConflictPair[] = [];

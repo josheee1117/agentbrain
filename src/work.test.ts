@@ -2264,6 +2264,18 @@ test("fix review 4：一对有最新非替代判定时不再从旧字段回填�
       s.close();
     }
   }
+  const s = new Store(":memory:", ":memory:");
+  try {
+    const pid = s.ensureProject("alpha");
+    const old = s.remember(pid, null, false, { kind: "pitfall", text: "旧条目", confirmed: false, origin: "extract", source: src0(null) });
+    const newer = s.remember(pid, null, false, { kind: "pitfall", text: "新条目", confirmed: false, origin: "extract", supersedes: old, source: src0(null) });
+    s.commit([{ kind: "relate", project_id: pid, session_id: null, target_id: old, body: { outcome: "supersedes", target: newer, reason: "反向最新判定", model: "fixture", input: "x" } }], () => {});
+    const P = s.project().props;
+    assert.equal(P.get(old)!.superseded_draft, null, "最新判定相反方向时不从旧字段回填");
+    assert.equal(P.get(newer)!.superseded_draft, old);
+  } finally {
+    s.close();
+  }
 });
 
 test("§12.6.6 关系判定和代码核验出错：原因进运行报告，不只是计数", async () => {

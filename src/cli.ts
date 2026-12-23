@@ -1015,9 +1015,18 @@ function propAltLines(p: Proposition): string[] {
   })];
 }
 
+/** 按编号代码核验的条目资格；不可核验时给原因。 */
+function verifyBlockReason(p: Proposition): { ok: true } | { ok: false; reason: string } {
+  if (p.project_id === null) return { ok: false, reason: "全局记忆不能按项目代码核验" };
+  if (p.state !== "active") return { ok: false, reason: `只能核验仍有效的记忆，这条是 ${p.state}: ${short(p.id)}` };
+  if (p.kind === "rule") return { ok: false, reason: "规则不走代码核验" };
+  if (p.superseded_draft) return { ok: false, reason: `有更新，以 [${short(p.superseded_draft)}] 为准的旧条目不自动核验；先归档新条目或核验新条目` };
+  return { ok: true };
+}
+
 /** 条目当前是否真的能按编号做代码核验（和工作入口同样的前提）。 */
 function canVerifyProp(store: Store, p: Proposition, registry: RegistryEntry[]): boolean {
-  if (p.state !== "active" || p.project_id === null || p.kind === "rule" || p.superseded_draft) return false;
+  if (!verifyBlockReason(p).ok) return false;
   const name = store.listProjects().find((x) => x.id === p.project_id)?.name;
   const root = name ? (registry.find((e) => e.name === name)?.path ?? null) : null;
   if (!root) return false;
@@ -1539,10 +1548,8 @@ function verifyChatClient(): { chat: Chat; model: () => string } {
 /** ab verify <id>：当场核验一条，写下 verify 事件后唤醒重算。 */
 async function runVerifySingle(store: Store, prefix: string, values: VerifyFlags): Promise<void> {
   const p = findByPrefix(store, prefix);
-  if (p.project_id === null) die("全局记忆不能按项目代码核验");
-  if (p.state !== "active") die(`只能核验仍有效的记忆，这条是 ${p.state}: ${short(p.id)}`);
-  if (p.kind === "rule") die("规则不走代码核验");
-  if (p.superseded_draft) die(`有更新，以 [${short(p.superseded_draft)}] 为准的旧条目不自动核验；先归档新条目或核验新条目`);
+  const blocked = verifyBlockReason(p);
+  if (!blocked.ok) die(blocked.reason);
   const name = store.listProjects().find(project => project.id === p.project_id)?.name;
   const root = name ? loadRegistry().find(entry => entry.name === name)?.path ?? null : null;
   if (!root) die("找不到该记忆的本地项目仓库");

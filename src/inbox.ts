@@ -115,7 +115,6 @@ function gatherInboxItems(
   const proj = store.project();
   const props = proj.props;
   const names = new Map(store.listProjects().map((p) => [p.id, p.name]));
-  const modelDuplicates = modelDuplicatesOfConfirmed(proj);
 
   const seenSingle = new Set<string>();
   const correctionIds = new Set<string>();
@@ -279,6 +278,7 @@ function gatherInboxItems(
   // 7. rule: 够原来两种自动转正条件、但规则不自动转正（设计 2026-12-23 第 7 条），按引用次数排
   const ruleItems: InboxItem[] = [];
   if (includeRules) {
+    const modelDuplicates = modelDuplicatesOfConfirmed(proj);
     const citations = new Map(
       (store.workDb.prepare("SELECT prop_id, COUNT(*) AS n FROM inject_log WHERE failed=0 AND cited=1 GROUP BY prop_id").all() as { prop_id: string; n: number }[])
         .map((r) => [r.prop_id, Number(r.n)]),
