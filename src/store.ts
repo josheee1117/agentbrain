@@ -22,8 +22,9 @@ import { fold, checkDetailBody, checkRememberBody, checkTagBody, type DetailBody
  * 库比代码新时这个连接只读。版本 1：events.actor / events.machine / capture_windows.error_detail。
  * 版本 2：新增 member 事件（知识层 B1 主题成员）。没有表或列变化，只靠版本号让旧版二进制对这种库只读，
  * 旧版不认 member，却能 revert、tag 带 run 的事件，会把新库改坏。
+ * 版本 3：新增 summary_checks 表和 verify 的 holds 结果。旧版只读，免得它按 14 天的旧规则归档新库里的条目。
  */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /** 本项目加全局：subject 能看到 other 吗。向量近邻、主题的关系邻居和样本共用这条范围规则。 */
 export function inProjectScope(subject: Pick<Proposition, "project_id">, other: Pick<Proposition, "project_id">): boolean {

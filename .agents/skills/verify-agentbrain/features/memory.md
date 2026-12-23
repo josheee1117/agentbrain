@@ -35,4 +35,4 @@
 - `ab get` 默认输出末尾有一行「更多用 ab get <id> --expand 看：来由、否掉的方案、原话、关联、近邻、当时对话」，有项目的有效坑/事实/决定再在其后加一行用前核对提示；原话、否掉的方案、锚点、模型产出记录、归属说明和所属主题都要 `--expand`
 - 模型判出来的替代不改旧条目状态：抽取只写 `relation`（不再写 `body.supersedes`，`conflicts` 只记冲突）；投影把 `relation=supersedes` 当模型建议处理（`supersedes_by_relate`），确认新条目也不改旧条目状态。旧条目不进待确认纠正（用户确认过的照旧问）；旧条目有效且不是用户确认的，有同范围有效新条目且最新判定是模型 `supersedes` 就挂「有更新，以 [最新新编号] 为准」标记并沿用不进 brief/每轮提醒/到期清单的隐藏规则（旧条目是代码核对或印证/采纳转正、新条目已确认、同一题第二个目标都一样）；跨范围不挂标记不隐藏，只在 `ab get <旧>` 默认页提示；只有 `ab correct` 写下的更正直接替代没确认过、非红线的旧条目。历史事件里已有的 `body.supersedes` 不重新解释。`ab correct` 把 remember 与继承的 member 写在同一事务里，失败整体回滚。
 - 引文核对逐条做（`citationStates`）：文件没了/片段不在是「已变」，commit 引文、超预算或读不了一律 `unchecked`（只列位置，不下结论）
-- `inject_log` 的 `summary` 行只算送到过：`ab lifecycle` 的采纳与注入次数统计都排除它；引用扫描优先取非 `summary` 的交付行，再按时间取最近。`Store.used()` 在单个 Store 实例内按 `inject_log` 状态缓存（命令内只扫一次），`brief` 待确认块不算规则转正时跳过全库规则统计；全文索引版本升到 `4`（旧索引自动重建），`SCHEMA_VERSION` 不变
+- `inject_log` 的 `summary` 行只算送到过：`ab lifecycle` 的采纳与注入次数统计都排除它；引用扫描优先取非 `summary` 的交付行，再按时间取最近。`Store.used()` 在单个 Store 实例内按 `inject_log` 状态缓存（命令内只扫一次），`brief` 待确认块不算规则转正时跳过全库规则统计；全文索引版本升到 `4`（旧索引自动重建）

@@ -14,7 +14,7 @@ node scripts/backfill-decision-anchors.ts apply --plan <json> [--project <名>] 
 
 锚点单条不超过 5 个，仅收仓内相对路径或 `<repo>:<relpath>`，拒绝绝对路径、Windows 盘符、`..`、`.git`、目录尾 `/` 与密钥，保留 UTF-8/中文路径。全局记忆必须带 `<repo>:` 前缀，跨仓项目名须在清单中存在。`ab tag` 仅传 `--anchor` 时不受规则和 `guidance` 限制；`--anchor none` 清空 `anchors` 与 `anchor_head`。
 
-变更扫描把 `"anchor"` 纳入优先级队列（`deleted > broken > anchor > overlap_or_ident`），命中锚点的路径绝不机械预筛。`ab verify --changed <repo>` 同时扫描本仓路径与全库 `<repo>:` 跨仓锚点；无有效基线提交时直接核对目标树。`work.ts` 将 `decision` 纳入首次代码核验，写入 `code_evidence` 后保持未确认且不再重复首次核验，并支持跨仓锚点入队消费。`ab get` 打开过、还没核对过的条目会进 `verify_queue`，所以 `verify --changed` 可能把同时命中的条目计为 `already_queued`（见 `verify.sh` 的 `cli-anchors-queue-clear` 前置步骤）。`VERIFY_PROMPT_VERSION` 随核验提示词变化（新增 `holds`）；`SCHEMA_VERSION` 不变。
+变更扫描把 `"anchor"` 纳入优先级队列（`deleted > broken > anchor > overlap_or_ident`），命中锚点的路径绝不机械预筛。`ab verify --changed <repo>` 同时扫描本仓路径与全库 `<repo>:` 跨仓锚点；无有效基线提交时直接核对目标树。`work.ts` 将 `decision` 纳入首次代码核验，写入 `code_evidence` 后保持未确认且不再重复首次核验，并支持跨仓锚点入队消费。`ab get` 打开过、还没核对过的条目会进 `verify_queue`，所以 `verify --changed` 可能把同时命中的条目计为 `already_queued`（见 `verify.sh` 的 `cli-anchors-queue-clear` 前置步骤）。`VERIFY_PROMPT_VERSION` 随核验提示词变化（新增 `holds`）。
 
 ## 隔离验收
 

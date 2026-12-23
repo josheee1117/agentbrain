@@ -294,21 +294,24 @@ test("数据目录 0700，库文件和日志 0600；原来放宽的会被收紧"
   for (const f of ["store.db", "index.db", "work.log"]) assert.equal(mode(join(home, f)), 0o600, f);
 });
 
-test("库版本 2：新库、迁移后的旧库都是 2；旧版本（支持 1）按「库比代码新」只读，revert 和带 run 的 tag 一并被挡", () => {
-  assert.equal(SCHEMA_VERSION, 2, "B1 新增 member 事件，版本号加一");
+test("库版本 3：新库和版本 2 的库打开后都是 3，旧条目照常可读可写", () => {
+  assert.equal(SCHEMA_VERSION, 3, "新增 summary_checks 表和 holds 核验结果，版本号加一");
+  const versionOf = (dir: string) => {
+    const db = new DatabaseSync(join(dir, "store.db"));
+    try { return (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version; } finally { db.close(); }
+  };
   const dir = scratch();
   const s = open(dir);
+  const id = s.remember(null, null, false, { kind: "note", text: "版本 2 时写的条目", confirmed: true, source: src() });
   s.close();
-  const raw = new DatabaseSync(join(dir, "store.db"), { readOnly: true });
-  assert.equal((raw.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 2);
+  assert.equal(versionOf(dir), 3);
+  const raw = new DatabaseSync(join(dir, "store.db"));
+  raw.exec("DROP TABLE summary_checks; PRAGMA user_version=2");
   raw.close();
-  // 版本 1 的库（member 事件之前）升到 2；之后只有版本 2 的代码能写
-  const v1 = scratch();
-  const old = new DatabaseSync(join(v1, "store.db"));
-  old.close();
-  const t = open(v1);
-  t.close();
-  const chk = new DatabaseSync(join(v1, "store.db"), { readOnly: true });
-  assert.equal((chk.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 2);
-  chk.close();
+  const upgraded = open(dir);
+  assert.equal(upgraded.project().props.get(id)?.text, "版本 2 时写的条目");
+  upgraded.remember(null, null, false, { kind: "note", text: "升级后写的条目", confirmed: true, source: src() });
+  assert.equal(upgraded.project().props.size, 2);
+  upgraded.close();
+  assert.equal(versionOf(dir), 3);
 });
