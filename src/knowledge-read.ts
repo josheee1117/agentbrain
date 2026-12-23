@@ -4,7 +4,8 @@
  */
 import type { KnowledgePoint, Projection, Proposition, Theme } from "./l2.ts";
 import { KIND_LABEL, short } from "./present.ts";
-import { summaryView, type SummaryViewItem } from "./summary.ts";
+import { summaryView, THEME_OPEN_LINES, type SummaryViewItem } from "./summary.ts";
+import { trustOf } from "./visibility.ts";
 
 export const SEARCH_MAX_THEMES = 8;
 export const SEARCH_THEME_LINES = 1;
@@ -13,7 +14,7 @@ export const KNOWLEDGE_UPDATE_DAYS = 7;
 export const KNOWLEDGE_UPDATE_MAX_ITEMS = 10;
 /** 总结块开头的固定说明。 */
 export const SUMMARY_DISCLAIMER = "总结是模型写的，方括号里是依据，拿不准就 ab get 打开";
-export const SEARCH_THEME_HEADER = "主题和最贴的一条（总结是模型写的，方括号里是依据，拿不准就 ab get 打开；ab get <主题 id> 看全部）:";
+export const SEARCH_THEME_HEADER = "主题和最贴的一条（总结是模型写的，方括号里是依据，拿不准就 ab get 打开；ab get <主题 id> 看更多）:";
 
 type InScope = (projectId: string | null) => boolean;
 
@@ -65,9 +66,24 @@ export interface ThemeView {
   originalIds: string[];
 }
 
-/** ab get <主题>：标题、全部句子和依据编号；--expand 再加成员原句。 */
+/** ab get <主题>：标题、句子和依据编号（默认最多 THEME_OPEN_LINES 句，用户确认过的原句不截），末尾写还差几句；--expand 给全部句子和成员原句。 */
 export function renderThemeView(theme: Theme, proj: Projection, opts: { scope: string; wrongProps?: ReadonlySet<string>; expand?: boolean }): ThemeView {
-  const items = summaryView(theme, proj, opts.wrongProps);
+  const all = summaryView(theme, proj, opts.wrongProps);
+  const isUserOriginal = (item: SummaryViewItem): boolean => {
+    if (item.source !== "原句" || item.cites.length !== 1) return false;
+    const p = proj.props.get(item.cites[0]);
+    return p !== undefined && trustOf(p) === "user";
+  };
+  const userCount = all.filter(isUserOriginal).length;
+  const cap = Math.max(THEME_OPEN_LINES, userCount);
+  let room = Math.max(0, cap - userCount);
+  const items = opts.expand || all.length <= cap ? all : all.filter((item) => {
+    if (isUserOriginal(item)) return true;
+    if (room <= 0) return false;
+    room--;
+    return true;
+  });
+  const hidden = all.length - items.length;
   const lines = [`[${theme.id}] 主题（${opts.scope}）: ${theme.title}`];
   if (items.some((item) => item.source !== "原句")) lines.push(SUMMARY_DISCLAIMER);
   const summaryIds: string[] = [];
@@ -77,6 +93,7 @@ export function renderThemeView(theme: Theme, proj: Projection, opts: { scope: s
     if (item.source === "原句") for (const id of item.cites) originalIds.add(id);
     else summaryIds.push(...item.cites);
   }
+  if (hidden > 0) lines.push(`还有 ${hidden} 句：ab get ${theme.id} --expand`);
   if (opts.expand) {
     lines.push(`成员原句（${theme.members.length} 条）:`);
     for (const id of theme.members) {

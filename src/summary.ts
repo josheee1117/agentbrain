@@ -8,6 +8,8 @@ import { trustOf } from "./visibility.ts";
 
 export const SUMMARY_MIN_MEMBERS = 3;
 export const SUMMARY_MAX_CHARS = 200;
+/** ab get <主题> 默认最多显示几句；用户确认过的原句不被这个上限截掉。 */
+export const THEME_OPEN_LINES = 5;
 
 export const SUMMARY_SYSTEM = `你给一个知识主题写短总结。读的人是编码 agent，先看标题，再看你的总结决定怎么做；要知道来由、命令、数字、例子时，会按编号打开原条目，所以这些不要写进来。
 要求：

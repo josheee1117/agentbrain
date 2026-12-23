@@ -178,7 +178,7 @@ test("pm 仓库里不给项目名时，brief 给全局规则和各项目概况",
   assert.doesNotMatch(b.out, /beta/, "没有已确认坑、规则、决定的项目不占 brief 预算");
 });
 
-test("pm 仓库 brief 加载自身规则和按需触发器", async (t) => {
+test("pm 仓库 brief --scene 只给全局场景规则并提示各项目条数，指明项目才给该项目", async (t) => {
   const own = join(dir, "pm-brief");
   const pm = repo("pm");
   t.after(() => rmSync(join(repos, "pm.md")));
@@ -201,8 +201,15 @@ test("pm 仓库 brief 加载自身规则和按需触发器", async (t) => {
   const b = ab(["brief", "--scene", "design"], pm, own);
   assert.equal(b.code, 0, b.err);
   assert.match(b.out, /^<agentbrain scope="pm" scene="design">/);
-  for (const text of ["各项目概况", "全局核对发布公告", "pm 合并前核对派活记录", "pm 设计阶段检查门槛", "队列异常"]) assert.ok(b.out.includes(text), b.out);
-  assert.doesNotMatch(b.out, /pm 复核队列异常处理步骤/);
+  for (const text of ["各项目概况", "全局核对发布公告"]) assert.ok(b.out.includes(text), b.out);
+  assert.doesNotMatch(b.out, /pm 设计阶段检查门槛|队列异常/);
+  assert.match(b.out, /各项目自己的规则没列：pm 1 条；加 ab brief <项目> 看/);
+  const named = ab(["brief", "pm", "--scene", "design"], pm, own);
+  assert.equal(named.code, 0, named.err);
+  assert.match(named.out, /^<agentbrain project="pm" scene="design">/);
+  for (const text of ["全局核对发布公告", "pm 合并前核对派活记录", "pm 设计阶段检查门槛", "队列异常"]) assert.ok(named.out.includes(text), named.out);
+  assert.doesNotMatch(named.out, /pm 复核队列异常处理步骤/);
+  assert.doesNotMatch(named.out, /各项目自己的规则没列/);
 });
 
 test("未登记目录 remember 不带 --global 报错", () => {
@@ -2144,7 +2151,7 @@ test("ab search 默认页：主题最多 8 个、每主题 1 句最贴的总结�
 
   const picked = run(["search", "独有总结词二"]);
   assert.equal(picked.code, 0, JSON.stringify(picked));
-  assert.match(picked.out, /^主题和最贴的一条（总结是模型写的，方括号里是依据，拿不准就 ab get 打开；ab get <主题 id> 看全部）:$/m, picked.out);
+  assert.match(picked.out, /^主题和最贴的一条（总结是模型写的，方括号里是依据，拿不准就 ab get 打开；ab get <主题 id> 看更多）:$/m, picked.out);
   assert.match(picked.out, /^\[th000001\] 总结主题（3 条）$/m, picked.out);
   assert.match(picked.out, /^  - 规则二 \[[0-9a-f]{8}\]$/m, picked.out);
   assert.doesNotMatch(picked.out, /^  - 规则一/m, "按命中成员选依据里排名最高的那句");
@@ -2248,5 +2255,129 @@ test("ab get 条目默认精简到原句/适用情形/详情/可信状态和六�
     assert.match(out, /ab archive|ab confirm|ab verify|ab relate/, `默认输出要带操作提示:\n${out}`);
   }
   void pNew; void supNew;
+});
+
+test("ab get th… 默认最多 5 句，用户确认原句不截，--expand 给全部句子和成员原句；搜索提示语写看更多", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-cli-theme-open-")));
+  const own = join(base, "home");
+  const cwd = join(base, "alpha");
+  const reg = join(base, "repos");
+  const fake = join(base, "fakehome");
+  for (const d of [cwd, reg, fake]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(reg, "alpha.md"), `- 路径：\`${cwd}\`\n`);
+  const run = (args: string[]) => spawnSync(process.execPath, [CLI, ...args], {
+    cwd, encoding: "utf8", env: { ...process.env, AB_HOME: own, AGENTBRAIN_HOME: own, AB_REGISTRY: reg, HOME: fake, PI_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "" },
+  });
+  const s = new Store(join(own, "store.db"), join(own, "index.db"));
+  const { relateInput } = await import("./l2.ts");
+  const { publishKnowledge, publishSummary } = await import("./knowledge.ts");
+  const pid = s.ensureProject("alpha");
+  const src = { host: "claude" as const, session_id: null, transcript: null, anchor: null, summary: "打开主题" };
+  const put = (text: string, confirmed = false) => s.remember(pid, null, false, { kind: "note", text, confirmed, ...(confirmed ? {} : { origin: "extract" as const }), basis: "user_directive" as const, evidence: [], source: src });
+  const makeTheme = (id: string, title: string, count: number, lines: boolean, confirmed = false) => {
+    const ids = Array.from({ length: count }, (_, i) => put(`${title}原句${i + 1}`, confirmed));
+    ids.forEach((entry, i) => {
+      const p = s.project().props.get(entry)!;
+      s.commit([{ kind: "member", project_id: pid, session_id: null, target_id: entry, body: { theme: id, op: "join", project_id: pid, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(p), ...(i === 0 ? { title } : {}) } }], () => {});
+    });
+    publishKnowledge(s, id, { fence: () => {} });
+    if (lines) {
+      const basis = s.project().themes.get(id)!.knowledge!.basis;
+      publishSummary(s, id, { lines: ids.map((entry, i) => ({ text: `句${i + 1}`, cites: [entry] })), by: { model: "fixture", prompt_version: "p" } }, { fence: () => {}, run: "summarize-20261223000000-aaaa", basis });
+    }
+    return ids;
+  };
+  makeTheme("th000001", "一句主题", 1, true);
+  makeTheme("th000002", "五句主题", 5, true);
+  makeTheme("th000003", "六句主题", 6, true);
+  makeTheme("th000004", "七句用户确认主题", 7, false, true);
+  s.close();
+
+  const one = run(["get", "th000001"]);
+  assert.equal(one.status, 0, one.stderr);
+  assert.match(one.stdout, /^- 句1 \[/m, one.stdout);
+  assert.doesNotMatch(one.stdout, /还有 \d+ 句/);
+  assert.match(run(["get", "th000001", "--expand"]).stdout, /成员原句（1 条）:/);
+
+  const five = run(["get", "th000002"]);
+  assert.equal(five.status, 0, five.stderr);
+  assert.equal((five.stdout.match(/^- /gm) ?? []).length, 5, five.stdout);
+  for (let i = 1; i <= 5; i++) assert.match(five.stdout, new RegExp(`^- 句${i} \\[`, "m"));
+  assert.doesNotMatch(five.stdout, /还有 \d+ 句/);
+  const fiveExp = run(["get", "th000002", "--expand"]).stdout;
+  assert.match(fiveExp, /成员原句（5 条）:/);
+  assert.match(fiveExp, /五句主题原句5/);
+
+  const six = run(["get", "th000003"]);
+  assert.equal(six.status, 0, six.stderr);
+  assert.equal((six.stdout.match(/^- /gm) ?? []).length, 5, six.stdout);
+  assert.match(six.stdout, /^- 句5 \[/m);
+  assert.doesNotMatch(six.stdout, /^- 句6 /m);
+  assert.match(six.stdout, /还有 1 句：ab get th000003 --expand/);
+  const sixExp = run(["get", "th000003", "--expand"]).stdout;
+  assert.equal((sixExp.match(/^- /gm) ?? []).length, 6, sixExp);
+  assert.match(sixExp, /^- 句6 \[/m);
+  assert.match(sixExp, /成员原句（6 条）:/);
+  assert.doesNotMatch(sixExp, /还有 1 句/);
+
+  const seven = run(["get", "th000004"]);
+  assert.equal(seven.status, 0, seven.stderr);
+  assert.equal((seven.stdout.match(/^- /gm) ?? []).length, 7, seven.stdout);
+  assert.doesNotMatch(seven.stdout, /还有 \d+ 句/);
+  for (let i = 1; i <= 7; i++) assert.match(seven.stdout, new RegExp(`七句用户确认主题原句${i}`));
+  assert.match(run(["get", "th000004", "--expand"]).stdout, /成员原句（7 条）:/);
+
+  const search = run(["search", "一句主题原句1"]);
+  assert.equal(search.status, 0, search.stderr);
+  assert.match(search.stdout, /看更多/);
+  assert.doesNotMatch(search.stdout, /看全部/);
+});
+
+test("ab search --scene 在 pm 目录只给全局规则并提示其他项目条数；--project 或项目目录给全局加该项目", () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-cli-scene-scope-")));
+  const own = join(base, "home");
+  const pmDir = join(base, "pm");
+  const reg = join(pmDir, "repos");
+  const alpha = join(base, "alpha");
+  const beta = join(base, "beta");
+  const fake = join(base, "fakehome");
+  for (const d of [reg, alpha, beta, fake]) mkdirSync(d, { recursive: true });
+  execFileSync("git", ["init", "-q", pmDir]);
+  writeFileSync(join(reg, "alpha.md"), `- 路径：\`${alpha}\`\n`);
+  writeFileSync(join(reg, "beta.md"), `- 路径：\`${beta}\`\n`);
+  const s = new Store(join(own, "store.db"), join(own, "index.db"));
+  const alphaId = s.ensureProject("alpha");
+  const betaId = s.ensureProject("beta");
+  const pmId = s.ensureProject("pm");
+  const src = { host: null, session_id: null, transcript: null, anchor: null, summary: "场景范围" };
+  const rule = (pid: string | null, text: string) => s.remember(pid, null, false, { kind: "rule", text, confirmed: true, scenes: ["code"], source: src });
+  rule(null, "全局场景规则");
+  rule(alphaId, "alpha 场景规则");
+  rule(betaId, "beta 场景规则");
+  rule(pmId, "pm 场景规则");
+  s.close();
+  const run = (cwd: string, args: string[]) => spawnSync(process.execPath, [CLI, ...args], {
+    cwd, encoding: "utf8", env: { ...process.env, AB_HOME: own, AGENTBRAIN_HOME: own, AB_REGISTRY: reg, HOME: fake, PI_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "" },
+  });
+
+  const pmOut = run(pmDir, ["search", "--scene", "code"]);
+  assert.equal(pmOut.status, 0, pmOut.stderr);
+  assert.match(pmOut.stdout, /全局场景规则/);
+  assert.doesNotMatch(pmOut.stdout, /alpha 场景规则|beta 场景规则|pm 场景规则/);
+  const lines = pmOut.stdout.trimEnd().split("\n");
+  assert.match(lines[lines.length - 1], /^各项目自己的规则没列：alpha 1 条、beta 1 条、pm 1 条；加 --project <项目> 看$/, pmOut.stdout);
+
+  const named = run(pmDir, ["search", "--scene", "code", "--project", "alpha"]);
+  assert.equal(named.status, 0, named.stderr);
+  assert.match(named.stdout, /全局场景规则/);
+  assert.match(named.stdout, /alpha 场景规则/);
+  assert.doesNotMatch(named.stdout, /beta 场景规则|pm 场景规则/);
+  assert.doesNotMatch(named.stdout, /各项目自己的规则没列/);
+
+  const inAlpha = run(alpha, ["search", "--scene", "code"]);
+  assert.equal(inAlpha.status, 0, inAlpha.stderr);
+  assert.match(inAlpha.stdout, /全局场景规则/);
+  assert.match(inAlpha.stdout, /alpha 场景规则/);
+  assert.doesNotMatch(inAlpha.stdout, /beta 场景规则|pm 场景规则/);
 });
 

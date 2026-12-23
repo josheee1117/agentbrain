@@ -186,6 +186,29 @@ test("pm 目录与未登记目录只给全局场景规则", () => {
   }
 });
 
+test("pm 目录按场景列规则只给全局，末尾列各项目规则条数；brief 指明项目或在项目目录给全局加该项目", () => {
+  const { s } = seeded();
+  try {
+    const outer = brief(s, pm, undefined, false, [], ["code"]);
+    assert.match(outer, /全局开发规范 C1/);
+    assert.match(outer, /全局开发规范 C2/);
+    assert.doesNotMatch(outer, /alpha 开发规范 CA|beta 开发规范 CB/);
+    assert.match(outer, /各项目自己的规则没列：alpha 1 条、beta 1 条；加 ab brief <项目> 看/);
+    const worker = brief(s, pm, undefined, true, [], ["code"]);
+    assert.match(worker, /^<agentbrain scope="pm" worker scene="code">/);
+    assert.match(worker, /全局开发规范 C1/);
+    assert.doesNotMatch(worker, /全局开发规范 C2|alpha 开发规范 CA|beta 开发规范 CB/);
+    assert.match(worker, /各项目自己的规则没列：alpha 1 条、beta 1 条；加 ab brief <项目> 看/);
+    const named = brief(s, pm, "alpha", false, [], ["code"]);
+    assert.match(named, /全局开发规范 C2/);
+    assert.match(named, /alpha 开发规范 CA/);
+    assert.doesNotMatch(named, /beta 开发规范 CB/);
+    assert.doesNotMatch(named, /各项目自己的规则没列/);
+  } finally {
+    s.close();
+  }
+});
+
 test("跨项目隔离：同场景的规则只出现在自己的项目里（项目目录、pm、未登记目录、--worker）", () => {
   const { s } = seeded();
   try {

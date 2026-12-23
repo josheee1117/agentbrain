@@ -38,7 +38,7 @@ import * as intake from "./intake.ts";
 import { buildViewData, renderHtml } from "./view.ts";
 import { applyNotes, type NoteAction } from "./notes.ts";
 import { citeEnabled, setCite, logInjections, logQuery, recordRecall, refreshCitations, withCiteInstruction, CITE_INSTRUCTION, type Ctx as TelemetryCtx } from "./telemetry.ts";
-import { brief, BriefError, buildSceneTriggerLine, isUserRule } from "./brief.ts";
+import { brief, BriefError, buildSceneTriggerLine, isUserRule, unlistedProjectsLine } from "./brief.ts";
 import { collectInbox, collectNoiseRules, formatInboxText, formatNoiseText, INBOX_DEFAULT_LIMIT, INBOX_KINDS, type InboxKind } from "./inbox.ts";
 import { countActiveRedlines, formatLifecycleReport, REDLINE_MAX, runLifecyclePass } from "./lifecycle.ts";
 import { conditionalTriggerHint, guidanceBlock, recall } from "./recall.ts";
@@ -776,24 +776,7 @@ async function cmdSearch(argv: string[]): Promise<void> {
 
   const store = open();
   try {
-    const inPm = isRegistryHome(process.cwd());
-    const here = inPm ? null : resolveProject(process.cwd());
-    const hereId = here ? store.ensureProject(here.name) : null;
-    let projects: string[] | "all";
-    let includeGlobal = true;
-    if (values.all || (inPm && !values.project)) projects = "all";
-    else if (values.project) {
-      const hit = store.listProjects().find((p) => p.name === values.project);
-      if (!hit) die(`没有名为 ${values.project} 的项目记忆`);
-      projects = [hit.id];
-    } else {
-      projects = hereId ? [hereId] : [];
-      if (!hereId) includeGlobal = true;
-    }
-    // §8.11.4：只在项目目录里搜、且没指定范围时带跨项目段；pm 目录本来就搜全库，--scene 列举不算搜索
-    const crossProject = hereId && !values.project && !values.all ? { excludeProjectId: hereId } : undefined;
-    const focusProjectId = values.project ? (projects as string[])[0] : hereId;
-    const scope: SearchScope = { store, projects, includeGlobal, crossProject, focusProjectId };
+    const scope = searchScope(store, values, scenes);
     if (scenes.length) searchByScene(scope, scenes, values.kind as PropKind | undefined);
     else await searchByQuery(scope, query, values);
   } finally {
@@ -809,6 +792,27 @@ interface SearchScope {
   crossProject?: { excludeProjectId: string };
   /** 当前项目（项目目录或 --project），用于 --scene 排序：全局在前、当前项目其次、其他项目最后。 */
   focusProjectId?: string | null;
+  /** pm 目录且没指明项目、按场景列规则：范围只有全局，末尾提示其他项目的规则条数。 */
+  sceneGlobalOnly?: boolean;
+}
+
+/** 关键词搜索在 pm 照旧搜全库；按场景列规则在 pm 且没指明项目时只给全局规则（07 单）。 */
+function searchScope(store: Store, values: { project?: string; all?: boolean }, scenes: Scene[]): SearchScope {
+  const inPm = isRegistryHome(process.cwd());
+  const here = inPm ? null : resolveProject(process.cwd());
+  const hereId = here ? store.ensureProject(here.name) : null;
+  const sceneGlobalOnly = inPm && !values.project && !values.all && scenes.length > 0;
+  let projects: string[] | "all";
+  if (values.all || (inPm && !values.project && !scenes.length)) projects = "all";
+  else if (values.project) {
+    const hit = store.listProjects().find((p) => p.name === values.project);
+    if (!hit) die(`没有名为 ${values.project} 的项目记忆`);
+    projects = [hit.id];
+  } else projects = hereId ? [hereId] : [];
+  // §8.11.4：只在项目目录里搜、且没指定范围时带跨项目段；pm 目录本来就搜全库，--scene 列举不算搜索
+  const crossProject = hereId && !values.project && !values.all ? { excludeProjectId: hereId } : undefined;
+  const focusProjectId = values.project ? (projects as string[])[0] : hereId;
+  return { store, projects, includeGlobal: true, crossProject, focusProjectId, sceneGlobalOnly };
 }
 
 const projectInScope = (s: SearchScope) => (id: string | null): boolean => s.projects === "all" || (id === null ? s.includeGlobal : s.projects.includes(id));
@@ -829,21 +833,24 @@ function searchByScene(scope: SearchScope, scenes: Scene[], onlyKind: PropKind |
   const props = projection.props;
   const inScope = projectInScope(scope);
   // 不走混合检索（两条通道先截断再融合，事后过滤会漏，§11.10）；当前场景条目全查。
-  const all = [...props.values()]
-    .filter((p) => p.state === "active" && p.scenes.some((s) => scenes.includes(s)) && inScope(p.project_id));
+  const every = [...props.values()].filter((p) => p.state === "active" && p.scenes.some((s) => scenes.includes(s)));
+  const all = every.filter((p) => inScope(p.project_id));
   const projectRank = (id: string | null): number => (id === null ? 0 : id === scope.focusProjectId ? 1 : 2);
   all.sort((a, b) => projectRank(a.project_id) - projectRank(b.project_id) || b.seq - a.seq);
   const links = linkIndex(props, projection.relations);
   const rowLine = (p: Proposition) =>
     `[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${oneLine(p.text)}${linkCount(links, p.id)}`;
-  const rows = onlyKind
-    ? all.filter((p) => p.kind === onlyKind)
-    : all.filter((p) => isUserRule(p) && !p.on_demand);
+  const listed = (p: Proposition): boolean => (onlyKind ? p.kind === onlyKind : isUserRule(p) && !p.on_demand);
+  const rows = all.filter(listed);
   for (const p of rows) console.log(rowLine(p));
   if (onlyKind) {
     if (!rows.length) console.log(`没有该场景的${KIND_LABEL[onlyKind]}。`);
   } else printSceneSummary(all, rows, scenes);
   if (rows.length) console.log(SEARCH_EXPAND_HINT);
+  if (scope.sceneGlobalOnly) {
+    const hint = unlistedProjectsLine(every.filter(listed), store.listProjects(), "加 --project <项目> 看");
+    if (hint) console.log(hint);
+  }
   telemetry(() => {
     const ctx = detectCtx(store, process.cwd());
     const now = new Date();

@@ -269,7 +269,7 @@ test("端到端：--check-summaries 拒绝同名评判、近 30 天给过的优�
 
     const search = await run(["search", "BETA"]);
     assert.equal(search.code, 0, search.err);
-    assert.match(search.out, /^主题和最贴的一条（总结是模型写的，方括号里是依据，拿不准就 ab get 打开；ab get <主题 id> 看全部）:$/m, search.out);
+    assert.match(search.out, /^主题和最贴的一条（总结是模型写的，方括号里是依据，拿不准就 ab get 打开；ab get <主题 id> 看更多）:$/m, search.out);
     assert.match(search.out, /^\[th0000b2\] 主题乙（3 条）$/m, search.out);
     assert.match(search.out, /乙一关键词 BETA.*（原句）/, search.out);
     assert.doesNotMatch(search.out, /规则-主题乙/, "判 wrong 后引用它的总结句换成原句");

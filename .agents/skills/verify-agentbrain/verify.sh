@@ -103,7 +103,7 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     step cli-agy-session-state node --test --test-name-pattern='会话状态' src/cli.test.ts
     step cli-recall-first-turn node --test --test-name-pattern='首轮文件未创建契约' src/cli.test.ts
     step cli-recall-review node --test --test-name-pattern='recall 加固契约|动态 brief 索引|自动转正条目由用户确认' src/cli.test.ts src/phase2-lifecycle.test.ts
-    step cli-brief-pm node --test --test-name-pattern='pm 仓库 brief 加载自身' src/cli.test.ts
+    step cli-brief-pm node --test --test-name-pattern='pm 仓库 brief --scene' src/cli.test.ts
     step cli-agy-plugin node --test src/agy-plugin.test.ts
     step cli-agy-denoise node --test --test-name-pattern='agy 去噪|agy 定位点|agy 三处去噪|assistant_citations' src/agy.test.ts src/extract.test.ts
     step cli-conflicts node --test src/conflicts.test.ts

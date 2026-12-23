@@ -270,7 +270,7 @@ test("ab search：先列主题（每条一行：id、标题、要点数，标脏
   const r = await c.ab(["search", "邮箱"]);
   assert.equal(r.code, 0, r.err);
   const rows = r.out.split("\n");
-  assert.match(r.out, /^主题和最贴的一条（总结是模型写的，方括号里是依据，拿不准就 ab get 打开；ab get <主题 id> 看全部）:$/m, r.out);
+  assert.match(r.out, /^主题和最贴的一条（总结是模型写的，方括号里是依据，拿不准就 ab get 打开；ab get <主题 id> 看更多）:$/m, r.out);
   assert.match(lineOf(r.out, "[th000001]")!, /^\[th000001\] 取用户邮箱的字段（2 条）$/);
   assert.match(lineOf(r.out, "[th000003]")!, /^\[th000003\] 邮箱第三主题（1 条，更新中）$/);
   assert.equal(r.out.includes("th000002"), false, "成员全失效的主题不出现");
