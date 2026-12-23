@@ -474,16 +474,22 @@ test("fix review 6：指定项目搜索遇到范围外成员的总结句，换�
   const put = (pid: string, text: string) => seed.remember(pid, null, false, { kind: "note", text, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
   const a = put(alphaId, "SCOPESHARE 范围内原句");
   const b = put(betaId, "SCOPESHARE 范围外原句");
+  const c = put(alphaId, "SCOPEOWN 只在范围内的条目原文");
   const joinMember = (entry: string, title?: string) => seed.commit([{ kind: "member", project_id: null, session_id: null, target_id: entry, body: { theme: "th0000c1", op: "join", title, project_id: null, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(seed.project().props.get(entry)!) } as MemberBody }], () => {});
   joinMember(a, "跨项目全局主题");
   joinMember(b);
+  joinMember(c);
   publishKnowledge(seed, "th0000c1", { fence: () => {} });
   const basis = seed.project().themes.get("th0000c1")!.knowledge!.basis;
-  publishSummary(seed, "th0000c1", { lines: [{ text: "SCOPESHARE 跨项目总结句", cites: [a, b] }], by: { model: "fixture", prompt_version: "p0" } }, { fence: () => {}, run: "summarize-20261223000000-aaaa", basis });
+  publishSummary(seed, "th0000c1", { lines: [{ text: "SCOPESHARE 跨项目总结句", cites: [a, b] }, { text: "只引范围内条目的总结句", cites: [c] }], by: { model: "fixture", prompt_version: "p0" } }, { fence: () => {}, run: "summarize-20261223000000-aaaa", basis });
   seed.close();
-  const res = spawnSync(process.execPath, [CLI, "search", "SCOPESHARE", "--project", "alpha"], {
+  const search = (word: string) => spawnSync(process.execPath, [CLI, "search", word, "--project", "alpha"], {
     cwd: repo, encoding: "utf8", env: { ...process.env, AB_HOME: home, AGENTBRAIN_HOME: home, AB_REGISTRY: reg, HOME: homeEnv, PI_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "" },
   });
+  const own = search("SCOPEOWN");
+  assert.equal(own.status, 0, own.stderr);
+  assert.match(own.stdout, /只引范围内条目的总结句/, "同主题里别的句子引了范围外成员，不影响这句照常给总结");
+  const res = search("SCOPESHARE");
   assert.equal(res.status, 0, res.stderr);
   assert.doesNotMatch(res.stdout, /SCOPESHARE 跨项目总结句/);
   assert.match(res.stdout, new RegExp(`SCOPESHARE 范围内原句 \\[${a.slice(0, 8)}\\]`));
@@ -493,7 +499,7 @@ test("fix review 6：指定项目搜索遇到范围外成员的总结句，换�
     const rows = db.workDb.prepare("SELECT prop_id, path FROM inject_log WHERE path IN ('search','summary')").all() as { prop_id: string; path: string }[];
     assert.ok(rows.some((r) => r.prop_id === a && r.path === "search"));
     assert.ok(!rows.some((r) => r.prop_id === b), "范围外成员不记账");
-    assert.equal(rows.filter((r) => r.path === "summary").length, 0, "原句不记 summary");
+    assert.deepEqual(rows.filter((r) => r.path === "summary").map((r) => r.prop_id), [c], "只有给出总结句的那次记 summary");
   } finally {
     db.close();
   }

@@ -891,13 +891,12 @@ function printCompactSearch(scope: SearchScope, projection: Projection, hits: re
     for (const theme of themeList) {
       console.log(`[${theme.id}] ${theme.title}（${theme.members.length} 条${theme.dirty ? "，更新中" : ""}）`);
       const wrongProps = wrongSummaryProps(store.workDb, theme.knowledge?.summary_event_id ?? null);
-      const themeHit = hits.find((h) => propInScope(h.id) && (props.get(h.id)?.themes.includes(theme.id) ?? false))?.id;
       const items = summaryView(theme, projection, wrongProps).flatMap((item, idx) => {
         const rank = Math.min(...item.cites.map((id) => hitRank.get(id) ?? Infinity));
         if (item.cites.every(propInScope)) return [{ item, idx, rank }];
-        const inLineHit = item.cites.filter((id) => propInScope(id) && hitRank.has(id)).sort((a, b) => (hitRank.get(a) ?? Infinity) - (hitRank.get(b) ?? Infinity))[0];
-        const pick = inLineHit ?? themeHit;
-        return pick ? [{ item: { source: "原句" as const, text: props.get(pick)!.text, cites: [pick] }, idx, rank: hitRank.get(pick) ?? Infinity }] : [];
+        // 依据里有范围外成员：换成范围内最靠前的命中原句，没命中就不列这句
+        const hit = hits.find((h) => item.cites.includes(h.id) && propInScope(h.id))?.id;
+        return hit ? [{ item: { source: "原句" as const, text: props.get(hit)!.text, cites: [hit] }, idx, rank: hitRank.get(hit)! }] : [];
       }).sort((a, b) => a.rank - b.rank || a.idx - b.idx).slice(0, SEARCH_THEME_LINES);
       for (const { item } of items) {
         console.log(renderSummaryItem(item, props, "  - ", SEARCH_THEME_CHARS));
