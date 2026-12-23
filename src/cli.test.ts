@@ -328,6 +328,46 @@ test("search、get、archive 基本流程", () => {
   assert.match(ab(["search", "全局锁"], alpha).out, /全局锁/);
 });
 
+test("ab get 一次多个编号：条目与主题混用、重复只出一次、错的写一行说明、退出码 1、只记打印条目", async () => {
+  const own = join(dir, "multi-get");
+  const a = ab(["remember", "--confirmed", "--kind", "rule", "--text", "多编号条目甲", "--summary", "多编号"], alpha, own);
+  const b = ab(["remember", "--confirmed", "--kind", "pitfall", "--text", "多编号条目乙", "--summary", "多编号"], alpha, own);
+  assert.equal(a.code, 0, a.err);
+  assert.equal(b.code, 0, b.err);
+  const idA = /\[([0-9a-f]{8})\]/.exec(a.out)![1];
+  const idB = /\[([0-9a-f]{8})\]/.exec(b.out)![1];
+  const { Store } = await import("./store.ts");
+  const { relateInput } = await import("./l2.ts");
+  const s = new Store(join(own, "store.db"), join(own, "index.db"));
+  const pid = s.ensureProject("alpha");
+  const pa = [...s.project().props.values()].find((p) => p.id.startsWith(idA))!;
+  s.commit([{ kind: "member", project_id: pid, session_id: null, target_id: pa.id, body: { theme: "th000001", op: "join", title: "多编号主题", project_id: pid, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(pa) } }], () => {});
+  s.close();
+  const db0 = new DatabaseSync(join(own, "store.db"));
+  db0.exec("DELETE FROM inject_log");
+  db0.close();
+
+  const r = ab(["get", idA, "th000001", "ffffffff", idB, idA, "--expand"], alpha, own);
+  assert.equal(r.code, 1, "有错编号时退出码 1");
+  assert.match(r.out, /多编号条目甲/);
+  assert.match(r.out, /多编号条目乙/);
+  assert.match(r.out, /多编号主题/);
+  assert.equal((r.out.match(new RegExp(`^\\[${idA}\\]`, "gm")) ?? []).length, 1, "重复的只出一次");
+  assert.equal((r.out.match(/^\[th000001\] 主题/gm) ?? []).length, 1);
+  assert.match(r.out, new RegExp(`^\\[${idB}\\]`, "m"));
+  assert.equal((r.out.match(/fixture 用户原话/g) ?? []).length, 2, "--expand 对每条都生效");
+  assert.match(r.err, /找不到记忆: ffffffff/);
+  const db = new DatabaseSync(join(own, "store.db"));
+  const logged = db.prepare("SELECT prop_id FROM inject_log WHERE path='get'").all() as { prop_id: string }[];
+  db.close();
+  assert.equal(logged.length, 2, "inject_log 只记打印出来的 2 个条目，主题不记");
+  assert.deepEqual(new Set(logged.map((x) => x.prop_id.slice(0, 8))), new Set([idA, idB]));
+
+  const oneBad = ab(["get", "ffffffff"], alpha, own);
+  assert.equal(oneBad.code, 1);
+  assert.match(oneBad.err, /找不到记忆: ffffffff/);
+});
+
 test("correct 未确认时旧条目仍在 brief，确认后旧条目消失且 search --archived 标已被替代", () => {
   const own = join(dir, "correct-home");
   const run = (args: string[]) => {

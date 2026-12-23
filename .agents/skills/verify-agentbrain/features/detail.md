@@ -3,6 +3,7 @@
 ## Sub-features
 - 详情正文 (`ab remember/correct ... --body-file <文件>`)，决定 / 事实 / 坑能带，规则不能；≤40000 字
 - 否掉的方案 (`ab remember/correct ... --alternative "<方案>::<否掉的原因>"`，可重复)，只有决定能带，≤5 项
+- `ab get` 一次可给多个编号（条目与主题混用，重复只出一次）；找不到或前缀不唯一时在该位置写一行说明，其余照常输出、退出码 1；`--expand` 对每条都生效；`inject_log` 只记打印出来的条目
 - `ab get` 显示顺序：text → why → 否掉的方案（每项附它引用的原话）→ 正文 → 全部原话（带角色和时间，没时间写"时间未知"）→ 归属/来源 → 关联与近邻
 - `ab get --expand` 原对话不在时，先列库里存的原话，再说明原对话不可用
 - `ab search` 每条一行（search-compact，§8.11.4），不展开正文；结尾提示背景用 `ab get <id>`、原话加 `--expand`
@@ -12,7 +13,7 @@
 ## How to get to it (user POV)
 - 记录一条决定并带上详情：`ab remember --kind decision --text ... --summary ... --body-file notes.md --alternative "旧方案::为什么不采用"`
 - 事后补详情：Pensieve 重导（`ab import pensieve <仓库目录>`）
-- 只看库里的内容还原背景：`ab get <id 前缀> [--expand]`
+- 只看库里的内容还原背景：`ab get <id 前缀> [<id 前缀>…] [--expand]`
 
 ## Driving it with verify.sh
 - `verify.sh run` 的 `cli-detail-*` 步骤：`--body-file`/`--alternative` 写入 → `ab get` 显示正文和否掉的方案 → `ab search` 一行输出与展开提示 → 规则带正文被拒 → `correct` 不继承详情

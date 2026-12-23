@@ -909,11 +909,8 @@ function themeLine(store: Store, p: Proposition): string {
   return `所属主题: ${p.themes.map((id) => `[${id}] ${themes.get(id)!.title}`).join("；")}（ab get <主题 id> 看全部成员）`;
 }
 
-/** ab get <主题 id 前缀>：标题、范围、成员（每条一行：id、种类、正文前 60 字）。 */
-function showTheme(store: Store, prefix: string): void {
-  const hits = [...store.project().themes.values()].filter((t) => t.id.startsWith(prefix));
-  if (hits.length !== 1) die(hits.length === 0 ? `找不到主题: ${prefix}` : `前缀不唯一，匹配了 ${hits.length} 个主题: ${prefix}`);
-  const theme = hits[0];
+/** ab get <主题>：标题、范围、成员（每条一行：id、种类、正文前 60 字）。 */
+function showTheme(store: Store, theme: Theme): void {
   const props = store.project().props;
   const scope = theme.project_id === null ? "全局" : (namesOf(store).get(theme.project_id) ?? "未知项目");
   console.log([
@@ -947,26 +944,8 @@ function knowledgeLines(theme: Theme): string[] {
   return [`知识（${k.points.length} 个要点，原句生成${pinned}${stale}）:`, ...rows];
 }
 
-function cmdGet(argv: string[]): void {
-  const { values, positionals } = parseArgs({
-    args: argv,
-    options: { expand: { type: "boolean", default: false } },
-    strict: true,
-    allowPositionals: true,
-  });
-  if (!positionals[0]) die("用法: ab get <id 前缀>");
-  const store = open();
-  try {
-    // 主题 id 以 th 开头，条目 id 是十六进制，不会混
-    if (positionals[0].startsWith("th")) return showTheme(store, positionals[0]);
-    const p = findByPrefix(store, positionals[0]);
-    telemetry(() => {
-      const ctx = detectCtx(store, process.cwd());
-      const now = new Date();
-      logQuery(store.workDb, ctx, "get", now);
-      logInjections(store.workDb, ctx, "get", [p.id], now);
-    });
-    const names = namesOf(store);
+function showProp(store: Store, p: Proposition, expand: boolean): void {
+  const names = namesOf(store);
     const stateMark = p.state === "archived" ? "（已归档）" : p.state === "superseded" ? "（已被替代）" : "";
     // §8.11.4 顺序：text、why、alternatives（每项附它引用的原话）、body、全部原话，然后才是关联和近邻
     const altLines = p.alternatives.length
@@ -1040,7 +1019,7 @@ function cmdGet(argv: string[]): void {
         `  [${short(n.id)}] ${SCOPE_LABEL(n, names)} ${KIND_LABEL[n.kind]}${marks(n)}: ${n.text.split("\n")[0]}（${similarity.toFixed(2)}）`);
       if (rows.length) linesOut.push("相关（向量近邻）:", ...rows);
     }
-    if (values.expand) {
+    if (expand) {
       const disc = expandSource(p.source);
       if (disc || !p.import_ref) {
         // §8.11.4：原对话不在了，先列库里存的原话，再说原对话不可用
@@ -1055,9 +1034,59 @@ function cmdGet(argv: string[]): void {
       }
     }
     console.log(linesOut.join("\n"));
+}
+
+function cmdGet(argv: string[]): void {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: { expand: { type: "boolean", default: false } },
+    strict: true,
+    allowPositionals: true,
+  });
+  if (!positionals.length || !positionals[0]) die("用法: ab get <id 前缀>… [--expand]");
+  const store = open();
+  let failed = false;
+  const logged: string[] = [];
+  const seen = new Set<string>();
+  try {
+    const proj = store.project();
+    for (const prefix of positionals) {
+      // 主题 id 以 th 开头，条目 id 是十六进制，不会混
+      if (prefix.startsWith("th")) {
+        const hits = [...proj.themes.values()].filter((t) => t.id.startsWith(prefix));
+        if (hits.length !== 1) {
+          failed = true;
+          console.error(hits.length === 0 ? `找不到主题: ${prefix}` : `前缀不唯一，匹配了 ${hits.length} 个主题: ${prefix}`);
+          continue;
+        }
+        if (seen.has(hits[0].id)) continue;
+        seen.add(hits[0].id);
+        showTheme(store, hits[0]);
+        continue;
+      }
+      const hits = [...proj.props.values()].filter((p) => p.id.startsWith(prefix));
+      if (hits.length !== 1) {
+        failed = true;
+        console.error(hits.length === 0 ? `找不到记忆: ${prefix}` : `前缀不唯一，匹配了 ${hits.length} 条: ${prefix}`);
+        continue;
+      }
+      if (seen.has(hits[0].id)) continue;
+      seen.add(hits[0].id);
+      showProp(store, hits[0], values.expand === true);
+      logged.push(hits[0].id);
+    }
+    if (logged.length) {
+      telemetry(() => {
+        const ctx = detectCtx(store, process.cwd());
+        const now = new Date();
+        logQuery(store.workDb, ctx, "get", now);
+        logInjections(store.workDb, ctx, "get", logged, now);
+      });
+    }
   } finally {
     store.close();
   }
+  if (failed) process.exitCode = 1;
 }
 
 async function cmdCorrect(argv: string[]): Promise<void> {
@@ -2648,11 +2677,11 @@ const USAGE = `用法:
                                     在已登记项目目录里还会多出一段「其他项目里相近的」（相似度 ≥0.65 的前 3 条）
   ab search --scene <design,code,test,review> [--kind <种类>]
                                     只列出该场景的全部条目（含未确认；--kind 再按种类筛；不和关键词、--archived 同用）
-  ab get <id 前缀> [--expand]       看一条：为什么、否掉的方案、详情正文、全部原话（带角色和时间），
+  ab get <id 前缀>… [--expand]      看一条或多条：为什么、否掉的方案、详情正文、全部原话（带角色和时间），
                                     再列双向关联（补充/合并/纠正/冲突，含已归档的）、所属主题、待确认的纠正、向量近邻；
-                                    id 以 th 开头是主题：列标题、范围和全部成员（每条一行：id、种类、正文前 60 字），
-                                    成员之前列知识要点（每点一行：正文前 80 字、引用、条件、场景、冲突、是否全部确认；标脏的标“更新中”）；
-                                    --expand 展开记下这条时的原始讨论；原对话不在时先列库里存的原话
+                                    编号可混用条目与主题（id 以 th 开头，列标题、范围和全部成员，成员前列知识要点）；
+                                    重复的只出一次；找不到或前缀不唯一时在该位置写一行说明，其余照常输出，退出码 1；
+                                    --expand 对每条展开记下时的原始讨论；原对话不在时先列库里存的原话
                                     （Pensieve 导入条打开原 md 文件）
   ab verify --changed <项目> [--ref <git-ref>] [--run] [--dry-run] [--json]
                                     只读主干扫描变更，默认最多入队 20 条；--run 持租约同步核 3 条，--dry-run 不写入

@@ -5,7 +5,7 @@
 - 场景标签 (`ab remember ... --scene design,code` / `ab tag <id> --scene design,code|none`；四种 kind 都能打)，brief 按场景加载见 [scene.md](scene.md)
 - 记忆纠正与替换 (`ab correct <id> --text ... --summary ... [--confirmed]`)
 - 混合检索 (`ab search <query> [--kind ...] [--project ...] [--archived]`)，前 8 条全文加关联关系，第 9 至 16 条单行显示
-- 详情与关联查看 (`ab get <id> [--expand]`)，展示双向关联、待确认纠正、向量近邻与原始讨论出处；模型产出的条目另有一段「模型产出记录」（§8.10）
+- 详情与关联查看 (`ab get <id 前缀>… [--expand]`)，一次可给多个编号，条目与主题编号（`th…`）可混用，重复的只出一次；找不到或前缀不唯一的编号在它的位置写一行说明，其余照常输出，最后退出码 1；`inject_log` 只记打印出来的条目，主题不记。展示双向关联、待确认纠正、向量近邻与原始讨论出处；模型产出的条目另有一段「模型产出记录」（§8.10）
 - 冲突按对双向列出，不混入待确认纠正。判定与归档恢复验收见 [conflicts.md](conflicts.md)。
 - 生命周期操作包括 `ab confirm`、`ab archive [--reactivate]` 和 `ab guidance`。`ab tag --redline` 只接受用户确认的条目，最多 15 条有效红线。自动转正条目可用 `ab confirm` 更新为用户确认，再标红线。
 - `ab lifecycle [--dry-run] [--json]` 应用或预览自动转正、按需降级和草稿归档。已确认机器条目的零采纳降级要求打开 `cite`。
@@ -13,7 +13,7 @@
 ## How to get to it (user POV)
 - 用户明确要求记录某条结论时执行 `ab remember --confirmed ...`
 - 检索相关知识执行 `ab search <关键词>`（单 41 起先列命中条目所在的主题，每条一行：主题 id、标题、要点数，标脏时“更新中”；`--scene` 按要点场景列主题。主题详情 `ab get <主题 id>`）
-- 查看某条记忆的来源背景与邻近关联执行 `ab get <id 前缀>`
+- 查看某条记忆的来源背景与邻近关联执行 `ab get <id 前缀> [<id 前缀>…]`
 - 纠正已被推翻的旧记忆执行 `ab correct <id> ...`
 
 ## Driving it with verify.sh
