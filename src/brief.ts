@@ -130,6 +130,44 @@ function eligiblePoints(proj: Projection, sectionOf: ReadonlyMap<string, number>
 
 const CLOSE = "\n</agentbrain>\n";
 
+/** 场景段：先全列用户确认的规则（不受 8 条上限），再用原 8 条 / 3000 字预算补其余条目；整段硬上限 7000 字。 */
+function buildSceneSection(
+  sceneRows: Proposition[],
+  sceneTitle: string,
+  scenes: Scene[],
+  rawTrigger: string,
+  points: PointRow[],
+  used: string[],
+): { text: string; note: string } {
+  const triggerCost = rawTrigger ? rawTrigger.length + 2 : 0;
+  const hardBudget = Math.max(0, BRIEF_SCENE_MAX_CHARS - sceneTitle.length - 1 - triggerCost - SCENE_OVERHEAD_RESERVE);
+  const userRuleIds = new Set(sceneRows.filter((p) => p.kind === "rule" && trustOf(p) === "user").map((p) => p.id));
+  const userRules = sceneRows.filter((p) => userRuleIds.has(p.id)).map(rowCandidate).sort(byCandidateOrder(true));
+  const restRows = sceneRows.filter((p) => !userRuleIds.has(p.id));
+  const scenePoints = points.filter((r) => !r.cites.some((c) => userRuleIds.has(c.id)));
+  const sceneCovered = new Set(scenePoints.flatMap((r) => r.cites.map((c) => c.id)));
+  let text = "";
+  let usedLen = 0;
+  let hidden = 0;
+  for (const c of userRules) {
+    if (usedLen + c.line.length > hardBudget) { hidden++; continue; }
+    text += c.line;
+    usedLen += c.line.length;
+    used.push(...c.ids);
+  }
+  const restBudget = Math.min(
+    Math.max(0, BRIEF_SCENE_REST_MAX_CHARS - sceneTitle.length - 1 - SCENE_OVERHEAD_RESERVE - triggerCost),
+    Math.max(0, hardBudget - usedLen),
+  );
+  const got = lines(restRows, ["rule", "pitfall"], restBudget, used, BRIEF_SCENE_MAX_RULES, true, scenePoints, sceneCovered);
+  hidden += got.hidden;
+  text += got.text;
+  return {
+    text: text ? sceneTitle + "\n" + text.trimEnd() : "",
+    note: hidden ? `场景还有 ${hidden} 条放不下，用 ab search --scene ${scenes.join(",")} 查。` : "",
+  };
+}
+
 /** brief 的一个通用段：rows 是范围内该段的全部已确认候选，带场景的由场景段接走。 */
 interface Section {
   title: string;
@@ -408,32 +446,9 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
   let sceneTrigger = "";
   if (sceneRows.length) {
     const rawTrigger = buildSceneTriggerLine(onDemandInScope, scenes);
-    const triggerCost = rawTrigger ? rawTrigger.length + 2 : 0;
-    // 场景段先全列用户确认过的规则（不受 8 条上限），再用原有 8 条 / 3000 字预算补其余条目；整段硬上限 7000 字。
-    const hardBudget = Math.max(0, BRIEF_SCENE_MAX_CHARS - sceneTitle.length - 1 - triggerCost - SCENE_OVERHEAD_RESERVE);
-    const userRuleIds = new Set(sceneRows.filter((p) => p.kind === "rule" && trustOf(p) === "user").map((p) => p.id));
-    const userRules = sceneRows.filter((p) => userRuleIds.has(p.id)).map(rowCandidate).sort(byCandidateOrder(true));
-    const restRows = sceneRows.filter((p) => !userRuleIds.has(p.id));
-    const scenePoints = pointsFor[sections.length].filter((r) => !r.cites.some((c) => userRuleIds.has(c.id)));
-    const sceneCovered = new Set(scenePoints.flatMap((r) => r.cites.map((c) => c.id)));
-    let sceneText = "";
-    let usedLen = 0;
-    let hidden = 0;
-    for (const c of userRules) {
-      if (usedLen + c.line.length > hardBudget) { hidden++; continue; }
-      sceneText += c.line;
-      usedLen += c.line.length;
-      used.push(...c.ids);
-    }
-    const restBudget = Math.min(
-      Math.max(0, BRIEF_SCENE_REST_MAX_CHARS - sceneTitle.length - 1 - SCENE_OVERHEAD_RESERVE - triggerCost),
-      Math.max(0, hardBudget - usedLen),
-    );
-    const got = lines(restRows, ["rule", "pitfall"], restBudget, used, BRIEF_SCENE_MAX_RULES, true, scenePoints, sceneCovered);
-    hidden += got.hidden;
-    sceneText += got.text;
-    if (sceneText) body.push(sceneTitle + "\n" + sceneText.trimEnd());
-    if (hidden) sceneNote = `场景还有 ${hidden} 条放不下，用 ab search --scene ${scenes.join(",")} 查。`;
+    const got = buildSceneSection(sceneRows, sceneTitle, scenes, rawTrigger, pointsFor[sections.length], used);
+    if (got.text) body.push(got.text);
+    sceneNote = got.note;
     if (rawTrigger) sceneTrigger = rawTrigger;
   }
   const note = hidden ? noteFor(hidden) : "";

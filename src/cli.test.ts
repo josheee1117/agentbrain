@@ -1626,7 +1626,7 @@ test("场景标签：remember --scene、ab tag 改与清空、brief/search 按�
   assert.equal(testList.code, 0, testList.err);
   // 不帶 --kind 只列用户确认规则，其余种类只报条数；--kind 照旧全列该种类
   assert.doesNotMatch(testList.out, /先起测试环境|测试走真实环境|测试库每晚重建/);
-  assert.match(testList.out, /其余 3 条：[^\n]*坑 1 条[^\n]*决定 1 条[^\n]*事实 1 条[^\n]*--kind/);
+  assert.match(testList.out, /其余 3 条：[^\n]*决定 1 条[^\n]*坑 1 条[^\n]*事实 1 条[^\n]*--kind/);
   for (const [kind, text] of [["pitfall", "先起测试环境"], ["decision", "测试走真实环境"], ["note", "测试库每晚重建"]] as const) {
     const only = ab(["search", "--scene", "test", "--kind", kind], alpha, own);
     assert.equal(only.code, 0, only.err);
@@ -1708,7 +1708,7 @@ test("search --scene 列出全部种类，配 --kind 按种类再筛；配 --arc
   assert.equal(all.code, 0, all.err);
   assert.match(all.out, /找到的开发规范/);
   for (const text of ["找到的开发坑", "找到的开发决定", "找到的开发事实"]) assert.doesNotMatch(all.out, new RegExp(text));
-  assert.match(all.out, /其余 3 条：[^\n]*坑 1 条[^\n]*决定 1 条[^\n]*事实 1 条/);
+  assert.match(all.out, /其余 3 条：[^\n]*决定 1 条[^\n]*坑 1 条[^\n]*事实 1 条/);
   for (const [kind, text] of [["pitfall", "找到的开发坑"], ["decision", "找到的开发决定"], ["note", "找到的开发事实"], ["rule", "找到的开发规范"]]) {
     const only = ab(["search", "--scene", "code", "--kind", kind], alpha, own);
     assert.equal(only.code, 0, only.err);
@@ -1758,7 +1758,7 @@ test("search --scene 顺序全局→当前项目→其他项目，只列用户�
   assert.ok(all.out.indexOf("当前顺序规则") < all.out.indexOf("其他顺序规则"));
   assert.match(all.out, new RegExp(longText));
   assert.doesNotMatch(all.out, /按需顺序规则|未确认顺序规则/);
-  assert.match(all.out, /其余 5 条：[^\n]*规则 2 条[^\n]*坑 1 条[^\n]*决定 1 条[^\n]*事实 1 条/);
+  assert.match(all.out, /其余 5 条：[^\n]*规则 2 条[^\n]*决定 1 条[^\n]*坑 1 条[^\n]*事实 1 条/);
   assert.match(all.out, new RegExp(`按需触发器（命中场景先 ab get <id>）：\\[${od.slice(0, 8)}\\] 顺序测试`));
   const printed = (all.out.match(/^\[[0-9a-f]{8}\]/gm) ?? []).length;
   assert.equal(printed, 4);

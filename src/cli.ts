@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { Store, tighten, type Embedder } from "./store.ts";
 import { backup, backupDue, inspectDb, listBackups, purge, purgePlan, renderPurge, restore } from "./admin.ts";
 import { createInterface } from "node:readline/promises";
-import { checkAnchors, parseAnchor, type Alternative, type Host, type PropKind, type Proposition, type Scene, type SourcePointer, type TagBody, type Theme, SCENES } from "./l2.ts";
+import { checkAnchors, parseAnchor, type Alternative, type Host, type Projection, type PropKind, type Proposition, type Scene, type SourcePointer, type TagBody, type Theme, SCENES } from "./l2.ts";
 import { embed, loadEmbedConfig, readKey } from "./embed.ts";
 import { expandImport, expandSource, latestAnchor } from "./source.ts";
 import { firstLine, type Link, LINK_LABEL, linkIndex, stateMark as linkState } from "./links.ts";
@@ -841,20 +841,7 @@ function searchByScene(scope: SearchScope, scenes: Scene[], onlyKind: PropKind |
   for (const p of rows) console.log(rowLine(p));
   if (onlyKind) {
     if (!rows.length) console.log(`没有该场景的${KIND_LABEL[onlyKind]}。`);
-  } else {
-    const printed = new Set(rows.map((p) => p.id));
-    const rest = all.filter((p) => !printed.has(p.id));
-    if (rest.length) {
-      const counts = (["rule", "pitfall", "decision", "note"] as PropKind[])
-        .map((k) => [KIND_LABEL[k], rest.filter((p) => p.kind === k).length] as const)
-        .filter(([, n]) => n > 0)
-        .map(([label, n]) => `${label} ${n} 条`);
-      console.log(`其余 ${rest.length} 条：${counts.join("、")}；用 --kind <${KINDS.join("|")}> 或关键词查。`);
-    } else if (!rows.length) {
-      console.log("没有该场景的条目。");
-    }
-    if (rows.length || rest.length) console.log(buildSceneTriggerLine(all.filter((p) => p.on_demand), scenes));
-  }
+  } else printSceneSummary(all, rows, scenes);
   if (rows.length) console.log(SEARCH_EXPAND_HINT);
   telemetry(() => {
     const ctx = detectCtx(store, process.cwd());
@@ -862,6 +849,19 @@ function searchByScene(scope: SearchScope, scenes: Scene[], onlyKind: PropKind |
     logQuery(store.workDb, ctx, "search", now);
     logInjections(store.workDb, ctx, "search", rows.map((p) => p.id), now);
   });
+}
+
+/** 不带 --kind 时其余种类报条数，并按需触发器一行；一条都没列也没剩时报一句。 */
+function printSceneSummary(all: Proposition[], rows: Proposition[], scenes: Scene[]): void {
+  const printed = new Set(rows.map((p) => p.id));
+  const rest = all.filter((p) => !printed.has(p.id));
+  if (rest.length) {
+    const counts = KINDS.map((k) => [KIND_LABEL[k], rest.filter((p) => p.kind === k).length] as const)
+      .filter(([, n]) => n > 0)
+      .map(([label, n]) => `${label} ${n} 条`);
+    console.log(`其余 ${rest.length} 条：${counts.join("、")}；用 --kind <${KINDS.join("|")}> 或关键词查。`);
+  } else if (!rows.length) console.log("没有该场景的条目。");
+  if (rows.length || rest.length) console.log(buildSceneTriggerLine(all.filter((p) => p.on_demand), scenes));
 }
 
 /** 关键词：混合检索命中，先列命中条目所在的主题，再列条目；项目目录里再带一段其他项目里相近的。 */
@@ -1056,6 +1056,20 @@ function showProp(store: Store, p: Proposition, expand: boolean): void {
     console.log(linesOut.join("\n"));
 }
 
+type GetTarget = { kind: "theme"; theme: Theme } | { kind: "prop"; prop: Proposition };
+
+/** 按前缀解析 ab get 的目标；找不到或前缀不唯一时返回一行说明。主题 id 以 th 开头，条目 id 是十六进制，不会混。 */
+function resolveGetTarget(proj: Projection, prefix: string): GetTarget | string {
+  if (prefix.startsWith("th")) {
+    const hits = [...proj.themes.values()].filter((t) => t.id.startsWith(prefix));
+    if (hits.length === 1) return { kind: "theme", theme: hits[0] };
+    return hits.length === 0 ? `找不到主题: ${prefix}` : `前缀不唯一，匹配了 ${hits.length} 个主题: ${prefix}`;
+  }
+  const hits = [...proj.props.values()].filter((p) => p.id.startsWith(prefix));
+  if (hits.length === 1) return { kind: "prop", prop: hits[0] };
+  return hits.length === 0 ? `找不到记忆: ${prefix}` : `前缀不唯一，匹配了 ${hits.length} 条: ${prefix}`;
+}
+
 function cmdGet(argv: string[]): void {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -1071,29 +1085,20 @@ function cmdGet(argv: string[]): void {
   try {
     const proj = store.project();
     for (const prefix of positionals) {
-      // 主题 id 以 th 开头，条目 id 是十六进制，不会混
-      if (prefix.startsWith("th")) {
-        const hits = [...proj.themes.values()].filter((t) => t.id.startsWith(prefix));
-        if (hits.length !== 1) {
-          failed = true;
-          console.error(hits.length === 0 ? `找不到主题: ${prefix}` : `前缀不唯一，匹配了 ${hits.length} 个主题: ${prefix}`);
-          continue;
-        }
-        if (seen.has(hits[0].id)) continue;
-        seen.add(hits[0].id);
-        showTheme(store, hits[0]);
-        continue;
-      }
-      const hits = [...proj.props.values()].filter((p) => p.id.startsWith(prefix));
-      if (hits.length !== 1) {
+      const target = resolveGetTarget(proj, prefix);
+      if (typeof target === "string") {
         failed = true;
-        console.error(hits.length === 0 ? `找不到记忆: ${prefix}` : `前缀不唯一，匹配了 ${hits.length} 条: ${prefix}`);
+        console.error(target);
         continue;
       }
-      if (seen.has(hits[0].id)) continue;
-      seen.add(hits[0].id);
-      showProp(store, hits[0], values.expand === true);
-      logged.push(hits[0].id);
+      const id = target.kind === "theme" ? target.theme.id : target.prop.id;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (target.kind === "theme") showTheme(store, target.theme);
+      else {
+        showProp(store, target.prop, values.expand === true);
+        logged.push(target.prop.id);
+      }
     }
     if (logged.length) {
       telemetry(() => {
