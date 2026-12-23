@@ -72,9 +72,12 @@ export interface Titler {
   summarize(currentTitle: string, members: readonly Member[]): Promise<Result<SummaryLine[]>>;
 }
 
-async function summarizeWithRetry(chat: Chat, stats: Titler["stats"], currentTitle: string, members: readonly Member[]): Promise<Result<SummaryLine[]>> {
+async function summarizeWithRetry(chat: Chat, stats: Titler["stats"], timeoutMs: number, currentTitle: string, members: readonly Member[]): Promise<Result<SummaryLine[]>> {
   let reason = "没调用";
+  const started = Date.now();
   for (let i = 0; i < 2; i++) {
+    // 后台调用期间不续租：两次都等满超时会顶到租约 10 分钟的时限，第一次已经慢就不再试
+    if (i > 0 && Date.now() - started > timeoutMs / 2) break;
     try {
       stats.calls++;
       const r = await chat(buildSummaryMessages(currentTitle, members), { json: true });
@@ -113,7 +116,7 @@ export function titlerFromChat(chat: Chat, cfg: { model: string; timeoutMs?: num
       }
       return { ok: false, reason };
     },
-    summarize: (currentTitle, members) => summarizeWithRetry(chat, stats, currentTitle, members),
+    summarize: (currentTitle, members) => summarizeWithRetry(chat, stats, cfg.timeoutMs ?? DEFAULT_TITLE_TIMEOUT_MS, currentTitle, members),
   };
 }
 

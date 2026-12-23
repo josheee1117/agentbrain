@@ -159,6 +159,24 @@ test("解析校验：编号映射到成员 id，more 标 hint，超长/空/无�
   ]) assert.equal(readSummary(bad, members).ok, false, JSON.stringify(bad));
 });
 
+test("解析校验：vm2、M1 芯片、m9 超出成员数这类正常词不算内部编号；单独写的 m2 才算", () => {
+  const members = [{ id: "a" }, { id: "b" }];
+  const ok = (text: string): boolean => readSummary({ rules: [{ text, cites: ["m1"] }], more: [] }, members).ok;
+  for (const text of ["用 vm2 跑沙箱脚本", "M1 芯片上要加 arch 前缀", "机型 m9 不支持", "用 gemini-m3x 前先探测"]) assert.equal(ok(text), true, text);
+  for (const text of ["m2 主张先隔离", "分歧：m1/m2 认为不够", "见（m1）"]) assert.equal(ok(text), false, text);
+});
+
+test("总结第一次就等掉一半以上超时时间时不再重试：后台两次等满会顶到租约时限", async () => {
+  let calls = 0;
+  const slow: Chat = async () => { calls++; await new Promise((r) => setTimeout(r, 60)); return reply("不是 JSON"); };
+  const members = ["甲", "乙", "丙"].map((text, i) => ({ id: `id${i}`, text, trigger: null, kind: "note", project: null, confirmed: false, conflicts: [], body: null }));
+  assert.equal((await titlerFromChat(slow, { model: "fake", timeoutMs: 100 }).summarize("标题", members)).ok, false);
+  assert.equal(calls, 1);
+  calls = 0;
+  await titlerFromChat(slow, { model: "fake", timeoutMs: 10_000 }).summarize("标题", members);
+  assert.equal(calls, 2, "很快就失败的照常重试一次");
+});
+
 test("用户消息格式：第一行标题，每个成员两行（编号、种类、原句、触发）", () => {
   const msgs = buildSummaryMessages("取邮箱字段", [
     { id: "a", kind: "note", text: "取 biz_mail", trigger: "当发邮件时" },

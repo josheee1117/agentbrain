@@ -45,13 +45,15 @@ export function buildSummaryMessages(title: string, members: readonly SummaryMem
 const charLen = (s: string): number => [...s].length;
 const fail = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
 
-/** 解析并校验模型输出：每句非空、≤200 字、依据非空且都能对应成员、正文不含 m数字 编号；没被引用的成员不算失败。 */
+/** 解析并校验模型输出：每句非空、≤200 字、依据非空且都能对应成员、正文不含给模型看的成员编号；没被引用的成员不算失败。 */
 export function readSummary(raw: unknown, members: readonly Pick<SummaryMember, "id">[]): Result<SummaryLine[]> {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return fail("不是 JSON 对象");
   const o = raw as Record<string, unknown>;
   if (!Array.isArray(o.rules)) return fail("缺 rules 数组");
   if (!Array.isArray(o.more)) return fail("缺 more 数组");
   const labelToId = new Map(members.map((m, i) => [`m${i + 1}`, m.id]));
+  // 只认单独写的 m1..mk：vm2、M1 芯片这类正常词不算
+  const hasLabel = (text: string): boolean => [...text.matchAll(/(?<![A-Za-z0-9_-])m\d+(?![A-Za-z0-9_-])/g)].some(([label]) => labelToId.has(label));
   const readCites = (rawCites: unknown): Result<string[]> => {
     if (!Array.isArray(rawCites) || rawCites.length === 0) return fail("cites 必须是非空数组");
     const ids: string[] = [];
@@ -68,7 +70,7 @@ export function readSummary(raw: unknown, members: readonly Pick<SummaryMember, 
     const text = value.trim();
     if (!text) return fail(`${what}是空的`);
     if (charLen(text) > SUMMARY_MAX_CHARS) return fail(`${what}超过 ${SUMMARY_MAX_CHARS} 字（${charLen(text)}）`);
-    if (/m\d+/i.test(text)) return fail(`${what}里有内部编号`);
+    if (hasLabel(text)) return fail(`${what}里有内部编号`);
     return { ok: true, value: text };
   };
   const lines: SummaryLine[] = [];
