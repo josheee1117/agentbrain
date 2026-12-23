@@ -6,7 +6,7 @@
  */
 import type { DatabaseSync } from "node:sqlite";
 
-import { SCENES, duplicatePairs, type DeriveBody, type KnowledgePoint, type Projection, type Proposition, type Scene, type Theme } from "./l2.ts";
+import { SCENES, duplicatePairs, type DeriveBody, type DeriveSummary, type KnowledgePoint, type Projection, type Proposition, type Scene, type Theme } from "./l2.ts";
 import type { PendingAppend, Store } from "./store.ts";
 
 export interface VerbatimDraft {
@@ -157,6 +157,9 @@ export interface KnowledgeResult {
 /** 要换的标题：value 是模型给的新标题，by 是出处；title_failed = 模型失败或解析不过（写原句新版、标题沿用、记一次失败）。 */
 export type TitleChange = { value: string; by: { model: string; prompt_version: string } } | { failed: true };
 
+/** 要写的主题总结：句子和出处（模型、提示词版本）。 */
+export type SummaryChange = DeriveSummary;
+
 /** 调模型之前读的投影快照：写前复核只认 basis 和 groups，和事务里重算的草稿一致才写。 */
 export interface DraftSnapshot {
   basis: Record<string, string>;
@@ -169,13 +172,14 @@ const sameDraft = (draft: VerbatimDraft, snap: DraftSnapshot): boolean =>
   JSON.stringify(draft.basis) === JSON.stringify(snap.basis) && sameList(draft.groups, snap.groups);
 
 /** 一个主题现在该写什么：不脏不写；没过校验不写；内容和上一版相同（要点相同且没有要换的标题）只写 points 为 null 的核对事件；否则写新版。 */
-function planOne(proj: Projection, themeId: string, run: string | undefined, change?: TitleChange, snapshot?: DraftSnapshot): { append: PendingAppend | null; result: KnowledgeResult; draft?: VerbatimDraft } {
+function planOne(proj: Projection, themeId: string, run: string | undefined, change?: TitleChange, snapshots: DraftSnapshot[] = [], summary?: SummaryChange): { append: PendingAppend | null; result: KnowledgeResult; draft?: VerbatimDraft } {
   const theme = proj.themes.get(themeId);
   if (!theme || !theme.dirty) return { append: null, result: { outcome: "clean", points: 0, missing: [] } };
   const draft = deriveVerbatim(theme, proj);
   const check = checkCoverage(draft.points, theme.members.map((id) => proj.props.get(id)!));
   if (!check.ok) return { append: null, result: { outcome: "rejected", points: 0, missing: check.missing } };
-  if (snapshot && !sameDraft(draft, snapshot)) return { append: null, result: { outcome: "stale", points: 0, missing: [] }, draft };
+  if (snapshots.some((snap) => !sameDraft(draft, snap))) return { append: null, result: { outcome: "stale", points: 0, missing: [] }, draft };
+  const snapshot = snapshots[0];
   const titled = change && "value" in change ? change : undefined;
   // 要点相同且标题相同才算核对；标题变了算新版。模型成功给出的标题即使和现标题一样也记在版本上（title_by 是"这个模型管过这个标题"的凭证，状态行的失败率分母也是调用数）
   const unchanged = theme.knowledge !== null && samePoints(theme.knowledge.points, draft.points) && (titled === undefined || titled.value === theme.title);
@@ -186,6 +190,7 @@ function planOne(proj: Projection, themeId: string, run: string | undefined, cha
     ...(unchanged ? { of: theme.knowledge!.event_id } : {}),
     ...(titled && !unchanged ? { title: titled.value, title_by: titled.by } : {}),
     ...(change && "failed" in change ? { title_failed: true as const } : {}),
+    ...(summary ? { summary } : {}),
     ...(run ? { run } : {}),
   };
   return {
@@ -212,10 +217,11 @@ export function titleWork(proj: Projection, themeId: string): { title: string; m
  * 带 `title`（标题模型的结果，调用在事务之外）时，事务里重新算一遍草稿，basis 和 groups 和 `snapshot` 一致才写，
  * 不一致返回 outcome "stale"、什么都不写（主题保持脏，下一轮再来）。
  */
-export function publishKnowledge(store: Store, themeId: string, opts: { fence: (tx: DatabaseSync) => void; run?: string; title?: { change: TitleChange; snapshot: DraftSnapshot } }): KnowledgeResult {
+export function publishKnowledge(store: Store, themeId: string, opts: { fence: (tx: DatabaseSync) => void; run?: string; title?: { change: TitleChange; snapshot: DraftSnapshot }; summary?: { change: SummaryChange; snapshot: DraftSnapshot } }): KnowledgeResult {
   let result: KnowledgeResult = { outcome: "clean", points: 0, missing: [] };
+  const snapshots = [opts.title?.snapshot, opts.summary?.snapshot].filter((s): s is DraftSnapshot => s !== undefined);
   store.commitFrom((proj) => {
-    const planned = planOne(proj, themeId, opts.run, opts.title?.change, opts.title?.snapshot);
+    const planned = planOne(proj, themeId, opts.run, opts.title?.change, snapshots, opts.summary?.change);
     result = planned.result;
     return planned.append ? [planned.append] : [];
   }, (tx) => opts.fence(tx));
@@ -247,6 +253,34 @@ export function publishRetitle(store: Store, themeId: string, change: TitleChang
       ...("value" in change ? { title: change.value, title_by: change.by } : { title_failed: true as const }),
     };
     result = { outcome: "value" in change && change.value !== theme.title ? "version" : "check", points: k.points.length, missing: [] };
+    return [{ kind: "derive", project_id: theme.project_id, session_id: null, target_id: null, body }];
+  }, (tx) => opts.fence(tx));
+  return result;
+}
+
+/**
+ * 只写总结：对已有知识的主题写一条核对形状的事件（points 为 null、of 指向当前知识版本，basis / groups 照当前版），带 summary；
+ * 要点、时间、钉回标记都留在版本上，所以版本被撤销或清除时这条总结跟着失效。sessions 取成员依赖会话（draft.sessions）。
+ * `basis` 是调模型时成员的 { id → fp }：写前复核，和事务里现在的成员对不上就丢掉这次结果（"stale"）。
+ */
+export function publishSummary(store: Store, themeId: string, summary: SummaryChange, opts: { fence: (tx: DatabaseSync) => void; run: string; basis: Record<string, string> }): KnowledgeResult {
+  let result: KnowledgeResult = { outcome: "clean", points: 0, missing: [] };
+  store.commitFrom((proj) => {
+    const theme = proj.themes.get(themeId);
+    const k = theme?.knowledge;
+    if (!theme || !k || k.points.length === 0 || theme.members.length === 0) return [];
+    const draft = deriveVerbatim(theme, proj);
+    if (JSON.stringify(draft.basis) !== JSON.stringify(opts.basis)) {
+      result = { outcome: "stale", points: 0, missing: [] };
+      return [];
+    }
+    const check = checkCoverage(k.points, theme.members.map((id) => proj.props.get(id)!));
+    const body: DeriveBody = {
+      theme: themeId, mode: "verbatim", points: null, of: k.event_id, basis: k.basis, groups: k.groups, check, run: opts.run,
+      sessions: draft.sessions,
+      summary,
+    };
+    result = { outcome: "check", points: k.points.length, missing: [] };
     return [{ kind: "derive", project_id: theme.project_id, session_id: null, target_id: null, body }];
   }, (tx) => opts.fence(tx));
   return result;

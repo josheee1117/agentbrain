@@ -15,8 +15,9 @@ import { VEC_MIN_SIM, inProjectScope, vectorTextOf, type Store, type Embedder, t
 import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody, SourcePointer, TopicProvenance, VerifyBody } from "./l2.ts";
 import type { FailureGate } from "./backfill-guard.ts";
 import { applyVerdicts, buildRelateMessages, confirmCostly, isCostly, modelRelatedAmong, parseRelate, settleQuestion, shownIds, type RelateItem, type RelateOutcome, type RelateVerdict } from "./relate.ts";
-import { backgroundKnowledgeTodo, publishKnowledge, titleWork, type TitleChange } from "./knowledge.ts";
+import { backgroundKnowledgeTodo, publishKnowledge, titleWork, type DraftSnapshot, type KnowledgeResult, type SummaryChange, type TitleChange } from "./knowledge.ts";
 import { memberOf } from "./consolidate.ts";
+import { summarizableMembers, SUMMARY_MIN_MEMBERS } from "./summary.ts";
 import type { Titler } from "./retitle.ts";
 import { ISOLATED_MODEL, ISOLATED_VERDICT, THEME_BATCH, backgroundThemeTodo, buildThemeItem, buildThemeMessages, obviouslyIsolated, parseThemes, planThemeAppends, relateWontCome, takeThemeBatch, themeVectors, themeViewChanged, type ThemeItem } from "./themes.ts";
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
@@ -1742,10 +1743,41 @@ async function themePass(deps: WorkDeps, report: WorkReport, holder: string, dea
  * 否则写了不带新标题的版，要点以后不再变，标题就永远旧了），其余主题照常。
  * 返回的 judged 恒为 0：知识版本不产生新的关系或归属待判，不触发下一轮。校验不过的主题算 errored（原句方式下是 bug，留标记不空转）。
  */
+async function titleAndSummary(
+  store: WorkDeps["store"],
+  titler: Titler,
+  work: NonNullable<ReturnType<typeof titleWork>>,
+  holder: string,
+  now: () => Date,
+): Promise<{ title: { change: TitleChange; snapshot: DraftSnapshot }; summary?: { change: SummaryChange; snapshot: DraftSnapshot } }> {
+  const stats0 = { ...titler.stats };
+  const eligible = summarizableMembers(work.members);
+  const [titled, summarized] = await Promise.all([
+    titler.title(work.title, work.members.map(memberOf)),
+    eligible.length >= SUMMARY_MIN_MEMBERS ? titler.summarize(work.title, eligible.map(memberOf)) : Promise.resolve(null),
+  ]);
+  intake.spend(store.workDb, now(), titler.stats.calls - stats0.calls, titler.stats.tokens - stats0.tokens); // 只记录，不拦截
+  holdsLease(store.workDb, holder, now());
+  const title = { change: titled.ok ? { value: titled.value, by: titler.by } : ({ failed: true } as const), snapshot: work.snapshot };
+  return { title, ...(summarized?.ok ? { summary: { change: { lines: summarized.value, by: titler.summaryBy }, snapshot: work.snapshot } } : {}) };
+}
+
+function recordKnowledgeResult(report: WorkReport, themeId: string, published: KnowledgeResult, title?: { change: TitleChange }): boolean {
+  if (published.outcome === "version") report.knowledge.derived++;
+  if (published.outcome === "version" && title && "value" in title.change) report.knowledge.retitled++;
+  if (published.outcome === "version" && title && "failed" in title.change) report.knowledge.titleFailed++;
+  if (published.outcome === "check") report.knowledge.checked++;
+  if (published.outcome === "stale") report.knowledge.stale++;
+  if (published.outcome !== "rejected") return false;
+  report.knowledge.rejected++;
+  problem(report, "知识版本", `[${themeId}] 校验没过，没写新版: ${published.missing.slice(0, 3).join("；")}`);
+  return true;
+}
+
 async function knowledgePass(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): Promise<RelatePassResult> {
   const result: RelatePassResult = { judged: 0, errored: false, capped: false };
   const titler = deps.titler ?? null;
-  if (deps.titlerError) problem(report, "知识版本", `标题模型不可用，这次不改标题: ${deps.titlerError}`);
+  if (deps.titlerError) problem(report, "知识版本", `标题和总结模型不可用，这次不改标题也不写总结: ${deps.titlerError}`);
   for (const theme of backgroundKnowledgeTodo(deps.store.project())) {
     if (deadline && deps.now() >= deadline) {
       result.capped = true;
@@ -1753,31 +1785,24 @@ async function knowledgePass(deps: WorkDeps, report: WorkReport, holder: string,
     }
     // 每次提交前后各续一次租：提交前被接管就不写；提交（和计数）之后被接管，下一个主题不再写，旧进程停手
     holdsLease(deps.store.workDb, holder, deps.now());
-    let title: { change: TitleChange; snapshot: NonNullable<ReturnType<typeof titleWork>>["snapshot"] } | undefined;
+    let title: { change: TitleChange; snapshot: DraftSnapshot } | undefined;
+    let summary: { change: SummaryChange; snapshot: DraftSnapshot } | undefined;
     const work = titler ? titleWork(deps.store.project(), theme.id) : null;
     if (titler && work) {
       if (deadline && deadline.getTime() - deps.now().getTime() < titler.timeoutMs) {
         result.capped = true;
         continue;
       }
-      const stats0 = { ...titler.stats };
-      const titled = await titler.title(work.title, work.members.map(memberOf));
-      intake.spend(deps.store.workDb, deps.now(), titler.stats.calls - stats0.calls, titler.stats.tokens - stats0.tokens); // 只记录，不拦截
-      holdsLease(deps.store.workDb, holder, deps.now());
-      if (titled.ok) title = { change: { value: titled.value, by: titler.by }, snapshot: work.snapshot };
-      else title = { change: { failed: true }, snapshot: work.snapshot };
+      const changes = await titleAndSummary(deps.store, titler, work, holder, deps.now);
+      title = changes.title;
+      summary = changes.summary;
     }
-    const published = publishKnowledge(deps.store, theme.id, { fence: (tx) => holdsLease(tx, holder, deps.now()), ...(title ? { title } : {}) });
-    if (published.outcome === "version") report.knowledge.derived++;
-    if (published.outcome === "version" && title && "value" in title.change) report.knowledge.retitled++;
-    if (published.outcome === "version" && title && "failed" in title.change) report.knowledge.titleFailed++;
-    if (published.outcome === "check") report.knowledge.checked++;
-    if (published.outcome === "stale") report.knowledge.stale++;
-    if (published.outcome === "rejected") {
-      report.knowledge.rejected++;
-      result.errored = true;
-      problem(report, "知识版本", `[${theme.id}] 校验没过，没写新版: ${published.missing.slice(0, 3).join("；")}`);
-    }
+    const published = publishKnowledge(deps.store, theme.id, {
+      fence: (tx) => holdsLease(tx, holder, deps.now()),
+      ...(title ? { title } : {}),
+      ...(summary ? { summary } : {}),
+    });
+    if (recordKnowledgeResult(report, theme.id, published, title)) result.errored = true;
     holdsLease(deps.store.workDb, holder, deps.now());
   }
   return result;

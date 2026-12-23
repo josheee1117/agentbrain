@@ -24,7 +24,7 @@ import { allowedTranscript } from "./transcript-file.ts";
 import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
 import { formatSceneBackfill, runSceneBackfill } from "./scene-backfill.ts";
 import { formatThemeBackfill, planThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
-import { formatKnowledgeBuild, formatRetitle, planKnowledgeBuild, runKnowledgeBuild, runKnowledgeRetitle } from "./knowledge-build.ts";
+import { formatKnowledgeBuild, formatRetitle, formatSummarize, planKnowledgeBuild, runKnowledgeBuild, runKnowledgeRetitle, runKnowledgeSummarize } from "./knowledge-build.ts";
 import { createTitler } from "./retitle.ts";
 import { pinPreviousKnowledge } from "./knowledge.ts";
 import { formatKnowledgeUpdates, themeLine as themeRow, themesOfHits } from "./knowledge-read.ts";
@@ -1791,15 +1791,16 @@ async function cmdThemes(argv: string[]): Promise<void> {
   }
 }
 
-const KNOWLEDGE_USAGE = "用法: ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json] | ab knowledge --retitle [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json] | ab knowledge revert <主题 id 前缀>";
+const KNOWLEDGE_USAGE = "用法: ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json] | ab knowledge --retitle [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json] | ab knowledge --summarize [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json] | ab knowledge revert <主题 id 前缀>";
 
 /** ab knowledge 的参数校验：非法输入在这里一次拒掉，之后相信合同。 */
-function parseKnowledgeArgs(argv: string[]): { retitle: boolean; concurrency?: number; project?: string; limit?: number; dryRun: boolean; json: boolean } {
+function parseKnowledgeArgs(argv: string[]): { retitle: boolean; summarize: boolean; concurrency?: number; project?: string; limit?: number; dryRun: boolean; json: boolean } {
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
       build: { type: "boolean", default: false },
       retitle: { type: "boolean", default: false },
+      summarize: { type: "boolean", default: false },
       concurrency: { type: "string" },
       project: { type: "string" },
       limit: { type: "string" },
@@ -1809,19 +1810,21 @@ function parseKnowledgeArgs(argv: string[]): { retitle: boolean; concurrency?: n
     strict: true,
     allowPositionals: true,
   });
-  if (values.build === values.retitle || positionals.length) die(KNOWLEDGE_USAGE);
+  const modes = Number(values.build === true) + Number(values.retitle === true) + Number(values.summarize === true);
+  if (modes !== 1 || positionals.length) die(KNOWLEDGE_USAGE);
   const limit = values.limit === undefined ? undefined : Number(values.limit);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
   const concurrency = values.concurrency === undefined ? undefined : Number(values.concurrency);
-  if (concurrency !== undefined && (!values.retitle || !Number.isInteger(concurrency) || concurrency < 1)) die("--concurrency 只能和 --retitle 一起用，且必须是正整数");
-  return { retitle: values.retitle === true, concurrency, project: values.project, limit, dryRun: values["dry-run"] === true, json: values.json === true };
+  if (concurrency !== undefined && (!(values.retitle || values.summarize) || !Number.isInteger(concurrency) || concurrency < 1)) die("--concurrency 只能和 --retitle 或 --summarize 一起用，且必须是正整数");
+  return { retitle: values.retitle === true, summarize: values.summarize === true, concurrency, project: values.project, limit, dryRun: values["dry-run"] === true, json: values.json === true };
 }
 
 /** ab knowledge --build：存量主题的原句知识批量生成（B2）。零模型，derive 事件带运行 id，ab revert 整次撤销。 */
 async function cmdKnowledge(argv: string[]): Promise<void> {
   if (argv[0] === "revert") return cmdKnowledgeRevert(argv.slice(1));
-  const { json, retitle, ...parsed } = parseKnowledgeArgs(argv);
+  const { json, retitle, summarize, ...parsed } = parseKnowledgeArgs(argv);
   if (retitle) return cmdKnowledgeRetitle(parsed, json);
+  if (summarize) return cmdKnowledgeSummarize(parsed, json);
   const { concurrency: _unused, ...rest } = parsed;
   const opts = { ...rest, home: home() };
   // 预演只算计划：读快照，不创建、不迁移真实库
@@ -1862,6 +1865,31 @@ async function cmdKnowledgeRetitle(parsed: { concurrency?: number; project?: str
       console.log(JSON.stringify(summary));
     } else console.log(formatRetitle(report, opts.dryRun));
     // 模型失败的主题、调用期间成员变了被丢弃的主题都没处理成：驱动脚本靠退出码判断
+    if (report.busy || report.errors > 0 || report.failed > 0 || report.stale > 0) process.exitCode = 1;
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exitCode = 1;
+  } finally {
+    if (handle) handle.cleanup();
+    else store.close();
+  }
+}
+
+/** ab knowledge --summarize：给不脏的主题补写短总结（没有、模型/提示词版本不同、或有句子已失效），脏主题跳过留给后台。 */
+async function cmdKnowledgeSummarize(parsed: { concurrency?: number; project?: string; limit?: number; dryRun: boolean }, json: boolean): Promise<void> {
+  const titler = createTitler(home());
+  if (titler === null) die(`没有 ${join(home(), "knowledge.json")}：先配置标题和总结模型（baseUrl、model、keyService，可选 extraBody、timeoutMs、concurrency）`);
+  if ("error" in titler) die(titler.error);
+  const opts = { ...parsed, home: home() };
+  const handle = opts.dryRun ? openReadOnlySnapshot(home(), "ab-knowledge-ro-") : null;
+  const store = handle?.store ?? open();
+  try {
+    const report = await runKnowledgeSummarize({ store, now: () => new Date(), afterRelease: () => kickIfPending(store), titler }, opts);
+    if (json) {
+      const { themes, ...summary } = report;
+      console.log(JSON.stringify(summary));
+    } else console.log(formatSummarize(report, opts.dryRun));
+    // 模型失败、调用期间成员变了被丢弃、出错或租约忙：驱动脚本靠退出码判断
     if (report.busy || report.errors > 0 || report.failed > 0 || report.stale > 0) process.exitCode = 1;
   } catch (e) {
     console.error(e instanceof Error ? e.message : String(e));
@@ -2740,6 +2768,8 @@ const USAGE = `用法:
                                     把该主题钉回上一版知识（写一个 derive 事件），直到它的依据（成员或成员内容）下次变化时后台自动重算；不是永久钉住；上一版引用了已退出的条目时拒绝
   ab knowledge --retitle [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json]
                                     用 <home>/knowledge.json 配的标题模型，给已有知识的主题按全部成员重写标题（并发调用，逐主题提交）；写带运行 id 的新版，ab revert <run> 整次撤销，重跑跳过已改过的
+  ab knowledge --summarize [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json]
+                                    用 <home>/knowledge.json 配的模型，给不脏的主题补写短总结（没有总结、模型/提示词版本不同或有句子已失效）；跳过脏主题留给后台；写带运行 id 的总结事件（points 为 null、of 指向当前版本），ab revert <run> 整次撤销，重跑跳过已写好的；运行报告里不放总结正文
   ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json]
                                     存量主题的原句知识批量生成：给脏主题（没有知识、成员或成员内容变了）用成员原句生成要点（引用、适用条件、场景、冲突），不调模型；内容没变只写核对事件；derive 事件带运行 id，逐主题结果写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待处理主题数；有主题没过校验退出码为 1。后台排空自己维护新增主题的知识，存量主题（批量运行建立、从没有过知识）留给本命令
   ab revert <run> [--dry-run] [--reason <文字>]

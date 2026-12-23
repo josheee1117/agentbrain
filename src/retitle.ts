@@ -10,6 +10,8 @@ import { buildTidyMessages, readTitle, type Member, type Result } from "./consol
 import { readKey } from "./embed.ts";
 import { chatClient, failureDetail, parseJsonLoose, promptVersion, type Chat, type ChatConfig } from "./llm.ts";
 import { TIDY_SYSTEM } from "./consolidate.ts";
+import { buildSummaryMessages, readSummary, SUMMARY_SYSTEM } from "./summary.ts";
+import type { SummaryLine } from "./l2.ts";
 
 export const KNOWLEDGE_FILE = "knowledge.json";
 /** 单次调用超时（毫秒）：C1 实测 p50 150 秒、p95 338 秒（reasoning_effort=max），默认取 300 秒，配置 timeoutMs 可改。 */
@@ -60,11 +62,31 @@ export interface TitleBy {
 /** 标题模型：一个主题一次调用（可重试），失败返回原因，不抛错。 */
 export interface Titler {
   by: TitleBy;
+  summaryBy: TitleBy;
   timeoutMs: number;
   concurrency: number;
-  /** 累计调用次数（含重试）和 token，--retitle 的报告和全量估算用。 */
+  /** 累计调用次数（含重试）和 token，--retitle / --summarize 的报告和全量估算用。 */
   stats: { calls: number; tokens: number };
   title(currentTitle: string, members: readonly Member[], opts?: { attempts?: number }): Promise<Result<string>>;
+  /** 主题短总结：解析校验不过重试一次，再不过返回失败（不写总结）。 */
+  summarize(currentTitle: string, members: readonly Member[]): Promise<Result<SummaryLine[]>>;
+}
+
+async function summarizeWithRetry(chat: Chat, stats: Titler["stats"], currentTitle: string, members: readonly Member[]): Promise<Result<SummaryLine[]>> {
+  let reason = "没调用";
+  for (let i = 0; i < 2; i++) {
+    try {
+      stats.calls++;
+      const r = await chat(buildSummaryMessages(currentTitle, members), { json: true });
+      stats.tokens += r.tokens;
+      const parsed = readSummary(parseJsonLoose(r.message.content ?? null), members);
+      if (parsed.ok) return parsed;
+      reason = parsed.reason;
+    } catch (e) {
+      reason = failureDetail(e);
+    }
+  }
+  return { ok: false, reason };
 }
 
 export function titlerFromChat(chat: Chat, cfg: { model: string; timeoutMs?: number; concurrency?: number }): Titler {
@@ -72,6 +94,7 @@ export function titlerFromChat(chat: Chat, cfg: { model: string; timeoutMs?: num
   return {
     stats,
     by: { model: cfg.model, prompt_version: promptVersion(TIDY_SYSTEM) },
+    summaryBy: { model: cfg.model, prompt_version: promptVersion(SUMMARY_SYSTEM) },
     timeoutMs: cfg.timeoutMs ?? DEFAULT_TITLE_TIMEOUT_MS,
     concurrency: cfg.concurrency ?? DEFAULT_TITLE_CONCURRENCY,
     async title(currentTitle, members, opts) {
@@ -90,6 +113,7 @@ export function titlerFromChat(chat: Chat, cfg: { model: string; timeoutMs?: num
       }
       return { ok: false, reason };
     },
+    summarize: (currentTitle, members) => summarizeWithRetry(chat, stats, currentTitle, members),
   };
 }
 

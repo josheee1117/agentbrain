@@ -124,6 +124,8 @@ assert.equal(customPath, `/custom/bin:/opt/homebrew/bin:${bin}:/usr/local/bin:/u
     # retitle-review.test.ts（单 65）：撤销后要点不残留、钉回标记不丢、收件箱不刷屏、清除后标题和运行报告无残留、失败有据可查退出码非 0、记当日用量；consolidate.test.ts 固定提示词指纹；
     # retitle-cli.test.ts 真跑 ab 子进程（本机假网关）：--retitle → search / get 显示新标题 → status 新行 → ab revert 回到原标题。真模型端到端见 `verify.sh retitle-live`
     step retitle node --test src/retitle.test.ts src/retitle-review.test.ts src/retitle-cli.test.ts src/consolidate.test.ts
+    # 知识分层 C：主题总结。背景随新版写总结/坏输出重试、读时逐句判断、--summarize 补写与撤销、标题/总结互不顶掉、钉回取被钉版本、清除无残留；CLI 用例真跑 ab 子进程
+    step summary node --test src/summary.test.ts src/summary-cli.test.ts
     # 单 44（修单 35/36 复审与 B2 向内审查）：多目标题复核结论保留目标、交叉改判降 unsure、备用渠道溯源、回填失租记账、撤销建题运行回到待判、主题回填与知识构建失租仍写报告、
     # 核对事件绑定被核对版本（revert 后不嫁接旧版）、覆盖校验、预演报错不留临时快照（真实 CLI 看 TMPDIR）、knowledge --build 不查钥匙串（真实 CLI + 记录用的 security 桩）
     # B3：清除反查。会话 C 判关系并建主题、知识版本引用 a、b：清除 C 后两端 relate 理由、主题标题、知识原句都抹空，主题标脏后重算；清除 A 后 a 的正文、知识里 a 的原句、runs 报告里 a 的内容都没了；

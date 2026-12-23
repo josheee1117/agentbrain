@@ -302,6 +302,25 @@ export interface KnowledgePoint {
   confirmed: boolean;
 }
 
+/** 总结的一句：rules 的正文，或 more 的提示（hint: true）；cites 是依据条目的 L2 id。 */
+export interface SummaryLine {
+  text: string;
+  cites: string[];
+  /** 没被 rules 概括的条目，只用一句短提示说它管什么。 */
+  hint?: true;
+}
+
+/** derive 事件上的主题总结：句子，以及写它的模型和提示词版本（出处）。 */
+export interface DeriveSummary {
+  lines: SummaryLine[];
+  by: { model: string; prompt_version: string };
+}
+
+/** 投影到主题的总结：再带上写总结那个事件的成员指纹快照，读的时候逐句核对还能不能用。 */
+export interface ThemeSummary extends DeriveSummary {
+  basis: Record<string, string>;
+}
+
 /**
  * derive 事件（B2，§5.7"知识版本"）：一个主题的一次知识生成或核对。target_id = null，project_id = 主题范围，session_id = null。
  * 命名：代码里的"主题"一律叫 theme，和 topic.ts 的"话题"无关。
@@ -340,6 +359,11 @@ export interface DeriveBody extends RunTagged {
   title_by?: { model: string; prompt_version: string };
   /** 本来要换标题，模型失败或解析不过，标题沿用（出新版时照常写原句新版；ab knowledge --retitle 写 points 为 null 的事件；ab status 的标题失败计数）。 */
   title_failed?: true;
+  /**
+   * 主题短总结（模型写的）：出新版时随版本带；ab knowledge --summarize 写 points 为 null、of 指向当前版本的事件。
+   * 清除反查抹骨架时一并删掉。
+   */
+  summary?: DeriveSummary;
 }
 
 /** 主题当前知识：最近一次 points 非空的版本，加最近一次生成或核对记下的 basis 和 groups。 */
@@ -357,6 +381,8 @@ export interface ThemeKnowledge {
   title: string | null;
   /** title 的出处（生成它的模型和提示词版本）；title 为 null 时也为 null。ab knowledge --retitle 靠它跳过已经用同一模型和提示词改过的主题。 */
   title_by: DeriveBody["title_by"] | null;
+  /** 总结：当前版本自己的事件或 of 指向当前版本的最近一个带总结的事件；钉回版取被钉那一版；不往更早的版本找。没有为 null。 */
+  summary: ThemeSummary | null;
 }
 
 /** 主题：一组讲同一件事的 L2 条目，是 L3 知识的身份。members = 已 join 未 leave 且当前 active 的条目，按 id 排序。 */
@@ -788,6 +814,19 @@ function titleOf(versions: DeriveRow[], i: number, index: ReadonlyMap<string, nu
   return null;
 }
 
+/** 总结只认这一版：自己的事件，或 of 指向本版本的最近一个带总结的事件；钉回版取被钉那一版，不往更早版本找（和标题不同）。 */
+function summaryOf(versions: DeriveRow[], i: number, index: ReadonlyMap<string, number>, summaries: ReadonlyMap<string, DeriveRow>): ThemeSummary | null {
+  const row = versions[i];
+  if (!row || row.body.scrubbed === true) return null;
+  const hit = (r: DeriveRow | undefined): ThemeSummary | null =>
+    r?.body.summary !== undefined ? { lines: r.body.summary.lines, by: r.body.summary.by, basis: r.body.basis } : null;
+  const direct = hit(summaries.get(row.id)) ?? hit(row);
+  if (direct) return direct;
+  const source = row.body.pinned === undefined ? undefined : index.get(row.body.pinned);
+  if (source !== undefined && source < i) return summaryOf(versions, source, index, summaries);
+  return null;
+}
+
 function knowledgeOf(all: DeriveRow[]): { knowledge: ThemeKnowledge; previous: Theme["previous"]; title_sessions: string[] } | null {
   // 有效事件：钉回事件指向的源版本已被撤销（不在前面的有效事件里）就跳过它，和核对事件的 of 对称
   const ids = new Set<string>();
@@ -804,14 +843,17 @@ function knowledgeOf(all: DeriveRow[]): { knowledge: ThemeKnowledge; previous: T
   const check = [...checks].reverse().find((e) => e.seq > version.seq && e.body.of === version.id);
   const retitles = new Map<string, DeriveRow>();
   for (const e of checks) if (typeof e.body.title === "string" && e.body.title !== "") retitles.set(e.body.of!, e); // 同一版上最近的带标题事件
+  const summaries = new Map<string, DeriveRow>();
+  for (const e of checks) if (e.body.summary !== undefined) summaries.set(e.body.of!, e); // 同一版上最近的带总结事件
   const current = check ?? version;
   const now = JSON.stringify(version.body.points);
   const versionIndex = new Map(versions.map((e, i) => [e.id, i]));
   // 上一版不取清除留下的空骨架和 0 要点版：钉回它们会把有成员的主题钉成 0 要点
   const before = [...versions.slice(0, -1)].reverse().find((e) => e.body.scrubbed !== true && e.body.points!.length > 0 && JSON.stringify(e.body.points) !== now);
   const titled = titleOf(versions, versions.length - 1, versionIndex, retitles);
+  const summary = summaryOf(versions, versions.length - 1, versionIndex, summaries);
   return {
-    knowledge: { event_id: version.id, seq: version.seq, ts: version.ts, pinned: version.body.pinned !== undefined, points: version.body.points!, basis: current.body.basis, groups: current.body.groups, title: titled?.title ?? null, title_by: titled?.by ?? null },
+    knowledge: { event_id: version.id, seq: version.seq, ts: version.ts, pinned: version.body.pinned !== undefined, points: version.body.points!, basis: current.body.basis, groups: current.body.groups, title: titled?.title ?? null, title_by: titled?.by ?? null, summary },
     previous: before
       ? { event_id: before.id, seq: before.seq, ts: before.ts, points: before.body.points!, sessions: before.body.sessions }
       : null,
