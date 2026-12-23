@@ -5,7 +5,7 @@
  */
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Store } from "./store.ts";
-import { publishKnowledge } from "./knowledge.ts";
+import { publishKnowledge, publishSummary } from "./knowledge.ts";
 import { relateInput, type DeriveBody, type MemberBody, type RememberBody } from "./l2.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-summary-e2e-")));
@@ -298,6 +298,163 @@ test("端到端：--check-summaries 拒绝同名评判、近 30 天给过的优�
     const rep2 = JSON.parse(again.out) as { selected: number; items: number };
     assert.deepEqual([rep2.selected, rep2.items], [0, 0], "同版同评判模型查过不再抽");
     assert.equal(judgeCalls, 2);
+  } finally {
+    srv.close();
+  }
+});
+
+test("端到端：说错只对抽查的那版总结有效，重写成新版恢复显示新总结，共享条目的别的主题不受影响，status 只数当前版本", () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-summary-wrong-scope-")));
+  const home = join(base, "store");
+  const homeEnv = join(base, "home");
+  const reg = join(base, "repos");
+  for (const d of [home, homeEnv, reg]) mkdirSync(d, { recursive: true });
+  const repo = join(base, "alpha");
+  mkdirSync(repo);
+  writeFileSync(join(reg, "alpha.md"), `- 路径：\`${repo}\`\n`);
+  const env = { ...process.env, AB_HOME: home, AGENTBRAIN_HOME: home, AB_REGISTRY: reg, HOME: homeEnv, PATH: `${bin}:${process.env.PATH}`, PI_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "" };
+  const run = (args: string[]) => spawnSync(process.execPath, [CLI, ...args], { cwd: repo, env, encoding: "utf8" });
+  let shared = "";
+  const seed = new Store(join(home, "store.db"), join(home, "index.db"));
+  const pid = seed.ensureProject("alpha");
+  const source: RememberBody["source"] = { host: "claude", session_id: null, transcript: null, anchor: null, summary: "说错版本范围" };
+  const put = (text: string) => seed.remember(pid, null, false, { kind: "note", text, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
+  const join_ = (entry: string, theme: string, title?: string) => {
+    const p = seed.project().props.get(entry)!;
+    const body: MemberBody = { theme, op: "join", project_id: pid, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(p), ...(title ? { title } : {}) };
+    seed.commit([{ kind: "member", project_id: pid, session_id: null, target_id: entry, body }], () => {});
+  };
+  shared = put("共享条目 REVIEWSHARE");
+  const a2 = put("甲二"), a3 = put("甲三"), b2 = put("乙二"), b3 = put("乙三");
+  const setupTheme = (id: string, title: string, members: string[], lines: { text: string; cites: string[] }[]) => {
+    members.forEach((entry, i) => join_(entry, id, i === 0 ? title : undefined));
+    publishKnowledge(seed, id, { fence: () => {} });
+    const basis = seed.project().themes.get(id)!.knowledge!.basis;
+    publishSummary(seed, id, { lines, by: { model: "fake-summary", prompt_version: "p1" } }, { fence: () => {}, run: "summarize-20261223000000-aaaa", basis });
+    return seed.project().themes.get(id)!.knowledge!.summary_event_id!;
+  };
+  const eventA = setupTheme("th0000a1", "主题甲", [shared, a2, a3], [{ text: "甲版总结", cites: [shared] }, { text: "甲二总结", cites: [a2] }]);
+  setupTheme("th0000b2", "主题乙", [shared, b2, b3], [{ text: "乙版总结", cites: [shared] }, { text: "乙二总结", cites: [b2] }]);
+  seed.workDb.prepare("INSERT INTO summary_checks(event_id,prop_id,judge,verdict,ts) VALUES(?,?,?,?,?)").run(eventA, shared, "judge-a", "wrong", new Date().toISOString());
+  seed.close();
+
+  const gotA1 = run(["get", "th0000a1"]);
+  assert.equal(gotA1.status, 0, gotA1.stderr);
+  assert.doesNotMatch(gotA1.stdout, /甲版总结/);
+  assert.match(gotA1.stdout, /共享条目 REVIEWSHARE.*（原句）/);
+  const gotB1 = run(["get", "th0000b2"]);
+  assert.equal(gotB1.status, 0, gotB1.stderr);
+  assert.match(gotB1.stdout, /乙版总结/);
+  assert.doesNotMatch(gotB1.stdout, /共享条目 REVIEWSHARE/);
+  const search1 = run(["search", "共享条目"]);
+  assert.equal(search1.status, 0, search1.stderr);
+  assert.doesNotMatch(search1.stdout, /甲版总结/);
+  assert.match(search1.stdout, /共享条目 REVIEWSHARE.*（原句）/);
+  assert.match(search1.stdout, /乙版总结/);
+  const st1 = run(["status"]);
+  assert.equal(st1.status, 0, st1.stderr);
+  assert.match(st1.stdout, /^主题总结: 应有 2 个，已有 2 个；.*抽查 1 条：够用 0 \/ 要打开 0 \/ 看不出 0 \/ 说错 1$/m, st1.stdout);
+  const lines1 = st1.stdout.split("\n");
+  const at1 = lines1.findIndex((l) => l.startsWith("主题总结:"));
+  assert.equal(lines1[at1 + 1], "说错的主题: th0000a1");
+
+  const rewrite = new Store(join(home, "store.db"), join(home, "index.db"));
+  const basis = rewrite.project().themes.get("th0000a1")!.knowledge!.basis;
+  publishSummary(rewrite, "th0000a1", {
+    lines: [{ text: "甲版新总结", cites: [shared] }, { text: "甲二总结", cites: [a2] }],
+    by: { model: "fake-summary", prompt_version: "p2" },
+  }, { fence: () => {}, run: "summarize-20261223000001-bbbb", basis });
+  assert.notEqual(rewrite.project().themes.get("th0000a1")!.knowledge!.summary_event_id, eventA);
+  assert.equal((rewrite.workDb.prepare("SELECT COUNT(*) AS n FROM summary_checks").get() as { n: number }).n, 1, "历史抽查行留着不删");
+  rewrite.close();
+
+  const gotA2 = run(["get", "th0000a1"]);
+  assert.equal(gotA2.status, 0, gotA2.stderr);
+  assert.match(gotA2.stdout, /甲版新总结/);
+  assert.doesNotMatch(gotA2.stdout, /甲版总结|共享条目 REVIEWSHARE/);
+  const gotB2 = run(["get", "th0000b2"]);
+  assert.match(gotB2.stdout, /乙版总结/);
+  const search2 = run(["search", "共享条目"]);
+  assert.match(search2.stdout, /甲版新总结/);
+  assert.match(search2.stdout, /乙版总结/);
+  const st2 = run(["status"]);
+  assert.equal(st2.status, 0, st2.stderr);
+  assert.match(st2.stdout, /^主题总结: 应有 2 个，已有 2 个；.*抽查 0 条：够用 0 \/ 要打开 0 \/ 看不出 0 \/ 说错 0$/m, st2.stdout);
+  assert.doesNotMatch(st2.stdout, /说错的主题/);
+});
+
+test("端到端：--check-summaries 给评判全部总结句（不含还有 N 句），7 句主题第 7 句说错能被判出并换回原句", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-summary-check-all-")));
+  const home = join(base, "store");
+  const homeEnv = join(base, "home");
+  const reg = join(base, "repos");
+  const binDir = join(base, "bin");
+  for (const d of [home, homeEnv, reg, binDir]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(binDir, "security"), "#!/bin/sh\necho fixture-key\n");
+  chmodSync(join(binDir, "security"), 0o755);
+  const repo = join(base, "alpha");
+  mkdirSync(repo);
+  writeFileSync(join(reg, "alpha.md"), `- 路径：\`${repo}\`\n`);
+  let judgeUser = "";
+  const srv = createServer(async (req: IncomingMessage, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    res.setHeader("content-type", "application/json");
+    const system = body.messages?.[0]?.content ?? "";
+    const user = body.messages?.[1]?.content ?? "";
+    if (req.url === "/v1/chat/completions" && system.includes("能按编号打开原条目看细节")) {
+      judgeUser = user;
+      const rows = [...user.matchAll(/^m(\d+) \[[^\]]+\] (.*)$/gm)].map((m) => ({ label: `m${m[1]}`, text: m[2] }));
+      const wrongLabel = rows.find((r) => r.text.includes("成员7"))?.label;
+      const items = rows.map((r) => ({ id: r.label, v: r.label === wrongLabel ? "wrong" : "enough" }));
+      const content = JSON.stringify({ items });
+      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content } }], usage: { total_tokens: 5 } }));
+    } else {
+      res.writeHead(404);
+      res.end("{}");
+    }
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const port = (srv.address() as AddressInfo).port;
+  const env = { ...process.env, AB_HOME: home, AGENTBRAIN_HOME: home, AB_REGISTRY: reg, HOME: homeEnv, PATH: `${binDir}:${process.env.PATH}`, PI_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "" };
+  const run = (args: string[]) => new Promise<{ out: string; err: string; code: number }>((resolve) => {
+    const child = spawn(process.execPath, [CLI, ...args], { cwd: repo, env });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (err += d));
+    child.on("close", (code) => resolve({ out, err, code: code ?? -1 }));
+    child.stdin.end("");
+  });
+  try {
+    const seed = new Store(join(home, "store.db"), join(home, "index.db"));
+    const pid = seed.ensureProject("alpha");
+    const source: RememberBody["source"] = { host: "claude", session_id: null, transcript: null, anchor: null, summary: "七句抽查" };
+    const put = (text: string) => seed.remember(pid, null, false, { kind: "note", text, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
+    const ids = Array.from({ length: 7 }, (_, i) => put(`成员${i + 1} 原句`));
+    ids.forEach((entry, i) => {
+      const p = seed.project().props.get(entry)!;
+      const body: MemberBody = { theme: "th000007", op: "join", project_id: pid, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(p), ...(i === 0 ? { title: "七句主题" } : {}) };
+      seed.commit([{ kind: "member", project_id: pid, session_id: null, target_id: entry, body }], () => {});
+    });
+    publishKnowledge(seed, "th000007", { fence: () => {} });
+    const basis = seed.project().themes.get("th000007")!.knowledge!.basis;
+    const lines = ids.map((entry, i) => ({ text: `总结第${i + 1}句${i === 6 ? "第七句要被看到" : ""}`, cites: [entry] }));
+    publishSummary(seed, "th000007", { lines, by: { model: "fake-summary", prompt_version: "p1" } }, { fence: () => {}, run: "summarize-20261223000000-aaaa", basis });
+    seed.close();
+    writeFileSync(join(home, "knowledge.json"), JSON.stringify({ baseUrl: `http://127.0.0.1:${port}/v1`, model: "fake-summary", keyService: "agentbrain-knowledge-test", timeoutMs: 20000, concurrency: 2 }));
+    const checked = await run(["knowledge", "--check-summaries", "--judge", "fake-judge", "--sample", "10", "--json"]);
+    assert.equal(checked.code, 0, `${checked.err}\n${checked.out}`);
+    const rep = JSON.parse(checked.out) as { selected: number; items: number; enough: number; wrong: number; failed: number };
+    assert.deepEqual([rep.selected, rep.items, rep.enough, rep.wrong, rep.failed], [1, 7, 6, 1, 0]);
+    assert.match(judgeUser, /总结第7句第七句要被看到/, "评判拿到第 7 句");
+    assert.doesNotMatch(judgeUser, /还有 \d+ 句/, "评判输入不含还有 N 句提示");
+    assert.doesNotMatch(judgeUser, /成员原句（/, "评判输入不含 --expand 的成员原句");
+    const got = await run(["get", "th000007", "--expand"]);
+    assert.equal(got.code, 0, got.err);
+    assert.doesNotMatch(got.out, /总结第7句第七句要被看到/);
+    assert.match(got.out, /成员7 原句.*（原句）/);
   } finally {
     srv.close();
   }

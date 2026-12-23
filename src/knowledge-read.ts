@@ -9,6 +9,7 @@ import { trustOf } from "./visibility.ts";
 
 export const SEARCH_MAX_THEMES = 8;
 export const SEARCH_THEME_LINES = 1;
+export const SEARCH_THEME_CHARS = 100;
 export const SEARCH_UNTHEMED_MAX = 4;
 export const KNOWLEDGE_UPDATE_DAYS = 7;
 export const KNOWLEDGE_UPDATE_MAX_ITEMS = 10;
@@ -51,11 +52,18 @@ function summaryItemMarks(cites: readonly string[], props: ReadonlyMap<string, P
   return `${stale}${bits.length ? `（${bits.join("；")}）` : ""}`;
 }
 
-/** 一句总结/提示/原句的单行显示：正文、警示、方括号依据编号；原句在句尾标「原句」。 */
-export function renderSummaryItem(item: SummaryViewItem, props: ReadonlyMap<string, Proposition>, prefix: string): string {
+/** 正文超过 max 字时截到 max 字并加省略号；只截正文。 */
+function clipText(text: string, max: number): string {
+  const chars = [...text];
+  return chars.length > max ? chars.slice(0, max).join("") + "…" : text;
+}
+
+/** 一句总结/提示/原句的单行显示：正文、警示、方括号依据编号；原句在句尾标「原句」。maxTextChars 只截正文，警示、依据编号和原句标照旧完整。 */
+export function renderSummaryItem(item: SummaryViewItem, props: ReadonlyMap<string, Proposition>, prefix: string, maxTextChars?: number): string {
   const marks = summaryItemMarks(item.cites, props);
   const suffix = item.source === "原句" ? "（原句）" : "";
-  return `${prefix}${item.text}${marks} [${item.cites.map(short).join(" ")}]${suffix}`;
+  const text = maxTextChars === undefined ? item.text : clipText(item.text, maxTextChars);
+  return `${prefix}${text}${marks} [${item.cites.map(short).join(" ")}]${suffix}`;
 }
 
 export interface ThemeView {
@@ -66,8 +74,8 @@ export interface ThemeView {
   originalIds: string[];
 }
 
-/** ab get <主题>：标题、句子和依据编号（默认最多 THEME_OPEN_LINES 句，用户确认过的原句不截），末尾写还差几句；--expand 给全部句子和成员原句。 */
-export function renderThemeView(theme: Theme, proj: Projection, opts: { scope: string; wrongProps?: ReadonlySet<string>; expand?: boolean }): ThemeView {
+/** ab get <主题>：标题、句子和依据编号（默认最多 THEME_OPEN_LINES 句，用户确认过的原句不截），末尾写还差几句；--expand 给全部句子和成员原句；allSentences 给全部句子但不加成员原句。 */
+export function renderThemeView(theme: Theme, proj: Projection, opts: { scope: string; wrongProps?: ReadonlySet<string>; expand?: boolean; allSentences?: boolean }): ThemeView {
   const all = summaryView(theme, proj, opts.wrongProps);
   const isUserOriginal = (item: SummaryViewItem): boolean => {
     if (item.source !== "原句" || item.cites.length !== 1) return false;
@@ -77,13 +85,14 @@ export function renderThemeView(theme: Theme, proj: Projection, opts: { scope: s
   const userCount = all.filter(isUserOriginal).length;
   const cap = Math.max(THEME_OPEN_LINES, userCount);
   let room = Math.max(0, cap - userCount);
-  const items = opts.expand || all.length <= cap ? all : all.filter((item) => {
+  const unbounded = opts.expand === true || opts.allSentences === true;
+  const items = unbounded || all.length <= cap ? all : all.filter((item) => {
     if (isUserOriginal(item)) return true;
     if (room <= 0) return false;
     room--;
     return true;
   });
-  const hidden = all.length - items.length;
+  const hidden = unbounded ? 0 : all.length - items.length;
   const lines = [`[${theme.id}] 主题（${opts.scope}）: ${theme.title}`];
   if (items.some((item) => item.source !== "原句")) lines.push(SUMMARY_DISCLAIMER);
   const summaryIds: string[] = [];

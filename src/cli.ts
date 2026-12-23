@@ -27,7 +27,7 @@ import { formatThemeBackfill, planThemeBackfill, runThemeBackfill } from "./them
 import { formatKnowledgeBuild, formatRetitle, formatSummarize, planKnowledgeBuild, runKnowledgeBuild, runKnowledgeRetitle, runKnowledgeSummarize } from "./knowledge-build.ts";
 import { createTitler, loadKnowledgeConfig } from "./retitle.ts";
 import { pinPreviousKnowledge } from "./knowledge.ts";
-import { formatKnowledgeUpdates, renderSummaryItem, renderThemeView, SEARCH_THEME_HEADER, SEARCH_THEME_LINES, SEARCH_UNTHEMED_MAX, themeLine as themeRow, themesOfHits } from "./knowledge-read.ts";
+import { formatKnowledgeUpdates, renderSummaryItem, renderThemeView, SEARCH_THEME_CHARS, SEARCH_THEME_HEADER, SEARCH_THEME_LINES, SEARCH_UNTHEMED_MAX, themeLine as themeRow, themesOfHits } from "./knowledge-read.ts";
 import { summaryView } from "./summary.ts";
 import { formatSummaryChecks, runSummaryChecks, SUMMARY_CHECK_SAMPLE, wrongSummaryProps } from "./summary-check.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
@@ -885,14 +885,14 @@ function printCompactSearch(scope: SearchScope, projection: Projection, hits: re
   const themeList = themesOfHits(projection, hits.map((h) => h.id), projectInScope(scope));
   if (themeList.length) {
     console.log(SEARCH_THEME_HEADER);
-    const wrongProps = wrongSummaryProps(store.workDb);
     for (const theme of themeList) {
       console.log(`[${theme.id}] ${theme.title}（${theme.members.length} 条${theme.dirty ? "，更新中" : ""}）`);
+      const wrongProps = wrongSummaryProps(store.workDb, theme.knowledge?.summary_event_id ?? null);
       const items = summaryView(theme, projection, wrongProps).map((item, idx) => ({
         item, idx, rank: Math.min(...item.cites.map((id) => hitRank.get(id) ?? Infinity)),
       })).sort((a, b) => a.rank - b.rank || a.idx - b.idx).slice(0, SEARCH_THEME_LINES);
       for (const { item } of items) {
-        console.log(renderSummaryItem(item, props, "  - "));
+        console.log(renderSummaryItem(item, props, "  - ", SEARCH_THEME_CHARS));
         (item.source === "原句" ? printedSearch : printedSummary).push(...item.cites);
       }
     }
@@ -990,9 +990,10 @@ function themeLine(store: Store, p: Proposition): string {
 const SCENE_ZH: Record<string, string> = { design: "设计", code: "开发", test: "测试", review: "review" };
 
 /** ab get <主题>：标题、全部句子和依据编号；--expand 再加成员原句。 */
-function showTheme(store: Store, proj: Projection, theme: Theme, expand: boolean, wrongProps: ReadonlySet<string>): { summaryIds: string[]; originalIds: string[] } {
+function showTheme(store: Store, proj: Projection, theme: Theme, expand: boolean): { summaryIds: string[]; originalIds: string[] } {
   const names = namesOf(store);
   const scope = theme.project_id === null ? "全局" : (names.get(theme.project_id) ?? "未知项目");
+  const wrongProps = wrongSummaryProps(store.workDb, theme.knowledge?.summary_event_id ?? null);
   const view = renderThemeView(theme, proj, { scope, wrongProps, expand });
   console.log(view.lines.join("\n"));
   return { summaryIds: view.summaryIds, originalIds: view.originalIds };
@@ -1136,10 +1137,10 @@ function resolveGetTarget(proj: Projection, prefix: string): GetTarget | string 
   return hits.length === 0 ? `找不到记忆: ${prefix}` : `前缀不唯一，匹配了 ${hits.length} 条: ${prefix}`;
 }
 
-function printGetTarget(store: Store, proj: Projection, target: GetTarget, expand: boolean, wrongProps: ReadonlySet<string>, logged: { get: string[]; summary: string[] }): void {
+function printGetTarget(store: Store, proj: Projection, target: GetTarget, expand: boolean, logged: { get: string[]; summary: string[] }): void {
   const add = (id: string): void => { if (!logged.get.includes(id)) logged.get.push(id); };
   if (target.kind === "theme") {
-    const shown = showTheme(store, proj, target.theme, expand, wrongProps);
+    const shown = showTheme(store, proj, target.theme, expand);
     for (const id of shown.originalIds) add(id);
     logged.summary.push(...shown.summaryIds);
   } else {
@@ -1175,7 +1176,6 @@ function cmdGet(argv: string[]): void {
   const seen = new Set<string>();
   try {
     const proj = store.project();
-    const wrongProps = wrongSummaryProps(store.workDb);
     for (const prefix of positionals) {
       const target = resolveGetTarget(proj, prefix);
       if (typeof target === "string") {
@@ -1189,7 +1189,7 @@ function cmdGet(argv: string[]): void {
       if (seen.has(id)) continue;
       seen.add(id);
       separate();
-      printGetTarget(store, proj, target, values.expand === true, wrongProps, logged);
+      printGetTarget(store, proj, target, values.expand === true, logged);
     }
     logGetDeliveries(store, logged);
   } finally {

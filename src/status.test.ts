@@ -217,3 +217,35 @@ test("主题总结行：应有/已有、近 30 天给出后打开与引用比例
   assert.match(lines[at + 1], /th000001/, "有说错的另起一行列主题编号");
   s.close();
 });
+
+test("主题总结抽查只统计当前版本：历史事件行不进计数，旧版本判错不牵连别的主题", () => {
+  const s = new Store(":memory:", ":memory:");
+  const pid = s.ensureProject("alpha");
+  const put = (text: string) => s.remember(pid, "s", false, { kind: "note", text, confirmed: false, origin: "extract" as const, source: src });
+  const mk = (themeId: string, title: string, texts: string[], summaryText: string) => {
+    const ids = texts.map((text) => put(text));
+    const joins = ids.map((id, i) => ({
+      kind: "member" as const, project_id: pid, session_id: null, target_id: id,
+      body: { theme: themeId, op: "join" as const, project_id: pid, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(s.project().props.get(id)!), ...(i === 0 ? { title } : {}) },
+    }));
+    s.commit(joins, () => {});
+    const [eventId] = s.commit([{ kind: "derive", project_id: pid, session_id: null, target_id: null, body: { theme: themeId, mode: "verbatim", points: [], basis: {}, groups: [], sessions: [], check: { ok: true, missing: [] }, summary: { lines: [{ text: summaryText, cites: [ids[0]] }], by: { model: "writer", prompt_version: "p" } } } }], () => {});
+    return { ids, eventId };
+  };
+  const t1 = mk("th000001", "主题一", ["一甲", "一乙", "一丙"], "一总结");
+  const t2 = mk("th000002", "主题二", ["二甲", "二乙", "二丙"], "二总结");
+  const now = new Date("2026-12-23T12:00:00Z");
+  const ins = s.workDb.prepare("INSERT INTO summary_checks(event_id,prop_id,judge,verdict,ts) VALUES(?,?,?,?,?)");
+  ins.run(t1.eventId, t1.ids[0], "judge-a", "wrong", now.toISOString());
+  ins.run(t1.eventId, t1.ids[1], "judge-a", "enough", now.toISOString());
+  ins.run(t1.eventId, t1.ids[2], "judge-a", "dive", now.toISOString());
+  ins.run("old-event-1", t1.ids[1], "judge-a", "wrong", now.toISOString());
+  ins.run("old-event-2", t2.ids[0], "judge-a", "wrong", now.toISOString());
+  ins.run("old-event-2", t2.ids[1], "judge-a", "miss", now.toISOString());
+  const out = statusReport(s, ctx({ now }));
+  assert.match(out, /^主题总结: 应有 2 个，已有 2 个；.*抽查 3 条：够用 1 \/ 要打开 1 \/ 看不出 0 \/ 说错 1$/m, out);
+  const lines = out.split("\n");
+  const at = lines.findIndex((l) => l.startsWith("主题总结:"));
+  assert.equal(lines[at + 1], "说错的主题: th000001");
+  s.close();
+});

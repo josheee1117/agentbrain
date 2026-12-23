@@ -28,9 +28,10 @@ export const SUMMARY_CHECK_SYSTEM = `一个编码 agent 手上只有下面"可�
 
 const fail = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
 
-/** 被任一评判模型判 wrong 的条目 id（读路径按它把引用这些条目的总结句按失效处理）。 */
-export function wrongSummaryProps(db: DatabaseSync): Set<string> {
-  const rows = db.prepare("SELECT DISTINCT prop_id FROM summary_checks WHERE verdict='wrong'").all() as { prop_id: string }[];
+/** 某一版总结里被任一评判模型判 wrong 的条目 id（读路径按版本把引用这些条目的总结句按失效处理；历史版本不算）。 */
+export function wrongSummaryProps(db: DatabaseSync, eventId: string | null): Set<string> {
+  if (!eventId) return new Set();
+  const rows = db.prepare("SELECT DISTINCT prop_id FROM summary_checks WHERE verdict='wrong' AND event_id=?").all(eventId) as { prop_id: string }[];
   return new Set(rows.map((r) => r.prop_id));
 }
 
@@ -183,10 +184,10 @@ export async function runSummaryChecks(
 
   const proj = store.project();
   const names = new Map(store.listProjects().map((p) => [p.id, p.name]));
-  const wrong = wrongSummaryProps(store.workDb);
   const one = async (c: CheckCandidate): Promise<SummaryCheckThemeLog> => {
     const scope = c.theme.project_id === null ? "全局" : (names.get(c.theme.project_id) ?? "未知项目");
-    const visible = renderThemeView(c.theme, proj, { scope, wrongProps: wrong, expand: false }).lines.join("\n");
+    const wrong = wrongSummaryProps(store.workDb, c.eventId);
+    const visible = renderThemeView(c.theme, proj, { scope, wrongProps: wrong, expand: false, allSentences: true }).lines.join("\n");
     const messages = buildSummaryCheckMessages(visible, c.members.map(toSummaryMember));
     let reason = "没调用";
     for (let attempt = 0; attempt < SUMMARY_CHECK_ATTEMPTS; attempt++) {
@@ -293,25 +294,42 @@ function deliveryRatios(db: DatabaseSync, now: Date): { delivered: number; opene
   };
 }
 
+/** 当前总结版本的抽查计数和说错的主题；历史版本的行不参加统计。 */
+function summaryCheckTotals(db: DatabaseSync, themes: Iterable<Theme>): Pick<SummaryStatus, "checked" | "enough" | "dive" | "miss" | "wrong" | "wrongThemes"> {
+  const themeByEvent = new Map<string, Theme>();
+  for (const t of themes) {
+    const eventId = t.knowledge?.summary_event_id;
+    if (eventId) themeByEvent.set(eventId, t);
+  }
+  const rows = (db.prepare("SELECT event_id, prop_id, verdict FROM summary_checks").all() as { event_id: string; prop_id: string; verdict: string }[])
+    .filter((r) => themeByEvent.has(r.event_id));
+  const counts = new Map<string, number>();
+  const wrongByEvent = new Map<string, Set<string>>();
+  for (const r of rows) {
+    counts.set(r.verdict, (counts.get(r.verdict) ?? 0) + 1);
+    if (r.verdict === "wrong") wrongByEvent.set(r.event_id, (wrongByEvent.get(r.event_id) ?? new Set<string>()).add(r.prop_id));
+  }
+  const wrongThemes = [...themeByEvent.entries()]
+    .filter(([eventId, t]) => {
+      const wrongProps = wrongByEvent.get(eventId);
+      return wrongProps !== undefined && (t.knowledge?.summary?.lines ?? []).some((line) => line.cites.some((id) => wrongProps.has(id)));
+    })
+    .map(([, t]) => t.id)
+    .sort();
+  const count = (verdict: string): number => counts.get(verdict) ?? 0;
+  return { checked: [...counts.values()].reduce((a, b) => a + b, 0), enough: count("enough"), dive: count("dive"), miss: count("miss"), wrong: count("wrong"), wrongThemes };
+}
+
 /** ab status 的「主题总结」行：应有/已有、近 30 天给出后打开与引用比例、抽查四种结果和说错的主题。 */
 export function summaryStatus(store: Store, now: Date): SummaryStatus {
   const proj = store.project();
-  const wrongProps = wrongSummaryProps(store.workDb);
   const eligible = [...proj.themes.values()].filter(
     (t) => t.members.length > 0 && summarizableMembers(t.members.map((id) => proj.props.get(id)!)).length >= SUMMARY_MIN_MEMBERS,
   );
-  const verdicts = store.workDb.prepare("SELECT verdict, COUNT(*) AS n FROM summary_checks GROUP BY verdict").all() as { verdict: string; n: number }[];
-  const counts = new Map(verdicts.map((r) => [r.verdict, Number(r.n)]));
-  const wrongThemes = [...proj.themes.values()]
-    .filter((t) => (t.knowledge?.summary?.lines ?? []).some((line) => line.cites.some((id) => wrongProps.has(id))))
-    .map((t) => t.id)
-    .sort();
   return {
     should: eligible.length,
     have: eligible.filter((t) => t.knowledge?.summary).length,
     ...deliveryRatios(store.workDb, now),
-    checked: [...counts.values()].reduce((a, b) => a + b, 0),
-    enough: counts.get("enough") ?? 0, dive: counts.get("dive") ?? 0, miss: counts.get("miss") ?? 0, wrong: counts.get("wrong") ?? 0,
-    wrongThemes,
+    ...summaryCheckTotals(store.workDb, proj.themes.values()),
   };
 }

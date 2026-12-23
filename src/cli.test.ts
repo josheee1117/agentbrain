@@ -203,7 +203,7 @@ test("pm 仓库 brief --scene 只给全局场景规则并提示各项目条数�
   assert.match(b.out, /^<agentbrain scope="pm" scene="design">/);
   for (const text of ["各项目概况", "全局核对发布公告"]) assert.ok(b.out.includes(text), b.out);
   assert.doesNotMatch(b.out, /pm 设计阶段检查门槛|队列异常/);
-  assert.match(b.out, /各项目自己的规则没列：pm 1 条；加 ab brief <项目> 看/);
+  assert.match(b.out, /各项目自己的规则没列：pm 1 条；用 ab brief <项目> --scene design 看/);
   const named = ab(["brief", "pm", "--scene", "design"], pm, own);
   assert.equal(named.code, 0, named.err);
   assert.match(named.out, /^<agentbrain project="pm" scene="design">/);
@@ -2355,6 +2355,7 @@ test("ab search --scene 在 pm 目录只给全局规则并提示其他项目条�
   rule(alphaId, "alpha 场景规则");
   rule(betaId, "beta 场景规则");
   rule(pmId, "pm 场景规则");
+  s.remember(betaId, null, false, { kind: "rule", text: "beta review 规则", confirmed: true, scenes: ["review"], source: src });
   s.close();
   const run = (cwd: string, args: string[]) => spawnSync(process.execPath, [CLI, ...args], {
     cwd, encoding: "utf8", env: { ...process.env, AB_HOME: own, AGENTBRAIN_HOME: own, AB_REGISTRY: reg, HOME: fake, PI_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "" },
@@ -2379,5 +2380,93 @@ test("ab search --scene 在 pm 目录只给全局规则并提示其他项目条�
   assert.match(inAlpha.stdout, /全局场景规则/);
   assert.match(inAlpha.stdout, /alpha 场景规则/);
   assert.doesNotMatch(inAlpha.stdout, /beta 场景规则|pm 场景规则/);
+
+  for (const [args, workerFlag] of [
+    [["brief", "--scene", "review"], ""],
+    [["brief", "--worker", "--scene", "review"], "--worker "],
+  ] as const) {
+    const briefOut = run(pmDir, [...args]);
+    assert.equal(briefOut.status, 0, briefOut.stderr);
+    const hintLine = briefOut.stdout.trimEnd().split("\n").find((l) => l.startsWith("各项目自己的规则没列："));
+    assert.ok(hintLine, briefOut.stdout);
+    assert.match(hintLine, new RegExp(`^各项目自己的规则没列：beta 1 条；用 ab brief <项目> ${workerFlag}--scene review 看$`), briefOut.stdout);
+    const [, commandText] = hintLine.split("；用 ");
+    const tokens = commandText.replace(/ 看$/, "").split(" ").map((t) => (t === "<项目>" ? "beta" : t));
+    assert.equal(tokens[0], "ab");
+    const followed = run(pmDir, tokens.slice(1));
+    assert.equal(followed.status, 0, followed.stderr);
+    assert.match(followed.stdout, /beta review 规则/);
+  }
+});
+
+test("ab search 默认页主题句子超过 100 字只截正文加省略号；警示、依据编号和原句标完整；ab get 给全文", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-cli-search-clip-")));
+  const own = join(base, "home");
+  const cwd = join(base, "alpha");
+  const reg = join(base, "repos");
+  const fake = join(base, "fakehome");
+  for (const d of [cwd, reg, fake]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(reg, "alpha.md"), `- 路径：\`${cwd}\`\n`);
+  const run = (args: string[]) => spawnSync(process.execPath, [CLI, ...args], {
+    cwd, encoding: "utf8", env: { ...process.env, AB_HOME: own, AGENTBRAIN_HOME: own, AB_REGISTRY: reg, HOME: fake, PI_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "" },
+  });
+  const s = new Store(join(own, "store.db"), join(own, "index.db"));
+  const { relateInput } = await import("./l2.ts");
+  const { publishKnowledge, publishSummary } = await import("./knowledge.ts");
+  const pid = s.ensureProject("alpha");
+  const src = { host: "claude" as const, session_id: null, transcript: null, anchor: null, summary: "截断搜索页" };
+  const put = (text: string) => s.remember(pid, null, false, { kind: "note", text, confirmed: false, origin: "extract" as const, basis: "user_directive" as const, evidence: [], source: src });
+  const join_ = (entry: string, theme: string, title?: string) => {
+    const p = s.project().props.get(entry)!;
+    s.commit([{ kind: "member", project_id: pid, session_id: null, target_id: entry, body: { theme, op: "join", project_id: pid, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(p), ...(title ? { title } : {}) } }], () => {});
+  };
+  const stale = (id: string) => s.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: id, body: { outcome: "contradicted", head: "abcdef1234", refs: [{ path: "a.ts", line_start: 1, line_end: 1, quote: "x" }], model: "m" } }], () => {});
+  const a1 = put("百字查询词"), a2 = put("甲二"), a3 = put("甲三");
+  stale(a1);
+  join_(a1, "th000001", "百字总结主题");
+  join_(a2, "th000001");
+  join_(a3, "th000001");
+  publishKnowledge(s, "th000001", { fence: () => {} });
+  const b1 = put("百零一查询词"), b2 = put("乙二"), b3 = put("乙三");
+  stale(b1);
+  join_(b1, "th000002", "百零一总结主题");
+  join_(b2, "th000002");
+  join_(b3, "th000002");
+  publishKnowledge(s, "th000002", { fence: () => {} });
+  const c1 = put(`ORIG101 ${"三".repeat(93)}`);
+  stale(c1);
+  join_(c1, "th000003", "原句主题");
+  publishKnowledge(s, "th000003", { fence: () => {} });
+  const basis1 = s.project().themes.get("th000001")!.knowledge!.basis;
+  publishSummary(s, "th000001", { lines: [{ text: "一".repeat(100), cites: [a1] }], by: { model: "fixture", prompt_version: "p" } }, { fence: () => {}, run: "summarize-20261223000000-aaaa", basis: basis1 });
+  const basis2 = s.project().themes.get("th000002")!.knowledge!.basis;
+  publishSummary(s, "th000002", { lines: [{ text: "二".repeat(101), cites: [b1] }], by: { model: "fixture", prompt_version: "p" } }, { fence: () => {}, run: "summarize-20261223000000-bbbb", basis: basis2 });
+  s.close();
+
+  const s100 = run(["search", "百字查询词"]);
+  assert.equal(s100.status, 0, s100.stderr);
+  assert.match(s100.stdout, /^  - 一{100}\[与代码不符\] \[[0-9a-f]{8}\]$/m, s100.stdout);
+  assert.doesNotMatch(s100.stdout, /一{100}…/);
+  const s101 = run(["search", "百零一查询词"]);
+  assert.equal(s101.status, 0, s101.stderr);
+  assert.match(s101.stdout, /^  - 二{100}…\[与代码不符\] \[[0-9a-f]{8}\]$/m, s101.stdout);
+  assert.doesNotMatch(s101.stdout, /二{101}/);
+  const origFull = `ORIG101 ${"三".repeat(93)}`;
+  const origCut = [...origFull].slice(0, 100).join("");
+  const sOrig = run(["search", "ORIG101"]);
+  assert.equal(sOrig.status, 0, sOrig.stderr);
+  assert.ok(sOrig.stdout.includes(`  - ${origCut}…[与代码不符] [${c1.slice(0, 8)}]（原句）`), sOrig.stdout);
+  assert.equal(sOrig.stdout.includes(origFull), false, "搜索页原句正文也截到 100 字");
+
+  const gotFull = run(["get", "th000002"]);
+  assert.equal(gotFull.status, 0, gotFull.stderr);
+  assert.ok(gotFull.stdout.includes("二".repeat(101)), "ab get 主题给全文");
+  assert.equal(gotFull.stdout.includes("二".repeat(100) + "…"), false);
+  const gotExp = run(["get", "th000002", "--expand"]);
+  assert.ok(gotExp.stdout.includes("二".repeat(101)));
+  const gotOrig = run(["get", "th000003"]);
+  assert.ok(gotOrig.stdout.includes(origFull), "ab get 主题原句给全文");
+  const gotEntry = run(["get", c1.slice(0, 8)]);
+  assert.ok(gotEntry.stdout.includes(origFull), "按编号打开给全文");
 });
 

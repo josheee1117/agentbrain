@@ -406,7 +406,8 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
 
   if (sceneOnlyGlobal) {
     const rows = all.filter((p) => p.confirmed && (p.kind === "rule" || p.kind === "pitfall") && p.scenes.some((s) => scenes.includes(s)));
-    sceneScopeHint = unlistedProjectsLine(rows, store.listProjects(), "加 ab brief <项目> 看");
+    const workerFlag = worker ? "--worker " : "";
+    sceneScopeHint = unlistedProjectsLine(rows, store.listProjects(), `用 ab brief <项目> ${workerFlag}--scene ${scenes.join(",")} 看`);
   }
 
   // 带场景的条目改走场景段，各通用段只留不分场景的（§11.10，2026-12-01 起坑也能带场景）
