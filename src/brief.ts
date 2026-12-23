@@ -71,11 +71,6 @@ interface Candidate {
   ids: string[];
 }
 
-/**
- * 换行（含连续空白行）压成 " / "，不丢后半段。要点和条目合成一个候选队列，统一按红线 → （bySpecificity 时）最少场景数 → seq 排，
- * 再吃条数和字数预算：普通要点挤不掉红线规则；放不下的候选只计一次 hidden。
- * covered 是所有合格要点引用的条目：它们以要点出现，不再单独成行。
- */
 /** 条目的单行候选（包含红线、场景数、序号，供统一排序）。 */
 function rowCandidate(p: Proposition): Candidate {
   // §12.6.7 T1：不是用户确认的条目标出转正来源；没标的就是用户确认过的（见 TRUST_LEGEND）
@@ -87,6 +82,11 @@ function rowCandidate(p: Proposition): Candidate {
 const byCandidateOrder = (bySpecificity: boolean) => (a: Candidate, b: Candidate): number =>
   (Number(b.redline) - Number(a.redline)) || (bySpecificity ? (a.minScenes - b.minScenes) || (b.seq - a.seq) : b.seq - a.seq);
 
+/**
+ * 换行（含连续空白行）压成 " / "，不丢后半段。要点和条目合成一个候选队列，统一按红线 → （bySpecificity 时）最少场景数 → seq 排，
+ * 再吃条数和字数预算：普通要点挤不掉红线规则；放不下的候选只计一次 hidden。
+ * covered 是所有合格要点引用的条目：它们以要点出现，不再单独成行。
+ */
 function lines(list: Proposition[], kinds: PropKind[], budget: number, used: string[], maxItems = Infinity, bySpecificity = false, points: PointRow[] = [], covered: ReadonlySet<string> = new Set()): { text: string; hidden: number } {
   const rowCands = list
     .filter((p) => kinds.includes(p.kind) && !covered.has(p.id))
@@ -130,6 +130,9 @@ function eligiblePoints(proj: Projection, sectionOf: ReadonlyMap<string, number>
 
 const CLOSE = "\n</agentbrain>\n";
 
+/** 用户确认过的规则：场景里必须送到的那一类。 */
+export const isUserRule = (p: Proposition): boolean => p.kind === "rule" && trustOf(p) === "user";
+
 /** 场景段：先全列用户确认的规则（不受 8 条上限），再用原 8 条 / 3000 字预算补其余条目；整段硬上限 7000 字。 */
 function buildSceneSection(
   sceneRows: Proposition[],
@@ -141,7 +144,7 @@ function buildSceneSection(
 ): { text: string; note: string } {
   const triggerCost = rawTrigger ? rawTrigger.length + 2 : 0;
   const hardBudget = Math.max(0, BRIEF_SCENE_MAX_CHARS - sceneTitle.length - 1 - triggerCost - SCENE_OVERHEAD_RESERVE);
-  const userRuleIds = new Set(sceneRows.filter((p) => p.kind === "rule" && trustOf(p) === "user").map((p) => p.id));
+  const userRuleIds = new Set(sceneRows.filter(isUserRule).map((p) => p.id));
   const userRules = sceneRows.filter((p) => userRuleIds.has(p.id)).map(rowCandidate).sort(byCandidateOrder(true));
   const restRows = sceneRows.filter((p) => !userRuleIds.has(p.id));
   const scenePoints = points.filter((r) => !r.cites.some((c) => userRuleIds.has(c.id)));
@@ -185,17 +188,24 @@ export function trustLegend(rows: readonly Proposition[]): string | null {
   return `没标注的条目是用户确认过的${code ? "；标（代码核验）的由模型核对代码后转正，没有人确认过" : ""}${corr ? "；标（跨会话印证）的是用户在多个会话里说过" : ""}${adopt ? "；标（实盘采纳）的是多次检索或注入后被实际采纳转正" : ""}。`;
 }
 
-/** 从库里当前范围的已确认按需（on_demand）场景条目实时拼出触发器索引；无带触发条件的条目时回退默认提示。 */
+/** 触发行里别的按需条目最多补到几条。 */
+const SCENE_TRIGGER_FILL = 6;
+
+/**
+ * 当前范围的按需（on_demand）场景条目拼成一行触发器。用户确认的规则排在前面、全列，没有触发词就用原句开头当线索；
+ * 其余只列带触发词的，补到 6 条。一条都没有时回退默认提示。
+ */
 export function buildSceneTriggerLine(onDemandInScope: readonly Proposition[], scenes: readonly Scene[]): string {
+  const triggerOf = (p: Proposition): string => p.trigger ?? p.value?.scenario ?? "";
   const matched = onDemandInScope
-    .filter((p) => p.scenes.some((s) => scenes.includes(s)) && !!(p.trigger ?? p.value?.scenario))
-    .sort((a, b) => (a.scenes.length - b.scenes.length) || (b.seq - a.seq))
-    .slice(0, 6);
-  if (matched.length > 0) {
-    const cues = matched.map((p) => {
-      const raw = (p.trigger ?? p.value?.scenario ?? "").replace(/\s+/g, " ").replace(/^当/, "").replace(/时[。.]?$/, "").trim();
-      const shortCue = [...raw].slice(0, 22).join("");
-      return `[${short(p.id)}] ${shortCue}`;
+    .filter((p) => p.scenes.some((s) => scenes.includes(s)))
+    .sort((a, b) => (a.scenes.length - b.scenes.length) || (b.seq - a.seq));
+  const userRules = matched.filter(isUserRule);
+  const fill = matched.filter((p) => !isUserRule(p) && triggerOf(p)).slice(0, Math.max(0, SCENE_TRIGGER_FILL - userRules.length));
+  if (userRules.length + fill.length > 0) {
+    const cues = [...userRules, ...fill].map((p) => {
+      const raw = triggerOf(p).replace(/\s+/g, " ").replace(/^当/, "").replace(/时[。.]?$/, "").trim() || p.text.replace(/\s+/g, " ").trim();
+      return `[${short(p.id)}] ${[...raw].slice(0, 22).join("")}`;
     });
     return `按需触发器（命中场景先 ab get <id>）：${cues.join("；")}。`;
   }

@@ -36,7 +36,7 @@ import * as intake from "./intake.ts";
 import { buildViewData, renderHtml } from "./view.ts";
 import { applyNotes, type NoteAction } from "./notes.ts";
 import { citeEnabled, setCite, logInjections, logQuery, recordRecall, refreshCitations, withCiteInstruction, CITE_INSTRUCTION, type Ctx as TelemetryCtx } from "./telemetry.ts";
-import { brief, BriefError, buildSceneTriggerLine } from "./brief.ts";
+import { brief, BriefError, buildSceneTriggerLine, isUserRule } from "./brief.ts";
 import { collectInbox, collectNoiseRules, formatInboxText, formatNoiseText, INBOX_DEFAULT_LIMIT, INBOX_KINDS, type InboxKind } from "./inbox.ts";
 import { countActiveRedlines, formatLifecycleReport, REDLINE_MAX, runLifecyclePass } from "./lifecycle.ts";
 import { conditionalTriggerHint, guidanceBlock, recall } from "./recall.ts";
@@ -55,7 +55,6 @@ import { runSetup, STEPS, type Step } from "./setup.ts";
 import { reviewList, sourceClock } from "./expiry.ts";
 import { fmtCounts, statusLine, statusReport } from "./status.ts";
 import { confirmedLine, disputed, KIND_LABEL, quoteLines, short, trustMark, writtenLine } from "./present.ts";
-import { trustOf } from "./visibility.ts";
 import { execFileSync } from "node:child_process";
 import { displayPath, importPensieve, planImport, type PlanInput } from "./pensieve.ts";
 import { agentbrainHome as home, recordHookError, type HookReason, type HookSite } from "../integrations/agy/hook-errors.ts";
@@ -837,7 +836,7 @@ function searchByScene(scope: SearchScope, scenes: Scene[], onlyKind: PropKind |
     `[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${oneLine(p.text)}${linkCount(links, p.id)}`;
   const rows = onlyKind
     ? all.filter((p) => p.kind === onlyKind)
-    : all.filter((p) => p.kind === "rule" && trustOf(p) === "user" && !p.on_demand);
+    : all.filter((p) => isUserRule(p) && !p.on_demand);
   for (const p of rows) console.log(rowLine(p));
   if (onlyKind) {
     if (!rows.length) console.log(`没有该场景的${KIND_LABEL[onlyKind]}。`);
@@ -964,96 +963,97 @@ function knowledgeLines(theme: Theme): string[] {
   return [`知识（${k.points.length} 个要点，原句生成${pinned}${stale}）:`, ...rows];
 }
 
+/** 输出一个条目。 */
 function showProp(store: Store, p: Proposition, expand: boolean): void {
   const names = namesOf(store);
-    const stateMark = p.state === "archived" ? "（已归档）" : p.state === "superseded" ? "（已被替代）" : "";
-    // §8.11.4 顺序：text、why、alternatives（每项附它引用的原话）、body、全部原话，然后才是关联和近邻
-    const altLines = p.alternatives.length
-      ? ["否掉的方案:", ...p.alternatives.map((a) => {
-        const q = a.evidence === undefined ? "" : p.evidence[a.evidence]?.quote;
-        return `  ${a.option}：${a.rejected_because}${q ? `（「${q}」）` : ""}`;
-      })]
-      : [];
-    const quotes = quoteLines(p);
-    const linesOut = [
-      `[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${stateMark}${p.confirmed ? "" : p.origin === "extract" ? " 未确认（自动沉淀）" : p.origin === "auto" ? " 未确认（收口提炼）" : " 未确认（agent 自记）"}${unresolvedMark(p)}${p.unreconciled ? " 关系未判定" : ""}: ${p.text}`,
-      confirmedLine(p),
-      writtenLine(p),
-      p.expired ? `到期未确认，已归档（撤销用 ab archive --reactivate ${short(p.id)}）` : "",
-      p.trigger ? `触发: ${p.trigger}` : "",
-      p.import_ref ? `导入自 Pensieve ${p.import_ref.id}: ${p.import_ref.path}${p.import_ref.also?.length ? `（另有 ${p.import_ref.also.length} 处相同副本）` : ""}` : "",
-      p.why ? `为什么: ${p.why}` : "",
-      ...altLines,
-      p.body ? `正文:\n${p.body}` : "",
-      p.value?.flags?.includes("body_dropped") ? "正文未入库（抽取时被校验拦下）" : "",
-      ...quotes,
-      ownershipLine(p, names),
-      p.basis ? `依据: ${BASIS_LABEL[p.basis] ?? p.basis}，引文 ${p.evidence.length} 处（${p.evidence.map((e) => `${e.role}@${e.anchor.slice(0, 12)}`).join("、")}）` : "",
-      p.extra_sources.length ? `另有 ${p.extra_sources.length} 处来源（${p.extra_sources.map((x) => `${x.host ?? "?"}:${(x.session_id ?? "?").slice(0, 8)} ${BASIS_LABEL[x.basis] ?? x.basis}`).join("、")}）` : "",
-      p.anchors.length ? `代码锚点（基准 ${p.anchor_head ? p.anchor_head.slice(0, 10) : "未记"}）: ${p.anchors.join("；")}` : "",
-      p.code_evidence ? `代码证据（HEAD ${p.code_evidence.head.slice(0, 10)}）: ${p.code_evidence.refs.map(codeRef).join("；")}` : "",
-      p.stale ? `与代码不符（HEAD ${p.stale.head.slice(0, 10)}）: ${p.stale.refs.map(codeRef).join("；")}` : "",
-      p.superseded_draft ? `[已被草稿 ${short(p.superseded_draft)} 替代] 不再召回或计入待确认。归档新草稿用 ab archive ${short(p.superseded_draft)}，保留其中一条用 ab confirm <id>。` : "",
-      // 并入、替代的对方在下面"关联"里列；冲突和待确认纠正在这里带操作提示。
-      p.merged_into ? `已判定为重复并归档（撤销用 ab archive --reactivate ${short(p.id)}）` : "",
-      ...p.conflicts.map((id) => {
-        const c = store.project().props.get(id)!;
-        return `与 [${short(id)}] 冲突（关系判定）: ${c.text}（两条不能同时成立；作废哪条就 ab archive 哪条）`;
-      }),
-      ...p.pending_corrections.map((id) => {
-        const c = store.project().props.get(id)!;
-        // 模型建议替代已确认条目：确认建议方改不了本条，要采纳就归档本条
-        if (c.supersedes_by_relate && p.confirmed) return `模型建议替代本条 [${short(id)}]: ${c.text}（采纳用 ab archive ${short(p.id)}，不采纳用 ab relate ${short(id)} ${short(p.id)} --coexist）`;
-        return `待确认的纠正 [${short(id)}]: ${c.text}（认可用 ab confirm ${short(id)}，否决用 ab archive ${short(id)}）`;
-      }),
-      ...store.project().relations.flatMap((r) => {
-        if (r.outcome !== "duplicate" || !r.ids.includes(p.id)) return [];
-        const other = store.project().props.get(r.ids[0] === p.id ? r.ids[1] : r.ids[0])!;
-        if (other.state !== "active" || p.state !== "active" || !(p.confirmed || other.confirmed)) return [];
-        return [`疑似重复 [${short(other.id)}]（关系判定）: ${other.text}（确属重复就 ab archive ${short(p.id)} 或 ab archive ${short(other.id)}（归档多余的那条）；不是重复用 ab relate ${short(p.id)} ${short(other.id)} --coexist）`];
-      }),
-      themeLine(store, p),
-      `来源: ${p.source.summary}（${p.source.host ?? "命令行"}）${p.source.transcript ? "" : "（没有可展开的对话记录）"}${p.source.relayed_by ? `（经 ${p.source.relayed_by.host} 主会话转记）` : ""}  记录于 ${p.ts.slice(0, 10)}`,
-    ].filter(Boolean);
-    if (p.model_outputs.length) {
-      const rememberLabel = p.origin === "auto" ? "收口提炼" : "抽取";
-      const labels = { remember: rememberLabel, evidence: "追加证据", relate: "关系判定", verify: "代码核验" };
-      linesOut.push("模型产出记录:", ...p.model_outputs.map((o) =>
-        `  [${short(o.event_id)}] ${labels[o.kind]}: ${o.model ?? "未记录"}，提示词版本 ${o.prompt_version ?? "未记录"}`));
+  const stateMark = p.state === "archived" ? "（已归档）" : p.state === "superseded" ? "（已被替代）" : "";
+  // §8.11.4 顺序：text、why、alternatives（每项附它引用的原话）、body、全部原话，然后才是关联和近邻
+  const altLines = p.alternatives.length
+    ? ["否掉的方案:", ...p.alternatives.map((a) => {
+      const q = a.evidence === undefined ? "" : p.evidence[a.evidence]?.quote;
+      return `  ${a.option}：${a.rejected_because}${q ? `（「${q}」）` : ""}`;
+    })]
+    : [];
+  const quotes = quoteLines(p);
+  const linesOut = [
+    `[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${stateMark}${p.confirmed ? "" : p.origin === "extract" ? " 未确认（自动沉淀）" : p.origin === "auto" ? " 未确认（收口提炼）" : " 未确认（agent 自记）"}${unresolvedMark(p)}${p.unreconciled ? " 关系未判定" : ""}: ${p.text}`,
+    confirmedLine(p),
+    writtenLine(p),
+    p.expired ? `到期未确认，已归档（撤销用 ab archive --reactivate ${short(p.id)}）` : "",
+    p.trigger ? `触发: ${p.trigger}` : "",
+    p.import_ref ? `导入自 Pensieve ${p.import_ref.id}: ${p.import_ref.path}${p.import_ref.also?.length ? `（另有 ${p.import_ref.also.length} 处相同副本）` : ""}` : "",
+    p.why ? `为什么: ${p.why}` : "",
+    ...altLines,
+    p.body ? `正文:\n${p.body}` : "",
+    p.value?.flags?.includes("body_dropped") ? "正文未入库（抽取时被校验拦下）" : "",
+    ...quotes,
+    ownershipLine(p, names),
+    p.basis ? `依据: ${BASIS_LABEL[p.basis] ?? p.basis}，引文 ${p.evidence.length} 处（${p.evidence.map((e) => `${e.role}@${e.anchor.slice(0, 12)}`).join("、")}）` : "",
+    p.extra_sources.length ? `另有 ${p.extra_sources.length} 处来源（${p.extra_sources.map((x) => `${x.host ?? "?"}:${(x.session_id ?? "?").slice(0, 8)} ${BASIS_LABEL[x.basis] ?? x.basis}`).join("、")}）` : "",
+    p.anchors.length ? `代码锚点（基准 ${p.anchor_head ? p.anchor_head.slice(0, 10) : "未记"}）: ${p.anchors.join("；")}` : "",
+    p.code_evidence ? `代码证据（HEAD ${p.code_evidence.head.slice(0, 10)}）: ${p.code_evidence.refs.map(codeRef).join("；")}` : "",
+    p.stale ? `与代码不符（HEAD ${p.stale.head.slice(0, 10)}）: ${p.stale.refs.map(codeRef).join("；")}` : "",
+    p.superseded_draft ? `[已被草稿 ${short(p.superseded_draft)} 替代] 不再召回或计入待确认。归档新草稿用 ab archive ${short(p.superseded_draft)}，保留其中一条用 ab confirm <id>。` : "",
+    // 并入、替代的对方在下面"关联"里列；冲突和待确认纠正在这里带操作提示。
+    p.merged_into ? `已判定为重复并归档（撤销用 ab archive --reactivate ${short(p.id)}）` : "",
+    ...p.conflicts.map((id) => {
+      const c = store.project().props.get(id)!;
+      return `与 [${short(id)}] 冲突（关系判定）: ${c.text}（两条不能同时成立；作废哪条就 ab archive 哪条）`;
+    }),
+    ...p.pending_corrections.map((id) => {
+      const c = store.project().props.get(id)!;
+      // 模型建议替代已确认条目：确认建议方改不了本条，要采纳就归档本条
+      if (c.supersedes_by_relate && p.confirmed) return `模型建议替代本条 [${short(id)}]: ${c.text}（采纳用 ab archive ${short(p.id)}，不采纳用 ab relate ${short(id)} ${short(p.id)} --coexist）`;
+      return `待确认的纠正 [${short(id)}]: ${c.text}（认可用 ab confirm ${short(id)}，否决用 ab archive ${short(id)}）`;
+    }),
+    ...store.project().relations.flatMap((r) => {
+      if (r.outcome !== "duplicate" || !r.ids.includes(p.id)) return [];
+      const other = store.project().props.get(r.ids[0] === p.id ? r.ids[1] : r.ids[0])!;
+      if (other.state !== "active" || p.state !== "active" || !(p.confirmed || other.confirmed)) return [];
+      return [`疑似重复 [${short(other.id)}]（关系判定）: ${other.text}（确属重复就 ab archive ${short(p.id)} 或 ab archive ${short(other.id)}（归档多余的那条）；不是重复用 ab relate ${short(p.id)} ${short(other.id)} --coexist）`];
+    }),
+    themeLine(store, p),
+    `来源: ${p.source.summary}（${p.source.host ?? "命令行"}）${p.source.transcript ? "" : "（没有可展开的对话记录）"}${p.source.relayed_by ? `（经 ${p.source.relayed_by.host} 主会话转记）` : ""}  记录于 ${p.ts.slice(0, 10)}`,
+  ].filter(Boolean);
+  if (p.model_outputs.length) {
+    const rememberLabel = p.origin === "auto" ? "收口提炼" : "抽取";
+    const labels = { remember: rememberLabel, evidence: "追加证据", relate: "关系判定", verify: "代码核验" };
+    linesOut.push("模型产出记录:", ...p.model_outputs.map((o) =>
+      `  [${short(o.event_id)}] ${labels[o.kind]}: ${o.model ?? "未记录"}，提示词版本 ${o.prompt_version ?? "未记录"}`));
+  }
+  // 双向关联（§11.6 (ii)）：每个一行，带对方状态和正文第一行；上面已列出的冲突和待确认纠正不重复。
+  const proj = store.project();
+  const all = proj.props;
+  const rel = (linkIndex(all, proj.relations).get(p.id) ?? []).filter((l) => !p.pending_corrections.includes(l.id) && !(l.type === "conflicts" && p.conflicts.includes(l.id)));
+  if (rel.length) {
+    linesOut.push("关联:", ...rel.map((l) => {
+      const n = all.get(l.id)!;
+      return `  ${LINK_LABEL[l.type]} [${short(n.id)}]${linkState(n)} ${SCOPE_LABEL(n, names)} ${KIND_LABEL[n.kind]}${marks(n)}: ${firstLine(n.text, SEARCH_BRIEF_CHARS)}`;
+    }));
+  }
+  const shown = new Set<string | undefined>([p.supersedes, p.superseded_by, ...p.conflicts, ...p.pending_corrections, ...rel.map((l) => l.id)]);
+  const near = store.neighbors(p.id);
+  if (near === null) linesOut.push("相关: 近邻不可用，这条还没有向量");
+  else {
+    const rows = near.filter((n) => !shown.has(n.prop.id)).slice(0, GET_MAX_NEIGHBORS).map(({ prop: n, similarity }) =>
+      `  [${short(n.id)}] ${SCOPE_LABEL(n, names)} ${KIND_LABEL[n.kind]}${marks(n)}: ${n.text.split("\n")[0]}（${similarity.toFixed(2)}）`);
+    if (rows.length) linesOut.push("相关（向量近邻）:", ...rows);
+  }
+  if (expand) {
+    const disc = expandSource(p.source);
+    if (disc || !p.import_ref) {
+      // §8.11.4：原对话不在了，先列库里存的原话，再说原对话不可用
+      if (!disc && quotes.length) linesOut.push("", `--- 原对话已不可用：transcript 不存在或定位点失效（${p.source.transcript ? "定位点失效" : "没有 transcript"}），下面是库里存的原话 ---`, ...quotes);
+      else linesOut.push("", "--- 当时的讨论 ---", disc ? disc : "来源不可用：transcript 不存在或定位点失效。");
+    } else {
+      // Pensieve 导入条没有 transcript：打开导入时记下的原 md 文件（§11.6 (iii)）
+      const r = expandImport(p.import_ref);
+      linesOut.push("", "--- Pensieve 原文件 ---");
+      if (r.ok) linesOut.push(`${displayPath(r.path, homedir())}${r.changed ? "（导入后改过：内容哈希与导入时不同，下面是现在的内容）" : ""}`, r.text, ...(r.truncated ? ["（已截断，完整内容看原文件）"] : []));
+      else linesOut.push(`原文件不可用：${r.reason}`);
     }
-    // 双向关联（§11.6 (ii)）：每个一行，带对方状态和正文第一行；上面已列出的冲突和待确认纠正不重复。
-    const proj = store.project();
-    const all = proj.props;
-    const rel = (linkIndex(all, proj.relations).get(p.id) ?? []).filter((l) => !p.pending_corrections.includes(l.id) && !(l.type === "conflicts" && p.conflicts.includes(l.id)));
-    if (rel.length) {
-      linesOut.push("关联:", ...rel.map((l) => {
-        const n = all.get(l.id)!;
-        return `  ${LINK_LABEL[l.type]} [${short(n.id)}]${linkState(n)} ${SCOPE_LABEL(n, names)} ${KIND_LABEL[n.kind]}${marks(n)}: ${firstLine(n.text, SEARCH_BRIEF_CHARS)}`;
-      }));
-    }
-    const shown = new Set<string | undefined>([p.supersedes, p.superseded_by, ...p.conflicts, ...p.pending_corrections, ...rel.map((l) => l.id)]);
-    const near = store.neighbors(p.id);
-    if (near === null) linesOut.push("相关: 近邻不可用，这条还没有向量");
-    else {
-      const rows = near.filter((n) => !shown.has(n.prop.id)).slice(0, GET_MAX_NEIGHBORS).map(({ prop: n, similarity }) =>
-        `  [${short(n.id)}] ${SCOPE_LABEL(n, names)} ${KIND_LABEL[n.kind]}${marks(n)}: ${n.text.split("\n")[0]}（${similarity.toFixed(2)}）`);
-      if (rows.length) linesOut.push("相关（向量近邻）:", ...rows);
-    }
-    if (expand) {
-      const disc = expandSource(p.source);
-      if (disc || !p.import_ref) {
-        // §8.11.4：原对话不在了，先列库里存的原话，再说原对话不可用
-        if (!disc && quotes.length) linesOut.push("", `--- 原对话已不可用：transcript 不存在或定位点失效（${p.source.transcript ? "定位点失效" : "没有 transcript"}），下面是库里存的原话 ---`, ...quotes);
-        else linesOut.push("", "--- 当时的讨论 ---", disc ? disc : "来源不可用：transcript 不存在或定位点失效。");
-      } else {
-        // Pensieve 导入条没有 transcript：打开导入时记下的原 md 文件（§11.6 (iii)）
-        const r = expandImport(p.import_ref);
-        linesOut.push("", "--- Pensieve 原文件 ---");
-        if (r.ok) linesOut.push(`${displayPath(r.path, homedir())}${r.changed ? "（导入后改过：内容哈希与导入时不同，下面是现在的内容）" : ""}`, r.text, ...(r.truncated ? ["（已截断，完整内容看原文件）"] : []));
-        else linesOut.push(`原文件不可用：${r.reason}`);
-      }
-    }
-    console.log(linesOut.join("\n"));
+  }
+  console.log(linesOut.join("\n"));
 }
 
 type GetTarget = { kind: "theme"; theme: Theme } | { kind: "prop"; prop: Proposition };
@@ -1080,6 +1080,8 @@ function cmdGet(argv: string[]): void {
   if (!positionals.length || !positionals[0]) die("用法: ab get <id 前缀>… [--expand]");
   const store = open();
   let failed = false;
+  let blocks = 0;
+  const separate = (): void => { if (blocks++) console.log(""); };
   const logged: string[] = [];
   const seen = new Set<string>();
   try {
@@ -1087,13 +1089,16 @@ function cmdGet(argv: string[]): void {
     for (const prefix of positionals) {
       const target = resolveGetTarget(proj, prefix);
       if (typeof target === "string") {
+        // 写在正文里：agent 常丢掉 stderr，说明写在那里等于没说
         failed = true;
-        console.error(target);
+        separate();
+        console.log(target);
         continue;
       }
       const id = target.kind === "theme" ? target.theme.id : target.prop.id;
       if (seen.has(id)) continue;
       seen.add(id);
+      separate();
       if (target.kind === "theme") showTheme(store, target.theme);
       else {
         showProp(store, target.prop, values.expand === true);
@@ -2703,7 +2708,7 @@ const USAGE = `用法:
                                     在已登记项目目录里还会多出一段「其他项目里相近的」（相似度 ≥0.65 的前 3 条）
   ab search --scene <design,code,test,review> [--kind <种类>]
                                     不带 --kind：只列当前范围内用户确认的规则原句（全局在前、当前项目其次、其他项目最后），
-                                    按需规则只进按需触发器行；其余种类报条数，用 --kind 或关键词查；不再列主题
+                                    按需规则全部进触发器行（编号 + 开头几个字）；其余种类报条数，用 --kind 或关键词查；不再列主题
                                     带 --kind：列出该场景该种类的全部条目（含未确认；不和关键词、--archived 同用）
   ab get <id 前缀>… [--expand]      看一条或多条：为什么、否掉的方案、详情正文、全部原话（带角色和时间），
                                     再列双向关联（补充/合并/纠正/冲突，含已归档的）、所属主题、待确认的纠正、向量近邻；

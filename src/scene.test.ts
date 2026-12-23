@@ -282,6 +282,26 @@ test("场景段先放齐用户确认的规则，不受 8 条上限；坑按原 8
   }
 });
 
+test("用户标成按需的规则：没有触发词也进触发行，全列且排在前面，别的按需条目补到 6 条", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    const mine: string[] = [];
+    for (let i = 0; i < 8; i++) mine.push(s.remember(null, "s", false, { kind: "rule", text: `按需规范 ${i}：没有触发词`, confirmed: true, scenes: ["code"], on_demand: true, source: src }));
+    for (let i = 0; i < 9; i++) s.remember(null, "s", false, { kind: "pitfall", text: `按需坑 ${i}`, confirmed: true, scenes: ["code"], on_demand: true, trigger: `当碰到情形 ${i} 时`, source: src });
+    s.remember(null, "s", false, { kind: "rule", text: "常驻规则", confirmed: true, scenes: ["code"], source: src });
+    const line = (rows: string): string => rows.split("\n").find((l) => l.startsWith("按需触发器")) ?? "";
+    const all = line(brief(s, alpha, undefined, false, [], ["code"]));
+    for (const id of mine) assert.ok(all.includes(`[${id.slice(0, 8)}] 按需规范`), "用户标按需的规则一条不少");
+    assert.doesNotMatch(all, /碰到情形/, "用户的已超过 6 条，别的不再补");
+    for (const id of mine.slice(2)) s.lifecycle("archive", id, null, {});
+    const some = line(brief(s, alpha, undefined, false, [], ["code"]));
+    assert.equal((some.match(/\[[0-9a-f]{8}\]/g) ?? []).length, 6);
+    assert.ok(some.indexOf(mine[0].slice(0, 8)) < some.indexOf("碰到情形"), "用户的排在前面");
+  } finally {
+    s.close();
+  }
+});
+
 test("只有用户确认的规则不受上限；代码核验转正的规则和坑一样按 8 条补位", () => {
   const s = new Store(":memory:", ":memory:");
   try {

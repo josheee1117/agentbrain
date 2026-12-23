@@ -116,7 +116,7 @@ test("端到端：邮箱 5 条 ab relate --backfill → ab themes --backfill →
   assert.equal(rev.code, 0, rev.err);
   const gone = await ab(["get", mail.id]);
   assert.notEqual(gone.code, 0);
-  assert.match(gone.err, /找不到主题/);
+  assert.match(gone.out, /找不到主题/);
   assert.doesNotMatch((await ab(["get", ids.get("8c")!.slice(0, 8)])).out, /所属主题/, "撤销后条目不再有所属主题");
   assert.equal(peek((s) => s.project().themes.size), 0, "成员集合恢复为空");
 });

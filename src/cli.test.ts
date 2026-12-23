@@ -318,7 +318,7 @@ test("search、get、archive 基本流程", () => {
 
   const missing = ab(["get", "deadbeef"], alpha);
   assert.notEqual(missing.code, 0);
-  assert.match(missing.err, /找不到记忆/);
+  assert.match(missing.out, /找不到记忆/);
 
   const a = ab(["archive", id], alpha);
   assert.match(a.out, /已归档/);
@@ -356,7 +356,8 @@ test("ab get 一次多个编号：条目与主题混用、重复只出一次、�
   assert.equal((r.out.match(/^\[th000001\] 主题/gm) ?? []).length, 1);
   assert.match(r.out, new RegExp(`^\\[${idB}\\]`, "m"));
   assert.equal((r.out.match(/fixture 用户原话/g) ?? []).length, 2, "--expand 对每条都生效");
-  assert.match(r.err, /找不到记忆: ffffffff/);
+  assert.match(r.out, /找不到记忆: ffffffff/, "说明写在正文里，丢掉 stderr 也看得见");
+  assert.ok(r.out.indexOf("找不到记忆: ffffffff") < r.out.indexOf(`[${idB}]`), "说明在它自己的位置上");
   const db = new DatabaseSync(join(own, "store.db"));
   const logged = db.prepare("SELECT prop_id FROM inject_log WHERE path='get'").all() as { prop_id: string }[];
   db.close();
@@ -365,7 +366,7 @@ test("ab get 一次多个编号：条目与主题混用、重复只出一次、�
 
   const oneBad = ab(["get", "ffffffff"], alpha, own);
   assert.equal(oneBad.code, 1);
-  assert.match(oneBad.err, /找不到记忆: ffffffff/);
+  assert.match(oneBad.out, /找不到记忆: ffffffff/);
 });
 
 test("correct 未确认时旧条目仍在 brief，确认后旧条目消失且 search --archived 标已被替代", () => {
