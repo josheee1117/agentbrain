@@ -737,6 +737,36 @@ for (const args of [["work", "--sweep"], ["lifecycle", "--json"]]) test(args.joi
   t.diagnostic(r.stdout.trim());
 });
 
+test("自动转正（实盘采纳）：至少 1 个会话引用且引用或打开会话 ≥2；只打开不转正", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    const pid = s.ensureProject("alpha");
+    const make = (text: string) => s.remember(pid, null, false, { kind: "rule", text, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source: SRC });
+    const opened = make("只被两个会话打开过");
+    const mixed = make("一个会话引用另一个会话打开");
+    const same = make("同一个会话里引用又打开");
+    const ins = s.workDb.prepare("INSERT INTO inject_log(ts,host,session_id,prop_id,path,cited,failed) VALUES(?,?,?,?,?,?,0)");
+    const now = new Date();
+    const ts = now.toISOString();
+    ins.run(ts, "pi", "open-1", opened, "get", 0);
+    ins.run(ts, "claude", "open-2", opened, "get", 0);
+    ins.run(ts, "pi", "cite-1", mixed, "search", 1);
+    ins.run(ts, "claude", "open-2", mixed, "get", 0);
+    ins.run(ts, "pi", "same-1", same, "get", 0);
+    ins.run(ts, "pi", "same-1", same, "search", 1);
+    const rep = runLifecyclePass(s, { now });
+    assert.deepEqual(rep.promotedAdoption.map((x) => x.id), [mixed]);
+    assert.match(rep.promotedAdoption[0].detail, /1 个会话引用/);
+    assert.match(rep.promotedAdoption[0].detail, /2 个会话/);
+    const props = s.project().props;
+    assert.equal(props.get(opened)!.confirmed, false, "只打开不自动转正");
+    assert.equal(props.get(mixed)!.confirmed_by, "adoption");
+    assert.equal(props.get(same)!.confirmed, false, "同一个会话引用又打开只算 1 个会话");
+  } finally {
+    s.close();
+  }
+});
+
 test("注入档位改名（§10.3）：lifecycle 输出用红线 / 常驻 / 按需 / 草稿，不再出现 L0–L3 档位叫法", () => {
   const s = new Store(":memory:", ":memory:");
   try {

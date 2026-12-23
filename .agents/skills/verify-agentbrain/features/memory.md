@@ -8,7 +8,7 @@
 - 详情与关联查看 (`ab get <id 前缀>… [--expand]`)，一次可给多个编号，条目与主题编号（`th…`）可混用，重复的只出一次；找不到或前缀不唯一的编号在它的位置写一行说明，其余照常输出，最后退出码 1；`inject_log` 只记打印出来的条目，主题不记。展示双向关联、待确认纠正、向量近邻与原始讨论出处；模型产出的条目另有一段「模型产出记录」（§8.10）
 - 冲突按对双向列出，不混入待确认纠正。判定与归档恢复验收见 [conflicts.md](conflicts.md)。
 - 生命周期操作包括 `ab confirm`、`ab archive [--reactivate]` 和 `ab guidance`。`ab tag --redline` 只接受用户确认的条目，最多 15 条有效红线。自动转正条目可用 `ab confirm` 更新为用户确认，再标红线。
-- `ab lifecycle [--dry-run] [--json]` 应用或预览自动转正、按需降级和草稿归档。已确认机器条目的零采纳降级要求打开 `cite`。
+- `ab lifecycle [--dry-run] [--json]` 应用或预览自动转正、按需降级和草稿归档。实盘采纳要求至少 1 个会话引用且引用或打开过的会话 ≥2。已确认机器条目的零采纳降级要求打开 `cite`。
 
 ## How to get to it (user POV)
 - 用户明确要求记录某条结论时执行 `ab remember --confirmed ...`

@@ -2,7 +2,7 @@
  * 四档注入档位之间的自动流转（红线 / 常驻 / 按需 / 草稿，§10.3；档位名 2026-12-01 从 L0–L3 改过来）：
  * - 只发标准 L1 事件（confirm / tag / archive），不新增事件种类，全部动作可逆；
  * - 红线（redline=true，上限 15 条）：永久豁免使用率衰减降级与超期归档；
- * - 草稿 → 常驻/按需 自动转正：无争议未确认条目满足跨会话印证（≥2 独立会话）或实盘采纳（≥2 会话引用/查看）自动 confirm；
+ * - 草稿 → 常驻/按需 自动转正：无争议未确认条目满足跨会话印证（≥2 独立会话）或实盘采纳（≥1 个会话引用，且引用或打开过的会话 ≥2）自动 confirm；
  * - 单会话代码核验（confirmed_by="code" 且 0 采纳、<2 会话）：落入按需档（on_demand=true），不挤占被动 brief；
  * - 常驻 → 按需 衰减降级：cite 开启时，按零采纳窗口将机器确认的条目标为按需。
  * - 草稿超期归档：未确认抽取草稿满 14 天，从未交付或采纳，且没有独立印证或代码证据。
@@ -18,6 +18,7 @@ import { modelDuplicatesOfConfirmed } from "./visibility.ts";
 export const REDLINE_MAX = 15;
 export const PROMOTE_MIN_SESSIONS = 2;
 export const PROMOTE_MIN_ADOPTIONS = 2;
+export const PROMOTE_MIN_CITED_SESSIONS = 1;
 export const DEMOTE_WINDOW_DAYS = 30;
 export const DEMOTE_MIN_BRIEF_INJECTIONS = 25;
 export const DEMOTE_IDLE_DAYS = 60;
@@ -46,6 +47,7 @@ export interface LifecycleReport {
 
 interface PropTelemetry {
   adoptedSessions: number;
+  citedSessions: number;
   adoptedEver: boolean;
   briefInj30d: number;
   adopted30d: number;
@@ -97,6 +99,8 @@ function loadPropTelemetry(store: Store, now: Date): Map<string, PropTelemetry> 
       `SELECT prop_id,
               COUNT(DISTINCT CASE WHEN (cited=1 OR path='get') AND host IS NOT NULL AND host != ''
                 AND session_id IS NOT NULL AND session_id != '' THEN host || ':' || session_id END) AS adopted_sessions,
+              COUNT(DISTINCT CASE WHEN cited=1 AND host IS NOT NULL AND host != ''
+                AND session_id IS NOT NULL AND session_id != '' THEN host || ':' || session_id END) AS cited_sessions,
               MAX(cited=1 OR path='get') AS adopted_ever,
               SUM(CASE WHEN path='brief' AND ts >= ? THEN 1 ELSE 0 END) AS brief_30d,
               SUM(CASE WHEN (cited=1 OR path='get') AND ts >= ? THEN 1 ELSE 0 END) AS adopted_30d,
@@ -108,6 +112,7 @@ function loadPropTelemetry(store: Store, now: Date): Map<string, PropTelemetry> 
     .all(since30, since30, since60, since60) as {
     prop_id: string;
     adopted_sessions: number;
+    cited_sessions: number;
     adopted_ever: number;
     brief_30d: number;
     adopted_30d: number;
@@ -118,6 +123,7 @@ function loadPropTelemetry(store: Store, now: Date): Map<string, PropTelemetry> 
   for (const r of rows) {
     out.set(r.prop_id, {
       adoptedSessions: Number(r.adopted_sessions ?? 0),
+      citedSessions: Number(r.cited_sessions ?? 0),
       adoptedEver: r.adopted_ever === 1,
       briefInj30d: Number(r.brief_30d ?? 0),
       adopted30d: Number(r.adopted_30d ?? 0),
@@ -196,7 +202,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
         });
         continue;
       }
-      if (cleanUnconfirmed && tel && tel.adoptedSessions >= PROMOTE_MIN_ADOPTIONS) {
+      if (cleanUnconfirmed && tel && tel.adoptedSessions >= PROMOTE_MIN_ADOPTIONS && tel.citedSessions >= PROMOTE_MIN_CITED_SESSIONS) {
         const body: ConfirmBody = { by: "adoption" };
         appends.push({ kind: "confirm", project_id: p.project_id, session_id: null, target_id: p.id, body });
         report.promotedAdoption.push({
@@ -205,7 +211,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
           kind: p.kind,
           scope: scopeOf(p),
           text: oneLine(p.text),
-          detail: `${tel.adoptedSessions} 个会话实际引用或查看`,
+          detail: `${tel.citedSessions} 个会话引用，${tel.adoptedSessions} 个会话引用或查看`,
         });
         continue;
       }
