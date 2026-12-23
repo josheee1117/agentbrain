@@ -961,6 +961,7 @@ export function fold(rows: EventRow[]): Projection {
     }
     if (r.kind === "remember") {
       const b = JSON.parse(r.body) as RememberBody;
+      const relationSupersedes = !b.supersedes && b.relation?.type === "supersedes" && b.relation.target ? b.relation.target : undefined;
       props.set(r.id, {
         id: r.id,
         seq: r.seq,
@@ -974,8 +975,8 @@ export function fold(rows: EventRow[]): Projection {
         for_workers: b.for_workers === true,
         confirmed: b.confirmed !== false,
         state: "active",
-        supersedes: b.supersedes,
-        supersedes_by_relate: false,
+        supersedes: b.supersedes ?? relationSupersedes,
+        supersedes_by_relate: relationSupersedes !== undefined,
         pending_corrections: [],
         disputed_by_duplicate: false,
         superseded_draft: null,
@@ -1165,7 +1166,7 @@ export function fold(rows: EventRow[]): Projection {
     if (!p.supersedes) continue;
     const last = pairs.get(pairKey(p.id, p.supersedes));
     const keep = p.supersedes_by_relate
-      ? last?.source === "relate" && last.outcome === "supersedes" && last.from === p.id
+      ? (last?.source === "relate" || last?.source === "extract") && last.outcome === "supersedes" && last.from === p.id
       : !(last?.source === "user" && (last.outcome === "unrelated" || last.outcome === "refines"));
     if (keep) continue;
     p.supersedes = undefined;
@@ -1250,6 +1251,8 @@ export function fold(rows: EventRow[]): Projection {
     if (p.state !== "active" || p.confirmed || !p.supersedes || p.supersedes_by_relate) continue;
     const target = props.get(p.supersedes);
     if (target?.state !== "active" || target.confirmed || target.origin !== "extract" || target.project_id !== p.project_id) continue;
+    const last = pairs.get(pairKey(p.id, target.id));
+    if (last && last.outcome !== "supersedes") continue;
     markUpdated(target.id, p.id);
   }
   const conflict_pairs: ConflictPair[] = [];

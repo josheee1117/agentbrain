@@ -205,7 +205,7 @@ test("pm 仓库 brief --scene 只给全局场景规则并提示各项目条数�
   assert.match(b.out, /^<agentbrain scope="pm" scene="design">/);
   for (const text of ["各项目概况", "全局核对发布公告"]) assert.ok(b.out.includes(text), b.out);
   assert.doesNotMatch(b.out, /pm 设计阶段检查门槛|队列异常/);
-  assert.match(b.out, /各项目自己的规则没列：pm 1 条；用 ab brief <项目> --scene design 看/);
+  assert.match(b.out, /各项目自己的规则没列：pm 2 条；用 ab brief <项目> --scene design 看/);
   const named = ab(["brief", "pm", "--scene", "design"], pm, own);
   assert.equal(named.code, 0, named.err);
   assert.match(named.out, /^<agentbrain project="pm" scene="design">/);
@@ -2623,6 +2623,9 @@ test("ab search --scene 在 pm 目录只给全局规则并提示其他项目条�
   rule(betaId, "beta 场景规则");
   rule(pmId, "pm 场景规则");
   s.remember(betaId, null, false, { kind: "rule", text: "beta review 规则", confirmed: true, scenes: ["review"], source: src });
+  s.remember(alphaId, null, false, { kind: "rule", text: "alpha 按需 review 规则", confirmed: true, scenes: ["review"], on_demand: true, trigger: "当按需提示测试时", source: src });
+  s.remember(alphaId, null, false, { kind: "pitfall", text: "alpha review 坑一", confirmed: true, scenes: ["review"], source: src });
+  s.remember(alphaId, null, false, { kind: "pitfall", text: "alpha review 坑二", confirmed: true, scenes: ["review"], source: src });
   s.close();
   const run = (cwd: string, args: string[]) => spawnSync(process.execPath, [CLI, ...args], {
     cwd, encoding: "utf8", env: { ...process.env, AB_HOME: own, AGENTBRAIN_HOME: own, AB_REGISTRY: reg, HOME: fake, PI_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "" },
@@ -2634,6 +2637,9 @@ test("ab search --scene 在 pm 目录只给全局规则并提示其他项目条�
   assert.doesNotMatch(pmOut.stdout, /alpha 场景规则|beta 场景规则|pm 场景规则/);
   const lines = pmOut.stdout.trimEnd().split("\n");
   assert.match(lines[lines.length - 1], /^各项目自己的规则没列：alpha 1 条、beta 1 条、pm 1 条；加 --project <项目> 看$/, pmOut.stdout);
+  const pmReview = run(pmDir, ["search", "--scene", "review"]);
+  assert.equal(pmReview.status, 0, pmReview.stderr);
+  assert.match(pmReview.stdout.trimEnd().split("\n").at(-1)!, /^各项目自己的规则没列：alpha 1 条、beta 1 条；加 --project <项目> 看$/);
 
   const named = run(pmDir, ["search", "--scene", "code", "--project", "alpha"]);
   assert.equal(named.status, 0, named.stderr);
@@ -2656,7 +2662,7 @@ test("ab search --scene 在 pm 目录只给全局规则并提示其他项目条�
     assert.equal(briefOut.status, 0, briefOut.stderr);
     const hintLine = briefOut.stdout.trimEnd().split("\n").find((l) => l.startsWith("各项目自己的规则没列："));
     assert.ok(hintLine, briefOut.stdout);
-    assert.match(hintLine, new RegExp(`^各项目自己的规则没列：beta 1 条；用 ab brief <项目> ${workerFlag}--scene review 看$`), briefOut.stdout);
+    assert.match(hintLine, new RegExp(`^各项目自己的规则没列：alpha 1 条、beta 1 条；用 ab brief <项目> ${workerFlag}--scene review 看$`), briefOut.stdout);
     const [, commandText] = hintLine.split("；用 ");
     const tokens = commandText.replace(/ 看$/, "").split(" ").map((t) => (t === "<项目>" ? "beta" : t));
     assert.equal(tokens[0], "ab");

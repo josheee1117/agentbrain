@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS inject_log(
   cited INTEGER NOT NULL DEFAULT 0, cited_at TEXT, cited_title TEXT, title_mismatch INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS inject_log_session ON inject_log(host, session_id);
 CREATE INDEX IF NOT EXISTS inject_log_prop ON inject_log(prop_id);
+CREATE INDEX IF NOT EXISTS inject_log_used ON inject_log(prop_id, cited, path, ts, cited_at) WHERE failed=0 AND (path='get' OR cited=1);
 CREATE TABLE IF NOT EXISTS recall_runs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, host TEXT, session_id TEXT, project_id TEXT,
   outcome TEXT NOT NULL, n_hits INTEGER NOT NULL, ms INTEGER NOT NULL, cite INTEGER NOT NULL DEFAULT 0,
@@ -182,7 +183,7 @@ export interface PendingAppend {
 }
 
 /** 索引文本的口径改了（正文不再被向量上限截断），旧索引整表重建。 */
-const INDEX_VERSION = "3";
+const INDEX_VERSION = "4";
 
 const FTS_SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -271,6 +272,7 @@ export class Store {
   private fts: DatabaseSync;
   private cache: Projection | null = null;
   private cacheSeq = -1;
+  private usedCache: { key: string; map: Map<string, { last_used: string; uses: number }> } | null = null;
   private who: Who;
   /** 打开时库文件里的版本号；补完列之后等于 SCHEMA_VERSION，比它大说明库是更新的代码写的。 */
   private version: number;
@@ -359,6 +361,28 @@ export class Store {
   remember(projectId: string | null, sessionId: string | null, ephemeral: boolean, body: RememberBody): string {
     checkRememberBody(body); // 种类、长度、密钥在入口一次查完（§8.11.2），内部不再重复判断
     return this.append("remember", projectId, sessionId, ephemeral, null, body);
+  }
+
+  /** ab correct：同一条 remember 和它继承的全部 member 事件放在一个事务里，失败整体回滚。 */
+  rememberWithMembers(projectId: string | null, sessionId: string | null, ephemeral: boolean, body: RememberBody, members: (id: string) => PendingAppend[]): string {
+    checkRememberBody(body);
+    this.assertWritable();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.assertSessionOpen(sessionId);
+      const id = randomUUID();
+      this.insertEvent(id, "remember", projectId, sessionId, ephemeral, null, JSON.stringify(body));
+      for (const a of members(id)) {
+        if (a.kind !== "member") throw new Error(`rememberWithMembers 只接受 member 事件，收到 ${a.kind}`);
+        this.assertSessionOpen(a.session_id);
+        this.insertEvent(randomUUID(), a.kind, a.project_id, a.session_id, false, a.target_id, JSON.stringify(a.body));
+      }
+      this.db.exec("COMMIT");
+      return id;
+    } catch (e) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw e;
+    }
   }
 
   /** detail 事件：给已有条目补上原来没有的正文和否掉的方案（§8.11.2）。不换 id、不改确认状态和关联。 */
@@ -501,6 +525,8 @@ export class Store {
    * 只在 search / brief / recall / prefs / summary 里列出来过不算；prop_usage 不再参与到期复审和过期归档。
    */
   used(): Map<string, { last_used: string; uses: number }> {
+    const key = `${(this.db.prepare("SELECT COALESCE(MAX(id),0) AS m FROM inject_log").get() as { m: number }).m}:${(this.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n}`;
+    if (this.usedCache?.key === key) return this.usedCache.map;
     const rows = this.db
       .prepare(
         `SELECT prop_id,
@@ -510,7 +536,9 @@ export class Store {
          GROUP BY prop_id`,
       )
       .all() as { prop_id: string; last_used: string; uses: number }[];
-    return new Map(rows.map((r) => [r.prop_id, { last_used: r.last_used, uses: r.uses }]));
+    const map = new Map(rows.map((r) => [r.prop_id, { last_used: r.last_used, uses: r.uses }]));
+    this.usedCache = { key, map };
+    return map;
   }
 
   get workDb(): DatabaseSync {
@@ -626,6 +654,7 @@ export class Store {
       throw e;
     }
     this.cache = null;
+    this.usedCache = null;
     return this.finishPurge(done.scope, done.purgeId);
   }
 

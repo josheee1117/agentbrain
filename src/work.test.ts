@@ -21,6 +21,7 @@ import * as intake from "./intake.ts";
 import { sha256, validate } from "./extract.ts";
 import { statusLine, statusReport } from "./status.ts";
 import type { Proposition, RememberBody } from "./l2.ts";
+import { collectInbox } from "./inbox.ts";
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-work-")));
 let n = 0;
@@ -285,18 +286,19 @@ test("重复：给已有条目追加来源，不新建", async () => {
   assert.equal(all[0].id, old);
 });
 
-test("与已确认条目冲突：成为待确认的纠正，旧条目仍有效并标出冲突", async () => {
+test("与已确认条目冲突：只记冲突关系，旧条目仍有效并标出冲突", async () => {
   const e = env();
   const old = e.store.remember(e.pid, null, false, { kind: "rule", text: "hook 命令直接写 ab，靠 PATH 找", confirmed: true, source: { host: null, session_id: null, transcript: null, anchor: null, summary: "x" } });
   e.register("s1", e.transcript("s1", [user("u1", "以后 hook 命令都写 node 绝对路径，PATH 靠不住")]));
   const chat = fakeChat(() => json({ candidates: [{ ...RULE, relation: { type: "conflicts", target: "m1" } }] }));
   const r = await runWork(e.deps(chat), { sweep: false, dryRun: false });
-  assert.equal(r.receipt.corrections, 1);
+  assert.equal(r.receipt.proposals, 1);
   const target = e.store.project().props.get(old)!;
   assert.equal(target.state, "active");
-  assert.equal(target.pending_corrections.length, 1);
-  const corr = e.store.project().props.get(target.pending_corrections[0])!;
-  assert.equal(corr.supersedes, old);
+  assert.deepEqual(target.pending_corrections, []);
+  assert.equal(target.conflicts.length, 1);
+  const corr = e.store.project().props.get(target.conflicts[0])!;
+  assert.equal(corr.supersedes, undefined);
   assert.equal(corr.confirmed, false);
 });
 
@@ -343,17 +345,18 @@ test("同一窗口近重复：只留一条，优先 kind 与 basis 对得上的�
   assert.deepEqual(kept.evidence.map((x) => x.anchor).sort(), ["u1", "u2"]);
 });
 
-test("跨会话印证：两个不同会话里用户各自说过同一条规则 → 自动转正；同一句原话被复制到新会话不算", async () => {
+test("跨会话印证：两个不同会话里用户各自说过同一条决定 → 自动转正；同一句原话被复制到新会话不算", async () => {
   const e = env();
+  const DEC = { ...RULE, kind: "decision" as const };
   e.register("s1", e.transcript("s1", [user("u1", "以后 hook 命令都写 node 绝对路径")]));
-  await runWork(e.deps(fakeChat(() => json({ candidates: [RULE] }))), { sweep: false, dryRun: false });
+  await runWork(e.deps(fakeChat(() => json({ candidates: [DEC] }))), { sweep: false, dryRun: false });
   const [p] = props(e.store);
   // resume 出来的新会话带着同一句原话：不算独立
   e.register("s2", e.transcript("s2", [user("u1", "以后 hook 命令都写 node 绝对路径")]));
-  await runWork(e.deps(fakeChat(() => json({ candidates: [{ ...RULE, relation: { type: "duplicate", target: "m1" } }] }))), { sweep: false, dryRun: false });
+  await runWork(e.deps(fakeChat(() => json({ candidates: [{ ...DEC, relation: { type: "duplicate", target: "m1" } }] }))), { sweep: false, dryRun: false });
   assert.equal(e.store.project().props.get(p.id)!.confirmed, false);
   e.register("s3", e.transcript("s3", [user("v1", "记住：hook 里一律用 node 的绝对路径")]));
-  const r = await runWork(e.deps(fakeChat(() => json({ candidates: [{ ...RULE, evidence: [{ anchor: "#1", role: "user", quote: "hook 里一律用 node 的绝对路径" }], relation: { type: "duplicate", target: "m1" } }] }))), { sweep: false, dryRun: false });
+  const r = await runWork(e.deps(fakeChat(() => json({ candidates: [{ ...DEC, evidence: [{ anchor: "#1", role: "user", quote: "hook 里一律用 node 的绝对路径" }], relation: { type: "duplicate", target: "m1" } }] }))), { sweep: false, dryRun: false });
   assert.equal(r.receipt.corroborated, 1);
   const after = e.store.project().props.get(p.id)!;
   assert.equal(after.confirmed, true);
@@ -533,7 +536,8 @@ test("同窗口近重复但关系不同（纠正 vs 新提议）不合并", asyn
   ] }));
   const r = await runWork(e.deps(chat), { sweep: false, dryRun: false });
   assert.equal(r.receipt.merged, 0);
-  assert.equal(r.receipt.corrections, 1, "纠正信号保留");
+  assert.equal(r.receipt.corrections, 0);
+  assert.equal(r.receipt.proposals, 2, "关系不同，两条都当提议保留");
 });
 
 test("first_hook_at 只写一次：扫描行后来被 hook 碰到，不会把它的早期登记时间当成 hook 安装时间", () => {
@@ -745,7 +749,7 @@ test("debugDir：每个窗口写一份脱敏后的轮次与模型原始回复；
 
 const src0 = (sid: string | null) => ({ host: "claude" as const, session_id: sid, transcript: null, anchor: "u1", summary: "x" });
 const auto = (e: Env, sid: string, text: string, quote: string, extra: Partial<RememberBody> = {}) =>
-  e.store.remember(e.pid, sid, false, { kind: "rule", text, confirmed: false, origin: "extract", basis: "user_directive", evidence: [{ anchor: "u1", role: "user", quote_sha256: sha256(quote) }], source: src0(sid), ...extra });
+  e.store.remember(e.pid, sid, false, { kind: "decision", text, confirmed: false, origin: "extract", basis: "user_directive", evidence: [{ anchor: "u1", role: "user", quote_sha256: sha256(quote) }], source: src0(sid), ...extra });
 const relateReply = (results: object[]): Reply => () => json({ results });
 
 test("admit：关系未判定的目标收到另一会话的重复用户引文，不生成 confirm", async () => {
@@ -792,7 +796,7 @@ test("关系判定：重复 → 来源并入旧条目、本条归档（可撤销
   const chat = fakeChat(() => json({ candidates: [] }), relateReply([{ id: "q1", relation: "duplicate", target: "m1", reason: "同一件事" }]));
   const r = await runWork(e.deps(chat), { sweep: false, dryRun: false });
   assert.equal(chat.relateCalls.length, 2, "一次批量判定 + duplicate 写前的一次单对复核");
-  assert.match(chat.relateCalls[0][1].content!, /N: \[rule，未确认\] hook 命令写 node 绝对路径，别依赖/);
+  assert.match(chat.relateCalls[0][1].content!, /N: \[decision，未确认\] hook 命令写 node 绝对路径，别依赖/);
   assert.deepEqual([r.relate.duplicate, r.relate.corroborated, r.recheck.asked, r.recheck.kept], [1, 1, 1, 1]);
   const pa = e.store.project().props.get(a)!;
   const pb = e.store.project().props.get(b)!;
@@ -2203,6 +2207,62 @@ test("§12.6.6 拆到不能再拆仍失败才是终态；这种失败记录过�
     assert.equal(db.prepare("SELECT count(*) AS n FROM capture_windows").get()!.n, 0, "会话坐标 90 天过期后一起清");
   } finally {
     await srv.close();
+  }
+});
+
+test("fix review 1：规则跨会话印证只追加证据不自动转正，够条件进 inbox --kind rule", async () => {
+  const e = env();
+  e.register("s1", e.transcript("s1", [user("u1", "以后 hook 命令都写 node 绝对路径")]));
+  await runWork(e.deps(fakeChat(() => json({ candidates: [RULE] }))), { sweep: false, dryRun: false });
+  const [p] = props(e.store);
+  e.register("s2", e.transcript("s2", [user("u1", "记住：hook 里一律用 node 的绝对路径")]));
+  const quote = "hook 里一律用 node 的绝对路径";
+  const r = await runWork(e.deps(fakeChat(() => json({ candidates: [{ ...RULE, evidence: [{ anchor: "#1", role: "user", quote }], relation: { type: "duplicate", target: "m1" } }] }))), { sweep: false, dryRun: false });
+  assert.equal(r.receipt.attached, 1);
+  assert.equal(r.receipt.corroborated, 0);
+  const after = e.store.project().props.get(p.id)!;
+  assert.equal(after.confirmed, false);
+  assert.equal(e.store.workDb.prepare("SELECT count(*) AS n FROM events WHERE kind='confirm' AND target_id=?").get(p.id)!.n, 0);
+  assert.equal(after.extra_sources.length, 1);
+  const inbox = collectInbox(e.store, { all: true, kind: "rule", now: new Date() });
+  assert.ok(inbox.items.some((it) => it.id === p.id), "够条件的规则进 ab inbox --kind rule");
+});
+
+test("fix review 2：抽取 relation 不写 body.supersedes，确认新条目不改旧条目状态", async () => {
+  for (const type of ["supersedes", "conflicts"] as const) {
+    const e = env();
+    const old = e.store.remember(e.pid, null, false, { kind: "rule", text: RULE.text, confirmed: type === "supersedes", origin: "extract", source: src0(null) });
+    e.register("s1", e.transcript("s1", [user("u1", "以后 hook 命令都写 node 绝对路径")]));
+    const chat = fakeChat(() => json({ candidates: [{ ...RULE, relation: { type, target: "m1" } }] }));
+    await runWork(e.deps(chat), { sweep: false, dryRun: false });
+    const newer = props(e.store).find((p) => p.id !== old)!;
+    assert.ok(newer);
+    const body = JSON.parse((e.store.workDb.prepare("SELECT body FROM events WHERE id=?").get(newer.id) as { body: string }).body);
+    assert.equal("supersedes" in body, false, `${type}: 抽取不再写 body.supersedes`);
+    assert.equal(body.relation.type, type);
+    if (type === "supersedes") // 旧条目用户确认过：照旧进待确认，确认建议方不改旧条目状态
+      assert.deepEqual([newer.supersedes_by_relate, e.store.project().props.get(old)!.pending_corrections, e.store.project().props.get(old)!.state], [true, [newer.id], "active"]);
+    else
+      assert.deepEqual(e.store.project().props.get(old)!.conflicts, [newer.id]);
+    e.store.lifecycle("confirm", newer.id, null, {});
+    assert.equal(e.store.project().props.get(old)!.state, "active", `${type}: 确认新条目不改旧条目状态`);
+  }
+});
+
+test("fix review 4：一对有最新非替代判定时不再从旧字段回填有更新标记", () => {
+  for (const outcome of ["refines", "conflicts"] as const) {
+    const s = new Store(":memory:", ":memory:");
+    try {
+      const pid = s.ensureProject("alpha");
+      const old = s.remember(pid, null, false, { kind: "pitfall", text: `旧条目-${outcome}`, confirmed: false, origin: "extract", source: src0(null) });
+      const newer = s.remember(pid, null, false, { kind: "pitfall", text: `新条目-${outcome}`, confirmed: false, origin: "extract", supersedes: old, source: src0(null) });
+      s.commit([{ kind: "relate", project_id: pid, session_id: null, target_id: newer, body: { outcome, target: old, reason: "最新判定", model: "fixture", input: "x" } }], () => {});
+      const p = s.project().props.get(old)!;
+      assert.equal(p.superseded_draft, null, `${outcome}: 不再从旧字段回填标记`);
+      if (outcome === "conflicts") assert.deepEqual(p.conflicts, [newer]);
+    } finally {
+      s.close();
+    }
   }
 });
 

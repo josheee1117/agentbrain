@@ -382,3 +382,31 @@ test("Agent 视角：已登记但库里没有项目行的项目也出全局内�
     else process.env.AB_REGISTRY = old;
   }
 });
+
+test("fix review 3/4：看板候选计数排除有更新条目，旧条目详情带更新指向", async () => {
+  const { mkdirSync, mkdtempSync, realpathSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-view-fix-review-")));
+  const repos = join(dir, "pm/repos");
+  const alpha = join(dir, "alpha");
+  for (const d of [repos, alpha]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(repos, "alpha.md"), `- 路径：\`${alpha}\`\n`);
+  const oldRegistry = process.env.AB_REGISTRY;
+  process.env.AB_REGISTRY = repos;
+  try {
+    const s = new Store(":memory:", ":memory:");
+    const pid = s.ensureProject("alpha");
+    const old = s.remember(pid, "s1", false, { kind: "rule", text: "旧规则", origin: "extract", confirmed: false, source: src });
+    const newer = s.remember(pid, "s1", false, { kind: "rule", text: "新规则", origin: "extract", confirmed: false, relation: { type: "supersedes", target: old }, source: src });
+    s.lifecycle("confirm", old, null, { by: "code" });
+    const v = buildViewData(s, new Date("2026-12-07T00:00:00Z"));
+    const oldEntry = v.entries.find((e) => e.id === old)!;
+    assert.ok(oldEntry.links.some((l) => l.type === "updated_by" && l.id === newer), JSON.stringify(oldEntry.links));
+    assert.equal(v.agent.recall.pool["alpha|main"], 0, "标了有更新的已确认条目不进候选计数");
+    s.close();
+  } finally {
+    if (oldRegistry === undefined) delete process.env.AB_REGISTRY;
+    else process.env.AB_REGISTRY = oldRegistry;
+  }
+});

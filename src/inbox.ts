@@ -110,6 +110,7 @@ function gatherInboxItems(
   now: Date,
   clock: Clock,
   includeDraftConflicts = false,
+  includeRules = true,
 ): { items: InboxItem[]; counts: InboxCounts } {
   const proj = store.project();
   const props = proj.props;
@@ -276,19 +277,20 @@ function gatherInboxItems(
   duplicateItems.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
 
   // 7. rule: 够原来两种自动转正条件、但规则不自动转正（设计 2026-12-23 第 7 条），按引用次数排
-  const citations = new Map(
-    (store.workDb.prepare("SELECT prop_id, COUNT(*) AS n FROM inject_log WHERE failed=0 AND cited=1 GROUP BY prop_id").all() as { prop_id: string; n: number }[])
-      .map((r) => [r.prop_id, Number(r.n)]),
-  );
-  const telemetry = loadPropTelemetry(store, now);
-  const ruleItems: InboxItem[] = [...props.values()]
-    .filter((p) => p.state === "active" && p.kind === "rule" && !p.confirmed && !seenSingle.has(p.id) && inScope(p.project_id))
-    .filter((p) => promotionPath(p, distinctSessionKeys(p).length, telemetry.get(p.id), modelDuplicates) !== null)
-    .sort((a, b) => (citations.get(b.id) ?? 0) - (citations.get(a.id) ?? 0) || a.seq - b.seq)
-    .map((p) => {
+  const ruleItems: InboxItem[] = [];
+  if (includeRules) {
+    const citations = new Map(
+      (store.workDb.prepare("SELECT prop_id, COUNT(*) AS n FROM inject_log WHERE failed=0 AND cited=1 GROUP BY prop_id").all() as { prop_id: string; n: number }[])
+        .map((r) => [r.prop_id, Number(r.n)]),
+    );
+    const telemetry = loadPropTelemetry(store, now);
+    for (const p of [...props.values()]
+      .filter((p) => p.state === "active" && p.kind === "rule" && !p.confirmed && !seenSingle.has(p.id) && inScope(p.project_id))
+      .filter((p) => promotionPath(p, distinctSessionKeys(p).length, telemetry.get(p.id), modelDuplicates) !== null)
+      .sort((a, b) => (citations.get(b.id) ?? 0) - (citations.get(a.id) ?? 0) || a.seq - b.seq)) {
       seenSingle.add(p.id);
-      return {
-        kind: "rule" as const,
+      ruleItems.push({
+        kind: "rule",
         id: p.id,
         shortId: short(p.id),
         scope: scopeName(p.project_id, names),
@@ -297,8 +299,9 @@ function gatherInboxItems(
         action: `ab confirm ${short(p.id)} | ab archive ${short(p.id)}`,
         citations: citations.get(p.id) ?? 0,
         ts: p.ts,
-      };
-    });
+      });
+    }
+  }
 
   const items = [...staleItems, ...correctionItems, ...synthItems, ...reviewItems, ...conflictItems, ...duplicateItems, ...ruleItems];
   const counts: InboxCounts = {
@@ -427,7 +430,6 @@ function formatBriefLine(it: InboxItem, textCap: number): string {
   if (it.kind === "correction") return `  [${it.shortId}] 纠正→${it.targetShortId}·${it.scope}: ${oneLine(it.text, textCap)} → ${it.action}`;
   if (it.kind === "synth") return `  [${it.shortId}] 收口·${it.scope}: ${oneLine(it.text, textCap)} → ab confirm ${it.shortId}`;
   if (it.kind === "review") return `  [${it.shortId}] 复审${it.overdueDays}天·${it.scope}: ${oneLine(it.text, textCap)} → ab confirm ${it.shortId}`;
-  if (it.kind === "rule") return `  [${it.shortId}] 规则转正·${it.scope}: ${oneLine(it.text, textCap)} → ab confirm ${it.shortId}`;
   const [id1, id2] = it.pairShortIds!;
   const half = Math.max(8, Math.floor(textCap / 2));
   return `  [${id1}↔${id2}] 冲突${it.conflictDays}天·${it.scope}: ${oneLine(it.text, half)} ∥ ${oneLine(it.otherText!, half)} → ab get ${id1}`;
@@ -445,7 +447,7 @@ export function briefInboxBlock(
 ): string | null {
   const scope: "all" | "project" | "global" = inPm ? "all" : projectName ? "project" : "global";
   const pid = scope === "project" && projectName ? store.listProjects().find((p) => p.name === projectName)?.id : undefined;
-  const { items } = gatherInboxItems(store, makeInScope(scope, pid), now, ownClock);
+  const { items } = gatherInboxItems(store, makeInScope(scope, pid), now, ownClock, false, false);
 
   const high: InboxItem[] = [];
   const seen = new Set<string>();

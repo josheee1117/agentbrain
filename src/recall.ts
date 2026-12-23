@@ -228,7 +228,7 @@ export function conditionalTriggerHint(
   const proj = store.project();
   const modelDuplicates = modelDuplicatesOfConfirmed(proj);
   const candidates = [...proj.props.values()].filter(
-    (p) => p.state === "active" && !exclude.has(p.id) && inScope(p) && (p.confirmed || recallable(p, worker, modelDuplicates)),
+    (p) => p.state === "active" && !p.superseded_draft && !exclude.has(p.id) && inScope(p) && (p.confirmed || recallable(p, worker, modelDuplicates)),
   );
   if (!candidates.length) return { block: "", ids: [] };
 

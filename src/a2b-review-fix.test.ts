@@ -142,7 +142,7 @@ test("重要 3：已确认项目条目判未确认全局条目为 duplicate，�
 test("重要 4：疑似重复的未确认条目，即时跨会话印证不转正；没有争议时照常转正", () => {
   const e = env();
   const x = e.put("甲", { confirmed: true });
-  const nn = e.store.remember(e.pid, null, false, { kind: "rule", text: `${TEXT} 新`, confirmed: false, origin: "extract", basis: "user_directive", evidence: [{ anchor: "a", role: "user", quote_sha256: "h1" }], source: { ...source, session_id: "s1" } });
+  const nn = e.store.remember(e.pid, null, false, { kind: "decision", text: `${TEXT} 新`, confirmed: false, origin: "extract", basis: "user_directive", evidence: [{ anchor: "a", role: "user", quote_sha256: "h1" }], source: { ...source, session_id: "s1" } });
   const extra = { source: { ...source, session_id: "s2" }, basis: "user_directive" as const, evidence: [{ anchor: "b", role: "user" as const, quote_sha256: "h2" }] };
   assert.ok(corroborationConfirm(e.store.project().props.get(nn)!, extra), "没争议时两个独立会话转正");
   e.relate(nn, x, "duplicate", { input: "i" });

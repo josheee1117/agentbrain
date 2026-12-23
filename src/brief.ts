@@ -405,7 +405,7 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
   }
 
   if (sceneOnlyGlobal) {
-    const rows = all.filter((p) => p.confirmed && (p.kind === "rule" || p.kind === "pitfall") && p.scenes.some((s) => scenes.includes(s)));
+    const rows = allActive.filter((p) => isUserRule(p) && p.scenes.some((s) => scenes.includes(s)));
     const workerFlag = worker ? "--worker " : "";
     sceneScopeHint = unlistedProjectsLine(rows, store.listProjects(), `用 ab brief <项目> ${workerFlag}--scene ${scenes.join(",")} 看`);
   }

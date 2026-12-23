@@ -141,6 +141,7 @@ function summaryCheckCandidates(store: Store, judge: string, now: Date): { candi
   for (const theme of proj.themes.values()) {
     const k = theme.knowledge;
     if (!k?.summary || !k.summary_event_id) continue;
+    if (theme.dirty) continue;
     if (checked.has(k.summary_event_id)) { skipped++; continue; }
     const members = summarizableMembers(theme.members.map((id) => proj.props.get(id)!).filter((p): p is Proposition => p !== undefined));
     if (!members.length) continue;

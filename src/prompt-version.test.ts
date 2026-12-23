@@ -134,8 +134,8 @@ test("§8.10 普通抽取判重复只追加 evidence，版本属于本次抽取"
 test("§8.10 work 关系判定记录 relate 和派生 evidence，不给 archive 或 confirm 加模型字段", async () => {
   const f = fixture();
   try {
-    f.remember({ kind: "rule", basis: "user_directive", source: { ...source, host: "claude", session_id: "s1" }, evidence: [{ role: "user", anchor: "u1", quote_sha256: "q1" }] });
-    f.remember({ kind: "rule", basis: "user_directive", source: { ...source, host: "claude", session_id: "s2" }, evidence: [{ role: "user", anchor: "u2", quote_sha256: "q2" }] });
+    f.remember({ kind: "decision", basis: "user_directive", source: { ...source, host: "claude", session_id: "s1" }, evidence: [{ role: "user", anchor: "u1", quote_sha256: "q1" }] });
+    f.remember({ kind: "decision", basis: "user_directive", source: { ...source, host: "claude", session_id: "s2" }, evidence: [{ role: "user", anchor: "u2", quote_sha256: "q2" }] });
     const report = await runWork(f.deps(() => ({ results: [{ id: "q1", relation: "duplicate", target: "m1", reason: "同一规则" }] })), { sweep: false, dryRun: false });
     assert.equal(report.relate.duplicate, 1);
     assert.equal(report.relate.corroborated, 1);

@@ -459,3 +459,42 @@ test("端到端：--check-summaries 给评判全部总结句（不含还有 N �
     srv.close();
   }
 });
+
+test("fix review 6：指定项目搜索遇到范围外成员的总结句，换成范围内命中成员的原句，展示和记账同口径", () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-summary-scope-")));
+  const home = join(base, "store"), homeEnv = join(base, "home"), reg = join(base, "repos"), repo = join(base, "alpha");
+  for (const d of [home, homeEnv, reg, repo]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(reg, "alpha.md"), `- 路径：\`${repo}\`\n`);
+  writeFileSync(join(reg, "beta.md"), `- 路径：\`${join(base, "beta")}\`\n`);
+  mkdirSync(join(base, "beta"));
+  const seed = new Store(join(home, "store.db"), join(home, "index.db"));
+  const alphaId = seed.ensureProject("alpha");
+  const betaId = seed.ensureProject("beta");
+  const source: RememberBody["source"] = { host: "claude", session_id: null, transcript: null, anchor: null, summary: "范围测试" };
+  const put = (pid: string, text: string) => seed.remember(pid, null, false, { kind: "note", text, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
+  const a = put(alphaId, "SCOPESHARE 范围内原句");
+  const b = put(betaId, "SCOPESHARE 范围外原句");
+  const joinMember = (entry: string, title?: string) => seed.commit([{ kind: "member", project_id: null, session_id: null, target_id: entry, body: { theme: "th0000c1", op: "join", title, project_id: null, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(seed.project().props.get(entry)!) } as MemberBody }], () => {});
+  joinMember(a, "跨项目全局主题");
+  joinMember(b);
+  publishKnowledge(seed, "th0000c1", { fence: () => {} });
+  const basis = seed.project().themes.get("th0000c1")!.knowledge!.basis;
+  publishSummary(seed, "th0000c1", { lines: [{ text: "SCOPESHARE 跨项目总结句", cites: [a, b] }], by: { model: "fixture", prompt_version: "p0" } }, { fence: () => {}, run: "summarize-20261223000000-aaaa", basis });
+  seed.close();
+  const res = spawnSync(process.execPath, [CLI, "search", "SCOPESHARE", "--project", "alpha"], {
+    cwd: repo, encoding: "utf8", env: { ...process.env, AB_HOME: home, AGENTBRAIN_HOME: home, AB_REGISTRY: reg, HOME: homeEnv, PI_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "" },
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /SCOPESHARE 跨项目总结句/);
+  assert.match(res.stdout, new RegExp(`SCOPESHARE 范围内原句 \\[${a.slice(0, 8)}\\]`));
+  assert.doesNotMatch(res.stdout, new RegExp(b.slice(0, 8)));
+  const db = new Store(join(home, "store.db"), join(home, "index.db"));
+  try {
+    const rows = db.workDb.prepare("SELECT prop_id, path FROM inject_log WHERE path IN ('search','summary')").all() as { prop_id: string; path: string }[];
+    assert.ok(rows.some((r) => r.prop_id === a && r.path === "search"));
+    assert.ok(!rows.some((r) => r.prop_id === b), "范围外成员不记账");
+    assert.equal(rows.filter((r) => r.path === "summary").length, 0, "原句不记 summary");
+  } finally {
+    db.close();
+  }
+});

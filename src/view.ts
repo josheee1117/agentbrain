@@ -65,7 +65,7 @@ export interface ViewEntry {
   neighbors: { id: string; similarity: number }[];
 }
 
-export type LinkType = "merged_into" | "merged_from" | "refines" | "refined_by" | "conflicts" | "supersedes" | "supersedes_pending" | "superseded_by" | "pending_correction";
+export type LinkType = "merged_into" | "merged_from" | "refines" | "refined_by" | "conflicts" | "supersedes" | "supersedes_pending" | "superseded_by" | "updated_by" | "pending_correction";
 
 export interface MemoryMetrics {
   total: number;
@@ -462,7 +462,7 @@ export function buildAgent(store: Store, projection: Projection, sessions: Map<s
     for (const worker of [false, true]) {
       // 同 conditionalTriggerHint：全局条目子代理只看 for_workers；已确认或有召回资格
       pool[`${name}|${worker ? "worker" : "main"}`] = [...props.values()].filter(
-        (p) => p.state === "active" && (p.project_id === null ? !worker || p.for_workers : p.project_id === pid) && (p.confirmed || recallable(p, worker, dups)),
+        (p) => p.state === "active" && !p.superseded_draft && (p.project_id === null ? !worker || p.for_workers : p.project_id === pid) && (p.confirmed || recallable(p, worker, dups)),
       ).length;
     }
     search[name] = [...props.values()].filter((p) => searchable(p) && (name === "pm" || p.project_id === null || p.project_id === pid)).length;
@@ -568,6 +568,7 @@ export function buildViewData(store: Store, now: Date = new Date(), env: { home?
     if (p.supersedes && props.get(p.supersedes)?.superseded_by === p.id) add("supersedes", p.supersedes);
     else add("supersedes_pending", p.supersedes);
     add("superseded_by", p.superseded_by);
+    add("updated_by", p.superseded_draft);
     for (const c of p.pending_corrections) add("pending_correction", c);
     for (const l of reverse.get(p.id) ?? []) add(l.type, l.id);
     const own = vecs.get(p.id);
@@ -725,8 +726,8 @@ const E=D.entries,byId=new Map(E.map(e=>[e.id,e])),A=E.filter(e=>e.state==='acti
 const KIND={rule:'规则',decision:'决定',pitfall:'坑',note:'事实'},KC={decision:'#7c5cff',pitfall:'#f472b6',rule:'#2dd4bf',note:'#fbbf24'};
 const ST={user:'用户确认',code:'代码核验',corroboration:'跨会话印证',adoption:'实盘采纳',unconfirmed:'未确认',stale:'与代码不符'},SC={user:'#22c55e',code:'#38bdf8',corroboration:'#a78bfa',adoption:'#34d399',unconfirmed:'#475569',stale:'#ef4444'};
 const STATE={active:'有效',archived:'已归档',superseded:'已被替代'};
-const LINK={merged_into:'已并入',merged_from:'合并自',refines:'补充了',refined_by:'被补充',conflicts:'冲突',supersedes:'替代了',supersedes_pending:'替代（未生效）',superseded_by:'被替代',pending_correction:'待确认纠正'};
-const EC={refines:'#64748b',refined_by:'#64748b',merged_into:'#60a5fa',merged_from:'#60a5fa',conflicts:'#ef4444',supersedes:'#e2e8f0',superseded_by:'#e2e8f0',supersedes_pending:'#f59e0b',pending_correction:'#f59e0b'};
+const LINK={merged_into:'已并入',merged_from:'合并自',refines:'补充了',refined_by:'被补充',conflicts:'冲突',supersedes:'替代了',supersedes_pending:'替代（未生效）',superseded_by:'被替代',updated_by:'有更新，以它为准',pending_correction:'待确认纠正'};
+const EC={refines:'#64748b',refined_by:'#64748b',merged_into:'#60a5fa',merged_from:'#60a5fa',conflicts:'#ef4444',supersedes:'#e2e8f0',superseded_by:'#e2e8f0',updated_by:'#f59e0b',supersedes_pending:'#f59e0b',pending_correction:'#f59e0b'};
 const PATH={recall:'相似度召回',brief:'brief',search:'主动搜索',get:'主动查看',prefs:'首轮偏好',summary:'主题总结'};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
 const $=id=>document.getElementById(id),short=id=>id.slice(0,8),n=x=>Number(x||0).toLocaleString();

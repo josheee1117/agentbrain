@@ -11,6 +11,7 @@ import type { Theme } from "./l2.ts";
 import { deriveVerbatim, knowledgeTodo, publishKnowledge, publishRetitle, publishSummary, type KnowledgeOutcome, type KnowledgeResult, type TitleChange } from "./knowledge.ts";
 import { memberOf } from "./consolidate.ts";
 import { summarizableMembers, summaryOutdated, SUMMARY_MIN_MEMBERS } from "./summary.ts";
+import { wrongSummaryProps } from "./summary-check.ts";
 import type { Titler } from "./retitle.ts";
 import { newRunId, runFile, saveRunReport } from "./runs.ts";
 import { resolveProjectId } from "./relate-backfill.ts";
@@ -404,7 +405,7 @@ function summarizeCandidates(store: WorkDeps["store"], titler: Titler, projectId
   const eligible = [...proj.themes.values()]
     .filter((t) => t.members.length > 0 && t.knowledge !== null && t.knowledge.points.length > 0 && (projectId === undefined || t.project_id === projectId))
     .sort((a, b) => (a.id < b.id ? -1 : 1));
-  const todo = eligible.filter((t) => !t.dirty && summarizableMembers(t.members.map((id) => proj.props.get(id)!)).length >= SUMMARY_MIN_MEMBERS && summaryOutdated(t, proj, titler.summaryBy));
+  const todo = eligible.filter((t) => !t.dirty && summarizableMembers(t.members.map((id) => proj.props.get(id)!)).length >= SUMMARY_MIN_MEMBERS && (summaryOutdated(t, proj, titler.summaryBy) || wrongSummaryProps(store.workDb, t.knowledge?.summary_event_id ?? null).size > 0));
   return { todo, skipped: eligible.length - todo.length };
 }
 

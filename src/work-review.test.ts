@@ -216,7 +216,8 @@ test("review 条目 2：带正文的决定被判成旧规则的冲突时，不�
   const corr = [...e.store.project().props.values()].find((p) => p.id !== old)!;
   assert.equal(corr.kind, "decision", "带正文的决定不改成规则的种类");
   assert.equal(corr.body, "绝对路径写进 hook 配置");
-  assert.equal(e.store.project().props.get(old)!.pending_corrections.length, 1);
+  assert.deepEqual(e.store.project().props.get(old)!.conflicts, [corr.id]);
+  assert.deepEqual(e.store.project().props.get(old)!.pending_corrections, []);
 });
 
 test("review 条目 2 / round3 条目 8：一条候选组装出的事件过不了写入口校验时只丢这一条、记 drop 原因，计数不含被丢的候选", async () => {

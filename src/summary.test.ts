@@ -23,6 +23,7 @@ import * as intake from "./intake.ts";
 import { RELATE_WATERMARK_KEY, ensureRelateWatermark, runWork, type WorkDeps } from "./work.ts";
 import { runLifecyclePass } from "./lifecycle.ts";
 import { setCite } from "./telemetry.ts";
+import { runSummaryChecks } from "./summary-check.ts";
 import { matterVector, modelReply } from "./theme-fixtures.ts";
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-summary-")));
@@ -384,7 +385,7 @@ test("读时判断：有成员没被任何一句覆盖，按原句补在最后�
   e.store.close();
 });
 
-test("读时判断：没有总结时等于全部成员原句", () => {
+test("读时判断：没有总结时等于全部成员原句，用户确认的排最前", () => {
   const e = env();
   const a = e.put("甲"), b = e.put("乙"), c = e.put("丙", { confirmed: true });
   e.theme("th000001", a, b, c);
@@ -392,7 +393,7 @@ test("读时判断：没有总结时等于全部成员原句", () => {
   const P = e.store.project();
   const theme = P.themes.get("th000001")!;
   assert.equal(theme.knowledge!.summary, null);
-  assert.deepEqual(summaryView(theme, P), theme.members.map((id) => ({ source: "原句", text: P.props.get(id)!.text, cites: [id] })));
+  assert.deepEqual(summaryView(theme, P), [c, ...theme.members.filter((id) => id !== c)].map((id) => ({ source: "原句", text: P.props.get(id)!.text, cites: [id] })));
   e.store.close();
 });
 
@@ -661,5 +662,53 @@ test("summarizableMembers 只保留有效成员里非用户确认的；模型消
   const theme = P.themes.get("th000001")!;
   const eligible = summarizableMembers(theme.members.map((id) => P.props.get(id)!));
   assert.deepEqual(eligible.map((p) => p.id).sort(), [a, b].sort());
+  e.store.close();
+});
+
+test("fix review 7：当前总结版本有被判 wrong 的依据时补写候选包含该主题并重写", async () => {
+  const e = env();
+  const id = e.seeds(1)[0];
+  const model = fakeModel();
+  const theme0 = e.store.project().themes.get(id)!;
+  e.summarizeNow(id, [{ text: "按旧总结做", cites: [theme0.members[0]] }], model.titler.summaryBy);
+  const event0 = e.store.project().themes.get(id)!.knowledge!.summary_event_id!;
+  e.store.workDb.prepare("INSERT INTO summary_checks(event_id,prop_id,judge,verdict,ts) VALUES(?,?,?,?,?)").run(event0, theme0.members[0], "judge-x", "wrong", new Date(e.clock.t).toISOString());
+  const derivesBefore = e.derives().length;
+  const r = await build.runKnowledgeSummarize({ store: e.store, now: () => new Date(e.clock.t), titler: model.titler }, summarizeOpts(e));
+  assert.deepEqual([r.pending, r.selected, r.written], [1, 1, 1]);
+  assert.ok(e.derives().length > derivesBefore, "写了新的总结事件");
+  assert.notEqual(e.store.project().themes.get(id)!.knowledge!.summary_event_id, event0);
+  e.store.close();
+});
+
+test("fix review 8：summaryCheckCandidates 跳过 theme.dirty 的主题", async () => {
+  const e = env();
+  const [clean, dirty] = e.seeds(2);
+  for (const id of [clean, dirty]) {
+    const t = e.store.project().themes.get(id)!;
+    e.summarizeNow(id, [{ text: `总结-${id}`, cites: [t.members[0]] }]);
+  }
+  // 给脏主题加一个新成员：知识还是旧版（只有 3 条依据），主题已标脏
+  const added = e.put("后来加入的成员");
+  e.member(added, dirty, "join");
+  const dirtyTheme = e.store.project().themes.get(dirty)!;
+  assert.equal(dirtyTheme.dirty, true);
+  assert.equal(dirtyTheme.members.includes(added), true);
+  const deliveredProp = dirtyTheme.knowledge!.summary!.lines[0].cites[0];
+  e.store.workDb.prepare("INSERT INTO inject_log(ts,host,session_id,prop_id,path,cited,failed) VALUES(?,?,?,?,?,?,0)").run(new Date(e.clock.t).toISOString(), "pi", "probe", deliveredProp, "summary", 0);
+  const sent: string[] = [];
+  const chat: Chat = async (msgs) => {
+    const user = msgs[1].content ?? "";
+    sent.push(user);
+    const labels = [...user.matchAll(/^m(\d+) \[/gm)].map((m) => `m${m[1]}`);
+    return reply(JSON.stringify({ items: labels.map((label) => ({ id: label, v: "enough" })) }));
+  };
+  const report = await runSummaryChecks({ store: e.store, now: () => new Date(e.clock.t), chat, concurrency: 1, judge: "judge-x" }, { sample: 1 });
+  assert.equal(report.selected, 1);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /主题 th|总结/);
+  assert.ok(!sent[0].includes(dirty) && !sent[0].includes("后来加入的成员"), "脏主题不送评判");
+  const rows = e.store.workDb.prepare("SELECT DISTINCT event_id FROM summary_checks WHERE judge='judge-x'").all() as { event_id: string }[];
+  assert.deepEqual(rows.map((r) => r.event_id), [e.store.project().themes.get(clean)!.knowledge!.summary_event_id]);
   e.store.close();
 });

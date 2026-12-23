@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store, type Embedder } from "./store.ts";
 import type { RememberBody } from "./l2.ts";
-import { recall, RECALL_MAX_CHARS } from "./recall.ts";
+import { conditionalTriggerHint, recall, RECALL_MAX_CHARS } from "./recall.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-recall-")));
 const repos = join(dir, "pm/repos");
@@ -177,6 +177,19 @@ test("中文提示词不带空格也能字面命中（旧 FTS 把整句当一个
   const out = await recall(s, "本地编译用JDK", alpha, noEmbed);
   assert.match(out, /JDK 11/);
   assert.doesNotMatch(out, /架构守卫/);
+});
+
+test("fix review 3：标了有更新的已确认条目不进每轮条件提醒", () => {
+  const s = new Store(":memory:", ":memory:");
+  const pid = s.ensureProject("alpha");
+  for (let i = 0; i < 30; i++) s.remember(pid, "s", false, { kind: "note", text: `背景说明条目 ${i} 与索引无关`, confirmed: true, source: src });
+  const old = s.remember(pid, "s", false, { kind: "rule", text: "MySQL utf8mb4 组合唯一索引单列前缀避免突破 767 字节上限", trigger: "当给 MySQL utf8mb4 表新增组合唯一索引时", origin: "extract", confirmed: false, source: src });
+  s.lifecycle("confirm", old, null, { by: "code" });
+  const newer = s.remember(pid, "s", false, { kind: "rule", text: "MySQL utf8mb4 索引前缀改按字节上限计算，不再写死 767", origin: "extract", confirmed: false, source: src });
+  s.commit([{ kind: "relate", project_id: pid, session_id: null, target_id: newer, body: { outcome: "supersedes", target: old, reason: "新版", model: "fixture", input: "x" } }], () => {});
+  assert.equal(s.project().props.get(old)!.superseded_draft, newer);
+  const hit = conditionalTriggerHint(s, "准备给 MySQL utf8mb4 配置表加一个组合唯一索引要注意什么", alpha, false);
+  assert.ok(!hit.block.includes(old.slice(0, 8)), hit.block);
 });
 
 test("短词不再退回不排序的 LIKE：闲聊/无关英文不注入任何东西", async () => {

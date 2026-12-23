@@ -87,4 +87,5 @@ test("升级时旧版本留下的全文索引（候选标成 candidate）作废�
   fts.prepare("UPDATE props SET state='candidate' WHERE id=?").run(id); // 旧版本写下的索引行
   fts.exec("DELETE FROM meta WHERE key='index_version'"); // 旧版本没有这个键
   assert.ok(s.search("aliyun configure OAuth", { projects: "all", includeGlobal: true, limit: 8 }).some((h) => h.id === id));
+  assert.equal((fts.prepare("SELECT value FROM meta WHERE key='index_version'").get() as { value: string }).value, "4");
 });

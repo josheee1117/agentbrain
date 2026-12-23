@@ -635,7 +635,7 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
     assert.equal(prop(old).state, "superseded");
     assert.match(await ok("search", "自动旧草稿", "--archived"), /已被替代/);
     assert.match(await ok("get", old.slice(0, 8)), /已被替代.*新草稿/);
-    assert.match(await ok("get", old.slice(0, 8)), /ab archive --reactivate/);
+    assert.match(await ok("get", old.slice(0, 8)), new RegExp(`要恢复就归档那条更正：ab archive ${newer}`));
     const pendingBefore = await ok("brief"); assert.doesNotMatch(pendingBefore, /自动旧草稿/);
     await ok("recall", "自动旧草稿"); await ok("status");
     await ok("archive", newer);
@@ -750,6 +750,223 @@ test("ab verify --stale：按上次核对时间从早到晚分批，limit 3 连�
       });
     } finally { checkStore.close(); }
   } finally {
+    await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fix-branch-review：恢复提示、correct 单事务、verify --stale 推进、holds 唤醒、get 提示", async (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-fix-review-")));
+  const home = join(dir, "home"), ab = join(dir, "ab"), repos = join(dir, "pm/repos"), repo = join(dir, "repo"), bin = join(dir, "bin");
+  const ghost = join(dir, "ghost-missing");
+  for (const p of [home, ab, repos, repo, bin]) mkdirSync(p, { recursive: true });
+  writeFileSync(join(repos, "testrepo.md"), `- 路径：\`${repo}\`\n`);
+  writeFileSync(join(repos, "ghost.md"), `- 路径：\`${ghost}\`\n`);
+  writeFileSync(join(bin, "security"), '#!/bin/sh\ncase "$*" in *agentbrain-extract*|*agentbrain-embedding*) printf fixture-key;; *) exit 1;; esac\n');
+  chmodSync(join(bin, "security"), 0o755);
+  const env = { ...process.env, HOME: home, AB_HOME: ab, AGENTBRAIN_HOME: ab, AB_REGISTRY: repos, PATH: `${bin}:${process.env.PATH}`, PI_SESSION_ID: "", PI_SESSION_FILE: "", PI_INTERCOM_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", GEMINI_HOME: "", ANTIGRAVITY_APP_DATA_DIR: "", ANTIGRAVITY_CONVERSATION_ID: "" };
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { env, encoding: "utf8" }).trim();
+  git("init", "-q");
+  writeFileSync(join(repo, "store.ts"), "const CACHE_LIMIT = 42;\n");
+  git("add", ".");
+  git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init");
+  const head0 = git("rev-parse", "HEAD");
+  let verifyVerdict = "holds", verifyQuote = "CACHE_LIMIT = 42", failNeedle = "";
+  const requests: { system: string; user: string }[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body) as { messages?: { role: string; content: string | null }[] };
+    const msgs = payload.messages ?? [];
+    const system = msgs[0]?.content ?? "";
+    const user = msgs.map((m) => m.content ?? "").join("\n");
+    requests.push({ system, user });
+    res.setHeader("content-type", "application/json");
+    if (system.includes("记忆关系判定器")) {
+      const ids = [...user.matchAll(/^## (q\d+)/gm)].map((m) => m[1]);
+      const results = ids.length ? ids.map((id) => ({ id, relation: "unrelated", target: null, reason: "fixture" })) : [];
+      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify({ results }) } }], usage: { total_tokens: 5 } }));
+      return;
+    }
+    if (system.includes("代码核验员")) {
+      if (failNeedle && user.includes(failNeedle)) { res.writeHead(500); res.end("fixture model failure"); return; }
+      const tools = msgs.filter((m) => m.role === "tool");
+      const message = tools.length
+        ? { role: "assistant", content: JSON.stringify({ verdict: verifyVerdict, evidence: [{ path: "store.ts", line_start: 1, line_end: 1, quote: verifyQuote }] }) }
+        : { role: "assistant", content: null, tool_calls: [{ id: "read", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "store.ts" }) } }] };
+      res.end(JSON.stringify({ choices: [{ message }], usage: { total_tokens: 10 } }));
+      return;
+    }
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify({ rules: [], more: [] }) } }], usage: { total_tokens: 1 } }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  writeFileSync(join(ab, "extract.json"), JSON.stringify({ baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "fix-review-model" }));
+  const run = (...args: string[]) => new Promise<{ status: number | null; out: string; err: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, ...args], { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = "";
+    child.stdout.on("data", (b) => (out += b));
+    child.stderr.on("data", (b) => (err += b));
+    child.on("error", reject);
+    child.on("close", (status) => resolve({ status, out, err }));
+  });
+  const ok = async (...args: string[]) => { const r = await run(...args); assert.equal(r.status, 0, r.err); return r.out; };
+  const store = new Store(join(ab, "store.db"), join(ab, "index.db"));
+  const settle = async () => {
+    let free = 0;
+    for (let i = 0; i < 150 && free < 4; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      free = intake.leaseHeld(store.workDb, new Date()) ? 0 : free + 1;
+    }
+  };
+  const prop = (prefix: string) => { const p = [...store.project().props.values()].find((x) => x.id.startsWith(prefix)); assert.ok(p); return p; };
+  const short = (id: string) => id.slice(0, 8);
+  const src = { host: null, session_id: null, transcript: null, anchor: null, summary: "fix-review" };
+  try {
+    await t.test("item2/4：抽取 relation supersedes 当建议；get 列全部更新目标", async () => {
+      const pid = store.ensureProject("testrepo");
+      const oldU = store.remember(pid, null, false, { kind: "pitfall", text: "用户确认旧条目应进待确认", confirmed: true, source: src });
+      const newU = store.remember(pid, null, false, { kind: "pitfall", text: "抽取建议替代用户旧条目", confirmed: false, origin: "extract", relation: { type: "supersedes", target: oldU }, source: src });
+      const oldGet = await ok("get", short(oldU));
+      assert.match(oldGet, new RegExp(`采纳用 ab archive ${short(oldU)}`));
+      assert.equal(prop(oldU).state, "active");
+      await ok("confirm", short(newU));
+      assert.equal(prop(oldU).state, "active", "确认建议方不改旧条目状态");
+      assert.deepEqual(prop(oldU).pending_corrections, [prop(newU).id]);
+      const oldA = store.remember(pid, null, false, { kind: "pitfall", text: "更新目标甲", confirmed: false, origin: "extract", source: src });
+      const oldB = store.remember(pid, null, false, { kind: "pitfall", text: "更新目标乙", confirmed: false, origin: "extract", source: src });
+      const newer = store.remember(pid, null, false, { kind: "pitfall", text: "一次更新两条的抽取条目", confirmed: false, origin: "extract", relation: { type: "supersedes", target: oldA }, source: src });
+      store.commit([{ kind: "relate", project_id: pid, session_id: null, target_id: newer, body: { outcome: "supersedes", target: oldB, reason: "也替代乙", model: "fixture" } }], () => {});
+      await settle();
+      const got = await ok("get", short(newer));
+      assert.match(got, new RegExp(`更新了 \\[${short(oldA)}\\]`));
+      assert.match(got, new RegExp(`更新了 \\[${short(oldB)}\\]`));
+    });
+
+    await t.test("item5：被更正替代的旧条目不能 --reactivate，提示归档更正", async () => {
+      const pid = store.ensureProject("testrepo");
+      const old = store.remember(pid, null, false, { kind: "pitfall", text: "待更正的旧坑", origin: "extract", confirmed: false, source: src });
+      const corrected = await ok("correct", short(old), "--text", "更正后的新坑", "--summary", "回归");
+      const newer = /已纠正 \[([0-9a-f]{8})\]/.exec(corrected)?.[1];
+      assert.ok(newer);
+      await settle();
+      const got = await ok("get", short(old));
+      assert.match(got, new RegExp(`要恢复就归档那条更正：ab archive ${newer}`));
+      assert.doesNotMatch(got, new RegExp(`ab archive --reactivate ${short(old)}`));
+      const r = await run("archive", "--reactivate", short(old));
+      assert.equal(r.status, 1);
+      assert.match(r.err, new RegExp(`要恢复就归档那条更正：ab archive ${newer}`));
+      assert.equal(prop(old).state, "superseded");
+    });
+
+    await t.test("item13：ab correct 写 remember 和 member 同一事务，失败整体回滚后可重试", async () => {
+      const pid = store.ensureProject("testrepo");
+      const old = store.remember(pid, null, false, { kind: "pitfall", text: "主题里的旧坑", origin: "extract", confirmed: false, source: src });
+      const body = { theme: "th0000f1", op: "join" as const, project_id: pid, reason: "夹具", model: "fixture", prompt_version: "v0", input: "x", title: "主题一" };
+      store.commit([{ kind: "member", project_id: pid, session_id: null, target_id: old, body }], () => {});
+      assert.deepEqual(prop(old).themes, ["th0000f1"]);
+      const counts = () => ({
+        remember: Number(store.workDb.prepare("SELECT count(*) AS n FROM events WHERE kind='remember' AND body IS NOT NULL").get()!.n),
+        member: Number(store.workDb.prepare("SELECT count(*) AS n FROM events WHERE kind='member' AND body IS NOT NULL").get()!.n),
+      });
+      const before = counts();
+      store.workDb.exec("CREATE TRIGGER inject_fail_member BEFORE INSERT ON events WHEN NEW.kind='member' AND json_extract(NEW.body,'$.reason') LIKE 'ab correct%' BEGIN SELECT RAISE(ABORT,'inject member failure'); END;");
+      const failed = await run("correct", short(old), "--text", "主题里的新坑", "--summary", "回归");
+      assert.notEqual(failed.status, 0);
+      assert.deepEqual(counts(), before, "两类事件都没写");
+      assert.equal(prop(old).state, "active");
+      store.workDb.exec("DROP TRIGGER inject_fail_member;");
+      const okOut = await ok("correct", short(old), "--text", "主题里的新坑", "--summary", "回归");
+      const newer = /已纠正 \[([0-9a-f]{8})\]/.exec(okOut)?.[1];
+      assert.ok(newer);
+      await settle();
+      assert.equal(prop(old).state, "superseded");
+      assert.deepEqual(prop(newer).themes, ["th0000f1"]);
+      assert.deepEqual(counts(), { remember: before.remember + 1, member: before.member + 1 });
+    });
+
+    await t.test("item12：无总结用户确认原句排最前；get 只在能核对时给 verify 提示；help 说明现状", async () => {
+      const pid = store.ensureProject("testrepo");
+      const a = store.remember(pid, null, false, { kind: "note", text: "普通成员甲", confirmed: false, origin: "extract", source: src });
+      const u = store.remember(pid, null, false, { kind: "note", text: "用户确认成员乙", confirmed: true, source: src });
+      const b = store.remember(pid, null, false, { kind: "note", text: "普通成员丙", confirmed: false, origin: "extract", source: src });
+      const join = (id: string, title?: string) => store.commit([{ kind: "member", project_id: pid, session_id: null, target_id: id, body: { theme: "th0000f2", op: "join", project_id: pid, reason: "夹具", model: "fixture", prompt_version: "v0", input: "x", ...(title ? { title } : {}) } }], () => {});
+      join(a, "无总结主题"); join(u); join(b);
+      const themeOut = await ok("get", "th0000f2");
+      const firstBullet = themeOut.split("\n").find((l) => l.startsWith("- "))!;
+      assert.match(firstBullet, /用户确认成员乙/);
+      const globalStale = store.remember(null, null, false, { kind: "pitfall", text: "全局与代码不符不可核验", origin: "extract", confirmed: false, source: src });
+      store.commit([{ kind: "verify", project_id: null, session_id: null, target_id: globalStale, body: { outcome: "contradicted", head: "abc1234", refs: [], model: "fixture" } }], () => {});
+      const gs = await ok("get", short(globalStale));
+      assert.doesNotMatch(gs, new RegExp(`ab verify ${short(globalStale)}`));
+      const ruleStale = store.remember(pid, null, false, { kind: "rule", text: "规则与代码不符不可核验", origin: "extract", confirmed: false, source: src });
+      store.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: ruleStale, body: { outcome: "contradicted", head: head0, refs: [], model: "fixture" } }], () => {});
+      const rs = await ok("get", short(ruleStale));
+      assert.doesNotMatch(rs, new RegExp(`ab verify ${short(ruleStale)}`));
+      const decisionStale = store.remember(pid, null, false, { kind: "decision", text: "决定与代码不符可核验", origin: "extract", confirmed: false, source: src });
+      store.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: decisionStale, body: { outcome: "contradicted", head: head0, refs: [], model: "fixture" } }], () => {});
+      const ds = await ok("get", short(decisionStale));
+      assert.match(ds, new RegExp(`ab verify ${short(decisionStale)} 重核`));
+      store.lifecycle("archive", globalStale, null);
+      store.lifecycle("archive", ruleStale, null);
+      store.lifecycle("archive", decisionStale, null);
+      const help = await ok("help");
+      assert.match(help, /默认页：最多 8 个主题各给一句最贴的总结或原句/);
+      assert.match(help, /--expand 再展开/);
+    });
+
+    await t.test("item14：verify --stale --limit 跳过缺仓库继续选到能核的；模型失败记尝试时间后移", async () => {
+      const testPid = store.ensureProject("testrepo");
+      const ghostPid = store.ensureProject("ghost");
+      const staleSeed = (pid: string, text: string, at: string) => {
+        const id = store.remember(pid, null, false, { kind: "pitfall", text, origin: "extract", confirmed: false, source: src });
+        store.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: id, body: { outcome: "contradicted", head: head0, refs: [], model: "fixture" } }], () => {});
+        intake.recordVerify(store.workDb, id, head0, "contradicted", new Date(at));
+        return id;
+      };
+      const ghosts = [0, 1, 2].map((i) => staleSeed(ghostPid, `缺仓库条目-${i}`, new Date(Date.UTC(2000, 0, 1, 0, i)).toISOString()));
+      const runnable = staleSeed(testPid, "正常可核条目", new Date(Date.UTC(2000, 0, 10)).toISOString());
+      verifyVerdict = "holds"; verifyQuote = "CACHE_LIMIT = 42"; failNeedle = "";
+      const out = await ok("verify", "--stale", "--limit", "1");
+      for (const g of ghosts) assert.match(out, new RegExp(`跳过 \\[${short(g)}\\]`), out);
+      assert.match(out, new RegExp(`核验 \\[${short(runnable)}\\] holds`), out);
+      assert.equal(prop(runnable).stale, null);
+      const failFirst = staleSeed(testPid, "最旧失败条目", new Date(Date.UTC(2010, 0, 1)).toISOString());
+      const second = staleSeed(testPid, "第二可核条目", new Date(Date.UTC(2010, 0, 2)).toISOString());
+      verifyVerdict = "holds"; verifyQuote = "CACHE_LIMIT = 42"; failNeedle = "最旧失败条目";
+      const failRun = await ok("verify", "--stale", "--limit", "1");
+      assert.match(failRun, new RegExp(`核验 \\[${short(failFirst)}\\] 失败`), failRun);
+      const failAt = intake.lastVerify(store.workDb, prop(failFirst).id);
+      assert.match(failAt?.outcome ?? "", /^error:/);
+      assert.ok(Date.parse(failAt!.at) > new Date("2021-01-01").getTime(), "失败记了当前时间");
+      failNeedle = "最旧失败条目";
+      const secondRun = await ok("verify", "--stale", "--limit", "1");
+      assert.match(secondRun, new RegExp(`核验 \\[${short(second)}\\] holds`), secondRun);
+      assert.doesNotMatch(secondRun, new RegExp(`核验 \\[${short(failFirst)}\\] 失败`));
+    });
+
+    await t.test("item15：verify --changed --run 只有 holds 也登记后台唤醒", async () => {
+      const pid = store.ensureProject("testrepo");
+      const id = store.remember(pid, null, false, { kind: "decision", text: "holds 唤醒决定", origin: "extract", confirmed: false, source: src });
+      await settle();
+      verifyVerdict = "verified"; verifyQuote = "CACHE_LIMIT = 42"; failNeedle = "";
+      await ok("verify", short(id));
+      await settle();
+      assert.equal(prop(id).code_evidence?.head, head0);
+      writeFileSync(join(repo, "store.ts"), "const CACHE_LIMIT = 99;\n");
+      git("add", "."); git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "update limit");
+      store.workDb.prepare("DELETE FROM work_meta WHERE key IN ('work_requested_seq','work_done_seq')").run();
+      verifyVerdict = "holds"; verifyQuote = "CACHE_LIMIT = 99";
+      const out = JSON.parse(await ok("verify", "--changed", "testrepo", "--run", "--json"));
+      assert.ok(out.run.holds >= 1);
+      assert.equal(out.run.verified + out.run.contradicted, 0, "只有 holds");
+      const requested = store.workDb.prepare("SELECT value FROM work_meta WHERE key='work_requested_seq'").get() as { value: string } | undefined;
+      assert.ok(requested && Number(requested.value) > 0, "holds 也登记后台工作标记");
+      await settle();
+    });
+  } finally {
+    store.close();
     await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
     rmSync(dir, { recursive: true, force: true });
   }

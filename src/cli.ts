@@ -19,7 +19,7 @@ import { CITE_CHECK_BUDGET_MS, citationStates } from "./citecheck.ts";
 import { ancestors, detectHost, locateTranscript, pickHost } from "./host.ts";
 import type { Detection } from "./host.ts";
 import { isRegistryHome, loadRegistry, registryDir, resolveProject, type RegistryEntry } from "./registry.ts";
-import { chatChain, chatClient, loadChatConfig, type Chat } from "./llm.ts";
+import { chatChain, chatClient, loadChatConfig, WorkFailure, type Chat } from "./llm.ts";
 import { GitRefRepoTools, RepoTools, verifyProposition, VERIFY_PROMPT_VERSION } from "./codeverify.ts";
 import { allowedTranscript } from "./transcript-file.ts";
 import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
@@ -849,7 +849,7 @@ function searchByScene(scope: SearchScope, scenes: Scene[], onlyKind: PropKind |
   } else printSceneSummary(all, rows, scenes);
   if (rows.length) console.log(SEARCH_EXPAND_HINT);
   if (scope.sceneGlobalOnly) {
-    const hint = unlistedProjectsLine(every.filter(listed), store.listProjects(), "加 --project <项目> 看");
+    const hint = unlistedProjectsLine(every.filter(isUserRule), store.listProjects(), "加 --project <项目> 看");
     if (hint) console.log(hint);
   }
   telemetry(() => {
@@ -881,17 +881,24 @@ function printCompactSearch(scope: SearchScope, projection: Projection, hits: re
   const links = linkIndex(props, projection.relations);
   const hitRank = new Map<string, number>();
   hits.forEach((h, i) => { if (!hitRank.has(h.id)) hitRank.set(h.id, i); });
+  const inScope = projectInScope(scope);
+  const propInScope = (id: string): boolean => { const p = props.get(id); return p !== undefined && inScope(p.project_id); };
   const printedSearch: string[] = [];
   const printedSummary: string[] = [];
-  const themeList = themesOfHits(projection, hits.map((h) => h.id), projectInScope(scope));
+  const themeList = themesOfHits(projection, hits.map((h) => h.id), inScope);
   if (themeList.length) {
     console.log(SEARCH_THEME_HEADER);
     for (const theme of themeList) {
       console.log(`[${theme.id}] ${theme.title}（${theme.members.length} 条${theme.dirty ? "，更新中" : ""}）`);
       const wrongProps = wrongSummaryProps(store.workDb, theme.knowledge?.summary_event_id ?? null);
-      const items = summaryView(theme, projection, wrongProps).map((item, idx) => ({
-        item, idx, rank: Math.min(...item.cites.map((id) => hitRank.get(id) ?? Infinity)),
-      })).sort((a, b) => a.rank - b.rank || a.idx - b.idx).slice(0, SEARCH_THEME_LINES);
+      const themeHit = hits.find((h) => propInScope(h.id) && (props.get(h.id)?.themes.includes(theme.id) ?? false))?.id;
+      const items = summaryView(theme, projection, wrongProps).flatMap((item, idx) => {
+        const rank = Math.min(...item.cites.map((id) => hitRank.get(id) ?? Infinity));
+        if (item.cites.every(propInScope)) return [{ item, idx, rank }];
+        const inLineHit = item.cites.filter((id) => propInScope(id) && hitRank.has(id)).sort((a, b) => (hitRank.get(a) ?? Infinity) - (hitRank.get(b) ?? Infinity))[0];
+        const pick = inLineHit ?? themeHit;
+        return pick ? [{ item: { source: "原句" as const, text: props.get(pick)!.text, cites: [pick] }, idx, rank: hitRank.get(pick) ?? Infinity }] : [];
+      }).sort((a, b) => a.rank - b.rank || a.idx - b.idx).slice(0, SEARCH_THEME_LINES);
       for (const { item } of items) {
         console.log(renderSummaryItem(item, props, "  - ", SEARCH_THEME_CHARS));
         (item.source === "原句" ? printedSearch : printedSummary).push(...item.cites);
@@ -1008,12 +1015,26 @@ function propAltLines(p: Proposition): string[] {
   })];
 }
 
-/** 默认输出里的六类警示和操作提示。 */
-function propWarningLines(store: Store, p: Proposition): string[] {
+/** 条目当前是否真的能按编号做代码核验（和工作入口同样的前提）。 */
+function canVerifyProp(store: Store, p: Proposition, registry: RegistryEntry[]): boolean {
+  if (p.state !== "active" || p.project_id === null || p.kind === "rule" || p.superseded_draft) return false;
+  const name = store.listProjects().find((x) => x.id === p.project_id)?.name;
+  const root = name ? (registry.find((e) => e.name === name)?.path ?? null) : null;
+  if (!root) return false;
+  try { realpathSync(root); return true; } catch { return false; }
+}
+
+/** 默认输出里的警示和操作提示。 */
+function propWarningLines(store: Store, p: Proposition, registry: RegistryEntry[]): string[] {
   const proj = store.project();
   const all = proj.props;
   const supersededBy = p.superseded_by ? all.get(p.superseded_by) : undefined;
-  const updated = p.supersedes_by_relate && p.supersedes ? all.get(p.supersedes) : undefined;
+  const updatedTargets = proj.relations
+    .filter((r) => r.outcome === "supersedes" && r.source !== "user" && r.from === p.id)
+    .map((r) => all.get(r.to))
+    .filter((n): n is Proposition => n !== undefined)
+    .sort((a, b) => b.seq - a.seq);
+  const updatedLines = updatedTargets.map((n) => `更新了 [${short(n.id)}]：${firstLine(n.text, 60)}`);
   const crossUpdate = p.state === "active" && !(p.confirmed && (p.confirmed_by === null || p.confirmed_by === "user"))
     ? proj.relations
       .filter((r) => r.outcome === "supersedes" && r.source !== "user" && r.to === p.id)
@@ -1021,12 +1042,13 @@ function propWarningLines(store: Store, p: Proposition): string[] {
       .filter((n): n is Proposition => n !== undefined && n.state === "active" && n.project_id !== p.project_id)
       .sort((a, b) => b.seq - a.seq)[0]
     : undefined;
+  const verifyHint = canVerifyProp(store, p, registry) ? `ab verify ${short(p.id)} 重核，` : "";
   return [
     p.expired ? `到期未确认，已归档（撤销用 ab archive --reactivate ${short(p.id)}）` : "",
-    updated ? `更新了 [${short(updated.id)}]：${firstLine(updated.text, 60)}` : "",
+    ...updatedLines,
     crossUpdate ? `[${short(crossUpdate.id)}]（${SCOPE_LABEL(crossUpdate, namesOf(store))}）有更新的说法：${firstLine(crossUpdate.text, 60)}` : "",
-    p.stale ? `与代码不符（HEAD ${p.stale.head.slice(0, 10)}）: ${p.stale.refs.map(codeRef).join("；")}（待用户核实：ab verify ${short(p.id)} 重核，ab confirm ${short(p.id)} 保留）` : "",
-    p.state === "superseded" ? `已被替代${supersededBy ? `: [${short(supersededBy.id)}] ${supersededBy.text}` : ""}（要恢复旧条目用 ab archive --reactivate ${short(p.id)}）` : "",
+    p.stale ? `与代码不符（HEAD ${p.stale.head.slice(0, 10)}）: ${p.stale.refs.map(codeRef).join("；")}（待用户核实：${verifyHint}ab confirm ${short(p.id)} 保留）` : "",
+    p.state === "superseded" ? `已被替代${supersededBy ? `: [${short(supersededBy.id)}] ${supersededBy.text}` : ""}（${supersededBy ? `要恢复就归档那条更正：ab archive ${short(supersededBy.id)}` : `要恢复旧条目用 ab archive --reactivate ${short(p.id)}`}）` : "",
     p.superseded_draft ? `有更新，以 [${short(p.superseded_draft)}] 为准（旧条目里还成立的内容自己补进新条目）` : "",
     p.merged_into ? `已判定为重复并归档（撤销用 ab archive --reactivate ${short(p.id)}）` : "",
     ...p.conflicts.map((id) => {
@@ -1158,7 +1180,7 @@ function showProp(store: Store, p: Proposition, expand: boolean, registry: Regis
     p.body ? `正文:\n${p.body}` : "",
     p.value?.flags?.includes("body_dropped") ? "正文未入库（抽取时被校验拦下）" : "",
     confirmedLine(p),
-    ...propWarningLines(store, p),
+    ...propWarningLines(store, p, registry),
   ].filter(Boolean);
   const precheck = precheckLine(store, p, registry);
   if (!expand) {
@@ -1311,7 +1333,9 @@ async function cmdCorrect(argv: string[]): Promise<void> {
         summary: values.summary,
       };
     }
-    const id = store.remember(old.project_id, source.session_id, false, {
+    // 新条目沿用旧条目的主题：成员跟着条目走，不改关系不改状态（旧条目被替代后主题成员只剩新条目）
+    const inheritInput = relateInput({ kind: old.kind, text: values.text, why: values.why, trigger: old.trigger ?? undefined, body: detail.body ?? null, alternatives: detail.alternatives ?? [] });
+    const id = store.rememberWithMembers(old.project_id, source.session_id, false, {
       kind: old.kind,
       text: values.text,
       why: values.why,
@@ -1324,14 +1348,11 @@ async function cmdCorrect(argv: string[]): Promise<void> {
       on_demand: old.on_demand || undefined,
       ...(anchors?.length ? { anchors, ...(anchorHead ? { anchor_head: anchorHead } : {}) } : {}),
       source,
-    });
-    // 新条目沿用旧条目的主题：成员跟着条目走，不改关系不改状态（旧条目被替代后主题成员只剩新条目）
-    const inheritInput = relateInput({ kind: old.kind, text: values.text, why: values.why, trigger: old.trigger ?? undefined, body: detail.body ?? null, alternatives: detail.alternatives ?? [] });
-    const apps = old.themes.map((theme) => ({
+    }, (newId) => old.themes.map((theme) => ({
       kind: "member" as const,
       project_id: old.project_id,
       session_id: null,
-      target_id: id,
+      target_id: newId,
       body: {
         theme,
         op: "join" as const,
@@ -1342,8 +1363,7 @@ async function cmdCorrect(argv: string[]): Promise<void> {
         input: inheritInput,
         peer: true as const,
       },
-    }));
-    if (apps.length) store.commit(apps, () => {});
+    })));
     let out = values.confirmed === true || (old.confirmed_by !== "user" && !old.redline)
       ? `已纠正 [${short(id)}] 替代 [${short(old.id)}]: ${values.text}`
       : `已写下更正 [${short(id)}]，旧条目 [${short(old.id)}] ${old.redline ? "是红线" : "是用户确认的"}，仍然有效；用户认可后 ab confirm ${short(id)} 才替代`;
@@ -1486,7 +1506,7 @@ async function runVerifyChanged(store: Store, project: string, values: VerifyFla
   }
   printChangeScan(result, values, leftover);
   if (!values.run) return;
-  if (result.run && result.run.verified + result.run.contradicted > 0) kickAfterWrite(store); // 持租期间别人的请求，放租后补查
+  if (result.run && result.run.verified + result.run.holds + result.run.contradicted > 0) kickAfterWrite(store); // 持租期间别人的请求，放租后补查
   else kickIfPending(store);
 }
 
@@ -1562,44 +1582,57 @@ async function runVerifyStale(store: Store, limit: number | undefined): Promise<
     console.log("没有带与代码不符标记的条目。");
     return;
   }
-  const targets = limit === undefined ? all : all.slice(0, limit);
   const registry = loadRegistry();
   const names = namesOf(store);
+  const repoCache = new Map<string, { root: string; tools: RepoTools; head: string } | { skip: string }>();
+  const repoOf = (name: string | undefined): { root: string; tools: RepoTools; head: string } | { skip: string } => {
+    const key = name ?? "(未登记项目)";
+    const cached = repoCache.get(key);
+    if (cached) return cached;
+    const root = name ? (registry.find((e) => e.name === name)?.path ?? null) : null;
+    let info: { root: string; tools: RepoTools; head: string } | { skip: string };
+    if (!root) info = { skip: "找不到该记忆的本地项目仓库" };
+    else {
+      try {
+        const tools = new RepoTools(root);
+        const head = tools.head();
+        info = head ? { root, tools, head } : { skip: "项目仓库无法解析 HEAD" };
+      } catch {
+        info = { skip: `本地项目仓库不可用（${root}）` };
+      }
+    }
+    repoCache.set(key, info);
+    return info;
+  };
+  const targets: { p: Proposition; repo: { root: string; tools: RepoTools; head: string } }[] = [];
+  let skipped = 0;
+  for (const p of all) {
+    if (limit !== undefined && targets.length >= limit) break;
+    const info = repoOf(p.project_id === null ? undefined : names.get(p.project_id));
+    if ("skip" in info) { console.log(`跳过 [${short(p.id)}]：${info.skip}`); skipped++; continue; }
+    targets.push({ p, repo: info });
+  }
   const base = verifyChatBase();
   let wrote = 0;
-  let skipped = 0;
   let failed = 0;
-  const runOne = async (p: Proposition): Promise<void> => {
-    const name = p.project_id === null ? undefined : names.get(p.project_id);
-    const root = name ? registry.find((e) => e.name === name)?.path ?? null : null;
-    if (!root) { console.log(`跳过 [${short(p.id)}]：找不到该记忆的本地项目仓库`); skipped++; return; }
-    let tools: RepoTools;
-    try {
-      realpathSync(root);
-      tools = new RepoTools(root);
-    } catch {
-      console.log(`跳过 [${short(p.id)}]：本地项目仓库不可用（${root}）`);
-      skipped++;
-      return;
-    }
-    const head = tools.head();
-    if (!head) { console.log(`跳过 [${short(p.id)}]：项目仓库无法解析 HEAD`); skipped++; return; }
+  const runOne = async ({ p, repo }: { p: Proposition; repo: { root: string; tools: RepoTools; head: string } }): Promise<void> => {
     const client = trackingVerifyChat(base.chat, base.model);
     let result;
     try {
-      result = await verifyProposition(client.chat, tools, p);
+      result = await verifyProposition(client.chat, repo.tools, p);
     } catch (e) {
       console.log(`核验 [${short(p.id)}] 失败：${(e instanceof Error ? e.message : String(e)).split("\n")[0]}`);
       failed++;
+      intake.recordVerify(store.workDb, p.id, repo.head, `error:${e instanceof WorkFailure ? e.code : "network"}`, new Date());
       return;
     }
-    if (commitSingleVerify(store, p, head, result, client.model())) wrote++;
+    if (commitSingleVerify(store, p, repo.head, result, client.model())) wrote++;
   };
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(STALE_VERIFY_CONCURRENCY, targets.length) }, async () => {
     while (next < targets.length) await runOne(targets[next++]);
   }));
-  const left = all.length - targets.length;
+  const left = all.length - targets.length - skipped;
   console.log(`带标记 ${all.length} 条，这次处理 ${targets.length} 条：写核验事件 ${wrote} 条，跳过 ${skipped} 条，失败 ${failed} 条${left > 0 ? `，还剩 ${left} 条（用 --limit 继续）` : ""}`);
   if (wrote > 0) kickAfterWrite(store);
 }
@@ -1789,6 +1822,7 @@ function cmdArchive(argv: string[]): void {
   const store = open();
   try {
     const p = findByPrefix(store, positionals[0]);
+    if (values.reactivate && p.state === "superseded" && p.superseded_by) die(`这条旧条目被更正 [${short(p.superseded_by)}] 有效替代，不能直接恢复；要恢复就归档那条更正：ab archive ${short(p.superseded_by)}`);
     const found = detectHost();
     store.lifecycle(values.reactivate ? "reactivate" : "archive", p.id, found.ok ? (found.detection?.session_id ?? null) : null);
     console.log(`${values.reactivate ? "已恢复" : "已归档"} [${short(p.id)}] ${p.text}`);
@@ -3016,18 +3050,16 @@ const USAGE = `用法:
   ab recall [--hook] [文本…]            按文本检索相关记忆，或用 --hook 在会话首轮注入偏好
                                     --hook 从 stdin 读 JSON；第 2 轮起仅在条件命中时注入记忆线索
   ab search <关键词…> [--kind <种类>] [--project <项目名> | --all] [--archived]
-                                    每条一行：前 8 条完整正文，第 9–16 名截断；背景用 ab get <id>，原话加 --expand
+                                    默认页：最多 8 个主题各给一句最贴的总结或原句，没归主题的再列最多 4 条原句；带 --kind 或 --archived 时列条目（前 8 条完整，第 9–16 名截断）；背景用 ab get <id>，原话加 --expand
                                     在已登记项目目录里还会多出一段「其他项目里相近的」（相似度 ≥0.65 的前 3 条）
   ab search --scene <design,code,test,review> [--kind <种类>]
                                     不带 --kind：只列当前范围内用户确认的规则原句（全局在前、当前项目其次、其他项目最后），
                                     按需规则全部进触发器行（编号 + 开头几个字）；其余种类报条数，用 --kind 或关键词查；不再列主题
                                     带 --kind：列出该场景该种类的全部条目（含未确认；不和关键词、--archived 同用）
-  ab get <id 前缀>… [--expand]      看一条或多条：为什么、否掉的方案、详情正文、全部原话（带角色和时间），
-                                    再列双向关联（补充/合并/纠正/冲突，含已归档的）、所属主题、待确认的纠正、向量近邻；
-                                    编号可混用条目与主题（id 以 th 开头，列标题、范围和全部成员，成员前列知识要点）；
+  ab get <id 前缀>… [--expand]      默认给原句、触发/场景、详情正文、可信状态与警示和用前核对；--expand 再展开为什么、否掉的方案、全部原话（带角色和时间）、归属/依据/锚点/代码证据、所属主题、双向关联、向量近邻和当时对话；
+                                    编号可混用条目与主题（id 以 th 开头，列标题、范围和总结句，--expand 给全部句子和成员原句）；
                                     重复的只出一次；找不到或前缀不唯一时在该位置写一行说明，其余照常输出，退出码 1；
-                                    --expand 对每条展开记下时的原始讨论；原对话不在时先列库里存的原话
-                                    （Pensieve 导入条打开原 md 文件）
+                                    原对话不在时先列库里存的原话（Pensieve 导入条打开原 md 文件）
   ab verify --changed <项目> [--ref <git-ref>] [--run] [--dry-run] [--json]
                                     只读主干扫描变更，默认最多入队 20 条；--run 持租约同步核 3 条，--dry-run 不写入
   ab verify --stale [--limit N]     显式重核带"与代码不符"标记的条目（不自动开跑）；核出 holds 清掉标记不转正

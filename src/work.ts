@@ -71,7 +71,7 @@ export const RELATE_SIM = 0.7;
 export const RELATE_TOP = 3;
 export const RELATE_BATCH = 6;
 const MAX_RELATE_CALLS_PER_RUN = 10;
-const CORROBORATE_KINDS = new Set(["rule", "decision"]);
+const CORROBORATE_KINDS = new Set(["decision"]);
 const USER_BASES = new Set<Basis | undefined>(["user_directive", "user_confirmed"]);
 
 export interface WorkDeps {
@@ -705,8 +705,7 @@ export function admit(
       body.unreconciled = true;
       bucket = "unreconciled";
     } else if ((rel.type === "conflicts" || rel.type === "supersedes") && relTarget && relTarget.state === "active") {
-      body.supersedes = relTarget.id; // 未确认的纠正：只标"有待确认的纠正"，不盖掉旧条目（§9.2）
-      // 目标是 note 时保留候选自己的种类（§8.11.3 旧行为）；其他目标带详情的决定不强制改成目标种类
+      // 模型判出来的冲突/替代只是关系建议：只写 relation，不当成用户的显式纠正
       if (relTarget.kind !== "note") {
         try {
           checkBodyField(relTarget.kind, c.body);
@@ -716,7 +715,7 @@ export function admit(
           // 保留候选自己的种类
         }
       }
-      bucket = "corrections";
+      bucket = "proposals";
     } else {
       bucket = "proposals";
     }

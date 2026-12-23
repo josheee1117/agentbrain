@@ -133,7 +133,7 @@ export function summaryView(theme: Theme, proj: Projection, wrongProps: Readonly
   const memberSet = new Set(theme.members);
   const original = (id: string): SummaryViewItem => ({ source: "原句", text: proj.props.get(id)!.text, cites: [id] });
   const summary = theme.knowledge?.summary ?? null;
-  if (!summary) return members.map((p) => original(p.id));
+  if (!summary) return [...members.filter((p) => trustOf(p) === "user"), ...members.filter((p) => trustOf(p) !== "user")].map((p) => original(p.id));
 
   const out: SummaryViewItem[] = [];
   const originalSeen = new Set<string>();
