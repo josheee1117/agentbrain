@@ -86,8 +86,12 @@ function env() {
   const store = new Store(join(dir, "store.db"), join(dir, "index.db"));
   const pid = store.ensureProject("alpha");
   const clock = { t: Date.parse("2026-12-02T00:00:00Z") };
-  const put = (text: string, kind: "pitfall" | "rule" = "pitfall"): string =>
-    store.remember(pid, null, false, { kind, text, confirmed: false, origin: "extract", basis: "agent_inference", evidence: [], source });
+  const put = (text: string, kind: "pitfall" | "rule" = "pitfall"): string => {
+    const id = store.remember(pid, null, false, { kind, text, confirmed: false, origin: "extract", basis: "agent_inference", evidence: [], source });
+    // 事件时间也从假时钟来，不和真实时钟混用
+    store.workDb.prepare("UPDATE events SET ts=? WHERE id=?").run(new Date(clock.t).toISOString(), id);
+    return id;
+  };
   const join_ = (entry: string, theme: string, title?: string) => {
     const p = store.project().props.get(entry)!;
     const body: MemberBody = { theme, op: "join", project_id: pid, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(p), ...(title ? { title } : {}) };
@@ -191,7 +195,7 @@ test("P2a 手动 --run 核验时租约被接管：旧进程立刻收手，不写
 test("P2b 巡检核验时租约被接管：旧进程不写 verify，也不再跑生命周期（0 条 archive）", async () => {
   const e = env();
   await e.primed(1);
-  e.clock.t += 20 * DAY; // 抽取草稿都满 14 天零采纳：生命周期会去归档
+  e.clock.t += 30 * DAY; // 抽取草稿都满 30 天零采纳：生命周期会去归档
   const took = e.takeover();
   const chat = fakeChat(CONTRADICTED, { onVerify: (_, n) => { if (n === 1) took(); } });
   const lastRun = intake.meta(e.store.workDb, "last_run");
@@ -232,18 +236,18 @@ test("巡检的核验尊重截止时间：到点后不再开新的核验", async
   e.store.close();
 });
 
-/** 一条已确认旧条目和一条满 14 天、关系还没判的草稿；返回草稿 id。 */
+/** 一条已确认旧条目和一条满 30 天、关系还没判的草稿；返回草稿 id。 */
 function agedDraft(e: ReturnType<typeof env>): string {
   const c = e.put("已确认的旧规则 VEC_MIN_SIM", "pitfall");
   e.store.lifecycle("confirm", c, null);
   ensureRelateWatermark(e.store);
-  const d = e.put("满 14 天还没判关系的草稿 VEC_MIN_SIM");
-  e.clock.t += 20 * DAY;
+  const d = e.put("满 30 天还没判关系的草稿 VEC_MIN_SIM");
+  e.clock.t += 30 * DAY;
   return d;
 }
 const expiredArchive = (e: ReturnType<typeof env>, id: string) => e.events("archive").some((x) => x.target_id === id && x.body.reason === "expired");
 
-test("B1 关系判定出错：巡检不归档满 14 天的待判草稿，跳过生命周期；变更扫描之后的核验照做", async () => {
+test("B1 关系判定出错：巡检不归档满 30 天的待判草稿，跳过生命周期；变更扫描之后的核验照做", async () => {
   const e = env();
   const d = agedDraft(e);
   const [queuedItem] = e.items(1);
@@ -275,18 +279,18 @@ test("B1 关系排空撞墙钟（capped）：巡检同样不归档待判草稿",
   e.store.close();
 });
 
-test("关系排空干净做完：巡检照常跑生命周期（满 14 天零采纳的草稿归档）", async () => {
+test("关系排空干净做完：巡检照常跑生命周期（满 30 天零采纳的草稿归档）", async () => {
   const e = env();
   e.put("一条无关紧要的草稿 VEC_MIN_SIM");
   ensureRelateWatermark(e.store);
-  e.clock.t += 20 * DAY;
+  e.clock.t += 30 * DAY;
   const r = await runWork(e.deps(fakeChat(CONTRADICTED)), SWEEP);
   assert.ok(r.lifecycle);
   assert.ok(r.lifecycle!.archivedDrafts.length > 0);
   e.store.close();
 });
 
-test("P4 巡检先判关系、后跑生命周期：满 14 天的待判草稿先被判成“替代已确认条目”，不被先归档", async () => {
+test("P4 巡检先判关系、后跑生命周期：满 30 天的待判草稿先被判成“替代已确认条目”，不被先归档", async () => {
   const e = env();
   const d = agedDraft(e);
   requestWork(e.store);

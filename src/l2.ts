@@ -1231,13 +1231,26 @@ export function fold(rows: EventRow[]): Projection {
   }
   // 争议标记用最终的状态和确认再算一遍，和 visibility.modelDuplicatesOfConfirmed 同口径
   for (const id of modelDuplicateIds(props, relations)) props.get(id)!.disputed_by_duplicate = true;
-  // 草稿退场只看最终替代状态，不能让已被替代的草稿继续隐藏旧条目。
+  // 有更新标记（设计 2026-12-23 第 3 条修订）：旧条目有效、不是用户确认的，有同范围的有效新条目，
+  // 这一对最新判定是模型判的 supersedes，就在旧条目上挂最新新条目的编号。新条目是否确认、旧条目是代码核对还是
+  // 印证/采纳转正、是不是同一题里的第二个目标都一样；多条取最新。跨范围不挂（旧条目在别的范围可能仍成立）。
+  const markUpdated = (oldId: string, newId: string): void => {
+    const old = props.get(oldId), neu = props.get(newId);
+    if (!old || !neu || old.state !== "active" || neu.state !== "active" || old.project_id !== neu.project_id) return;
+    if (old.confirmed && (old.confirmed_by === null || old.confirmed_by === "user")) return;
+    const previous = old.superseded_draft ? props.get(old.superseded_draft) : undefined;
+    if (!previous || neu.seq > previous.seq) old.superseded_draft = neu.id;
+  };
+  for (const rel of relations) {
+    if (rel.outcome !== "supersedes" || rel.source === "user") continue;
+    markUpdated(rel.to, rel.from);
+  }
+  // 显式写在 remember.supersedes 上的旧草稿退场（手动更正/导入/收口）：保持原来的同范围草稿退场条件。
   for (const p of props.values()) {
-    if (p.state !== "active" || p.confirmed || !p.supersedes) continue;
+    if (p.state !== "active" || p.confirmed || !p.supersedes || p.supersedes_by_relate) continue;
     const target = props.get(p.supersedes);
     if (target?.state !== "active" || target.confirmed || target.origin !== "extract" || target.project_id !== p.project_id) continue;
-    const previous = target.superseded_draft ? props.get(target.superseded_draft) : undefined;
-    if (!previous || p.seq > previous.seq) target.superseded_draft = p.id;
+    markUpdated(target.id, p.id);
   }
   const conflict_pairs: ConflictPair[] = [];
   for (const rel of relations) {

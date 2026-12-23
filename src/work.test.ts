@@ -1294,7 +1294,7 @@ test("§12.6.12 无法核验只核一次；证据不足要等提交变了且过�
   assert.doesNotMatch(firstNew, new RegExp(old.slice(0, 8)), "没核过的排在重核前面");
 });
 
-test("四层生命周期：超 14 天零采纳的自动抽取草稿自动归档（可恢复），人工/收口未确认条目仍留在复审清单", async () => {
+test("四层生命周期：超 30 天零采纳的自动抽取草稿自动归档（可恢复），人工/收口未确认条目仍留在复审清单", async () => {
   const e = env();
   const id = unconfirmed(e, "很久以前的坑");
   const manualId = e.store.remember(e.pid, "s0", false, {

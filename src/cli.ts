@@ -1014,9 +1014,17 @@ function propWarningLines(store: Store, p: Proposition): string[] {
   const all = proj.props;
   const supersededBy = p.superseded_by ? all.get(p.superseded_by) : undefined;
   const updated = p.supersedes_by_relate && p.supersedes ? all.get(p.supersedes) : undefined;
+  const crossUpdate = p.state === "active" && !(p.confirmed && (p.confirmed_by === null || p.confirmed_by === "user"))
+    ? proj.relations
+      .filter((r) => r.outcome === "supersedes" && r.source !== "user" && r.to === p.id)
+      .map((r) => all.get(r.from))
+      .filter((n): n is Proposition => n !== undefined && n.state === "active" && n.project_id !== p.project_id)
+      .sort((a, b) => b.seq - a.seq)[0]
+    : undefined;
   return [
     p.expired ? `到期未确认，已归档（撤销用 ab archive --reactivate ${short(p.id)}）` : "",
     updated ? `更新了 [${short(updated.id)}]：${firstLine(updated.text, 60)}` : "",
+    crossUpdate ? `[${short(crossUpdate.id)}]（${SCOPE_LABEL(crossUpdate, namesOf(store))}）有更新的说法：${firstLine(crossUpdate.text, 60)}` : "",
     p.stale ? `与代码不符（HEAD ${p.stale.head.slice(0, 10)}）: ${p.stale.refs.map(codeRef).join("；")}（待用户核实：ab verify ${short(p.id)} 重核，ab confirm ${short(p.id)} 保留）` : "",
     p.state === "superseded" ? `已被替代${supersededBy ? `: [${short(supersededBy.id)}] ${supersededBy.text}` : ""}（要恢复旧条目用 ab archive --reactivate ${short(p.id)}）` : "",
     p.superseded_draft ? `有更新，以 [${short(p.superseded_draft)}] 为准（旧条目里还成立的内容自己补进新条目）` : "",
@@ -1126,8 +1134,10 @@ function precheckLine(store: Store, p: Proposition, registry: RegistryEntry[]): 
     const shown = refs.map((r, i) => states[i] === "present" ? `${where(r)}（还在）` : states[i] === "changed" ? `${where(r)}（已变）` : where(r)).join("、");
     line = `用前先核对代码：${shown}；对不上就改：${correct}`;
   } else {
-    line = `还没和代码核对过，用前先读代码；对不上就改：${correct}`;
-    // 从没核对过：没有核对记录，或上次只拿到证据不足/出错，没下结论
+    if (p.stale || last?.outcome === "contradicted") line = `上次核对和代码对不上，用前先读代码；对不上就改：${correct}`;
+    else if (last?.outcome.startsWith("inconclusive")) line = `核对过，没找到足够依据，用前先读代码；对不上就改：${correct}`;
+    else line = `还没和代码核对过，用前先读代码；对不上就改：${correct}`;
+    // 证据不足/出错仍是没下结论，继续排队；与代码不符已有结论，不重复排队
     shouldQueue = !last || last.outcome.startsWith("inconclusive") || last.outcome.startsWith("error:");
   }
   if (hasRepo && shouldQueue) {
@@ -1334,7 +1344,9 @@ async function cmdCorrect(argv: string[]): Promise<void> {
       },
     }));
     if (apps.length) store.commit(apps, () => {});
-    let out = `已纠正 [${short(id)}] 替代 [${short(old.id)}]: ${values.text}`;
+    let out = values.confirmed === true || (old.confirmed_by !== "user" && !old.redline)
+      ? `已纠正 [${short(id)}] 替代 [${short(old.id)}]: ${values.text}`
+      : `已写下更正 [${short(id)}]，旧条目 [${short(old.id)}] ${old.redline ? "是红线" : "是用户确认的"}，仍然有效；用户认可后 ab confirm ${short(id)} 才替代`;
     if (missingWorker) out += "\n未找到子代理会话记录";
     else if (source.transcript === null) out += "\n未找到会话记录，这条记忆没有可展开的来源。";
     if (!values.confirmed) out += `\n未确认：不进 brief，用户认可后 ab confirm ${short(id)}`;
@@ -1478,19 +1490,30 @@ async function runVerifyChanged(store: Store, project: string, values: VerifyFla
   else kickIfPending(store);
 }
 
-/** 核验模型客户端：读 <home>/extract.json 和钥匙串，返回 chat 与最近一次回话的模型名。 */
-function verifyChatClient(): { chat: Chat; model: () => string } {
+/** 核验模型底链：读 <home>/extract.json 和钥匙串。 */
+function verifyChatBase(): { chat: Chat; model: string } {
   const cfg = loadChatConfig(home());
   if ("error" in cfg) die(`核验模型配置不可用：${cfg.error}`);
   const base = chatChain(cfg, readKey, (c, k) => chatClient(c, k, undefined));
   if ("error" in base) die(`核验模型不可用：${base.message}`);
-  let model = base.model;
+  return base;
+}
+
+/** 给一条核验包一层独立的模型名记录：并发时每条各自记住实际用到的模型（备用渠道时是备用那个）。 */
+function trackingVerifyChat(base: Chat, initialModel: string): { chat: Chat; model: () => string } {
+  let model = initialModel;
   const chat: Chat = async (messages, opts) => {
-    const r = await base.chat(messages, opts);
+    const r = await base(messages, opts);
     if (r.model) model = r.model;
     return r;
   };
   return { chat, model: () => model };
+}
+
+/** 核验模型客户端：读 <home>/extract.json 和钥匙串，返回 chat 与最近一次回话的模型名。 */
+function verifyChatClient(): { chat: Chat; model: () => string } {
+  const base = verifyChatBase();
+  return trackingVerifyChat(base.chat, base.model);
 }
 
 /** ab verify <id>：当场核验一条，写下 verify 事件后唤醒重算。 */
@@ -1523,10 +1546,18 @@ async function runVerifySingle(store: Store, prefix: string, values: VerifyFlags
 }
 
 /** ab verify --stale [--limit N]：一条显式命令重核带"与代码不符"标记的条目（不自动开跑，当场调用模型）。 */
+const STALE_VERIFY_CONCURRENCY = 4;
+
 async function runVerifyStale(store: Store, limit: number | undefined): Promise<void> {
-  const all = [...store.project().props.values()]
+  const props = [...store.project().props.values()];
+  const lastAt = new Map(props.map((p) => {
+    const last = intake.lastVerify(store.workDb, p.id);
+    const ms = last ? Date.parse(last.at) : NaN;
+    return [p.id, Number.isFinite(ms) ? ms : 0] as const;
+  }));
+  const all = props
     .filter((p) => p.state === "active" && p.stale !== null && p.project_id !== null && p.kind !== "rule")
-    .sort((a, b) => a.seq - b.seq);
+    .sort((a, b) => lastAt.get(a.id)! - lastAt.get(b.id)! || a.seq - b.seq);
   if (!all.length) {
     console.log("没有带与代码不符标记的条目。");
     return;
@@ -1534,14 +1565,14 @@ async function runVerifyStale(store: Store, limit: number | undefined): Promise<
   const targets = limit === undefined ? all : all.slice(0, limit);
   const registry = loadRegistry();
   const names = namesOf(store);
-  const { chat, model } = verifyChatClient();
+  const base = verifyChatBase();
   let wrote = 0;
   let skipped = 0;
   let failed = 0;
-  for (const p of targets) {
+  const runOne = async (p: Proposition): Promise<void> => {
     const name = p.project_id === null ? undefined : names.get(p.project_id);
     const root = name ? registry.find((e) => e.name === name)?.path ?? null : null;
-    if (!root) { console.log(`跳过 [${short(p.id)}]：找不到该记忆的本地项目仓库`); skipped++; continue; }
+    if (!root) { console.log(`跳过 [${short(p.id)}]：找不到该记忆的本地项目仓库`); skipped++; return; }
     let tools: RepoTools;
     try {
       realpathSync(root);
@@ -1549,20 +1580,25 @@ async function runVerifyStale(store: Store, limit: number | undefined): Promise<
     } catch {
       console.log(`跳过 [${short(p.id)}]：本地项目仓库不可用（${root}）`);
       skipped++;
-      continue;
+      return;
     }
     const head = tools.head();
-    if (!head) { console.log(`跳过 [${short(p.id)}]：项目仓库无法解析 HEAD`); skipped++; continue; }
+    if (!head) { console.log(`跳过 [${short(p.id)}]：项目仓库无法解析 HEAD`); skipped++; return; }
+    const client = trackingVerifyChat(base.chat, base.model);
     let result;
     try {
-      result = await verifyProposition(chat, tools, p);
+      result = await verifyProposition(client.chat, tools, p);
     } catch (e) {
       console.log(`核验 [${short(p.id)}] 失败：${(e instanceof Error ? e.message : String(e)).split("\n")[0]}`);
       failed++;
-      continue;
+      return;
     }
-    if (commitSingleVerify(store, p, head, result, model())) wrote++;
-  }
+    if (commitSingleVerify(store, p, head, result, client.model())) wrote++;
+  };
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(STALE_VERIFY_CONCURRENCY, targets.length) }, async () => {
+    while (next < targets.length) await runOne(targets[next++]);
+  }));
   const left = all.length - targets.length;
   console.log(`带标记 ${all.length} 条，这次处理 ${targets.length} 条：写核验事件 ${wrote} 条，跳过 ${skipped} 条，失败 ${failed} 条${left > 0 ? `，还剩 ${left} 条（用 --limit 继续）` : ""}`);
   if (wrote > 0) kickAfterWrite(store);

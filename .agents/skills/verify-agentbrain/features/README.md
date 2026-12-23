@@ -7,7 +7,7 @@
 | inbox | [inbox.md](inbox.md) | 待用户确认高信号清单 `ab inbox`（7 类优先级含规则转正、`--noise` 低引用规则扫描、只读零写入）与主会话 `ab brief` 前 5 条展开 |
 | scene | [scene.md](scene.md) | 四场景标签（`design`/`code`/`test`/`review`，四种 kind 都能打）、用户确认规则全列（场景段硬上限 7000）+ 其余 `≤8` 条补位 + 按需触发器、`--on-demand` 与 `search --scene [--kind]` |
 | remember / search / get / correct | [memory.md](memory.md) | 显式记忆记录、纠正替代、混合检索与详情关联查看、模型产出记录（模型与提示词版本） |
-| stale 护栏与草稿退场 | [stale-guard.md](stale-guard.md) | 按确认来源停注或警告，confirm 清 stale，单条 verify 只读 ref，未确认 extract 草稿可逆退场 |
+| stale 护栏与草稿退场 | [stale-guard.md](stale-guard.md) | 按确认来源停注或警告，confirm 清 stale，单条 verify 只读 ref，`--stale` 按上次核对时间分批并发重核，同范围有更新标记与跨范围 get 提示，草稿可逆退场 |
 | 变更驱动重核 | [change-verify.md](change-verify.md) | 只读主干扫描、非祖先三分支、机械预筛、20 条入队上限、持租约同步消费和默认关闭的每日扫描 |
 | 锚点、决定核验与存量补锚点 | [anchors-decisions.md](anchors-decisions.md) | `anchors`/`anchor_head`、`--anchor`、跨仓锚点匹配与入队消费、决定首次核验不转正、离线补锚点脚本 |
 | 需求收口综合沉淀 | [synthesize.md](synthesize.md) | `ab synthesize` 结合 `--spec` 与 diff 提炼 ≤3 条带锚点未确认决定、`--dry-run` 零写库与草稿清理提示 |

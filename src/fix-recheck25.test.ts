@@ -103,8 +103,8 @@ function workEnv() {
   mkdirSync(dir);
   const store = new Store(join(dir, "store.db"), join(dir, "index.db"));
   const pid = store.ensureProject("alpha");
-  // 时钟放在 20 天后：自动抽取的草稿都满 14 天零采纳，巡检的生命周期会去归档它们
-  const clock = { t: Date.now() + 20 * 86_400_000 };
+  // 时钟放在 31 天后：自动抽取的草稿都超过 30 天零采纳，巡检的生命周期会去归档它们
+  const clock = { t: Date.now() + 31 * 86_400_000 };
   const put = (label: string) => store.remember(pid, null, false, { kind: "rule", text: `hook 命令写 node 绝对路径，路径要写全 ${label}`, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source });
   const deps = (chat: Chat, extra: Partial<WorkDeps> = {}): WorkDeps => ({
     store, now: () => new Date(clock.t), chat: { chat, model: "fake-llm" }, embedder: fakeEmbed,

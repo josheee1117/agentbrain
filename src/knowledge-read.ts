@@ -39,15 +39,17 @@ export function themesOfHits(proj: Projection, hitIds: readonly string[], inScop
     .map((x) => x.theme);
 }
 
-/** 总结行上的警示：依据条目里有冲突、待确认纠正、与代码不符时沿用现有标记。 */
+/** 总结行上的警示：依据条目里有冲突、待确认纠正、与代码不符或有更新时沿用现有标记。 */
 function summaryItemMarks(cites: readonly string[], props: ReadonlyMap<string, Proposition>): string {
   const cited = cites.map((id) => props.get(id)).filter((p): p is Proposition => p !== undefined);
   const conflictIds = [...new Set(cited.flatMap((p) => p.conflicts))];
   const corrIds = [...new Set(cited.flatMap((p) => p.pending_corrections))];
+  const updateIds = [...new Set(cited.flatMap((p) => p.superseded_draft && !cites.includes(p.superseded_draft) ? [p.superseded_draft] : []))];
   const stale = cited.some((p) => p.stale) ? "[与代码不符]" : "";
   const bits = [
     ...conflictIds.map((id) => `与 [${short(id)}] 冲突`),
     ...(corrIds.length ? [`有待确认的纠正 ${corrIds.map((id) => `[${short(id)}]`).join("")}`] : []),
+    ...updateIds.map((id) => `有更新，以 [${short(id)}] 为准`),
   ];
   return `${stale}${bits.length ? `（${bits.join("；")}）` : ""}`;
 }

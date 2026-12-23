@@ -654,3 +654,103 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
     store.close(); await new Promise<void>((resolve, reject) => server.close(e => e ? reject(e) : resolve())); rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("ab verify --stale：按上次核对时间从早到晚分批，limit 3 连跑两批不重复；同时核 4 条，假模型每次等 1 秒，8 条约 2 秒核完，每条记自己的模型名", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-stale-batch-")));
+  const home = join(dir, "home"), ab = join(dir, "ab"), repos = join(dir, "pm/repos"), repo = join(dir, "repo"), bin = join(dir, "bin");
+  for (const p of [home, ab, repos, repo, bin]) mkdirSync(p, { recursive: true });
+  writeFileSync(join(repos, "testrepo.md"), `- 路径：\`${repo}\`\n`);
+  writeFileSync(join(bin, "security"), '#!/bin/sh\ncase "$*" in *agentbrain-extract*|*agentbrain-embedding*) printf fixture-key;; *) exit 1;; esac\n');
+  chmodSync(join(bin, "security"), 0o755);
+  const env = { ...process.env, HOME: home, AB_HOME: ab, AGENTBRAIN_HOME: ab, AB_REGISTRY: repos, PATH: `${bin}:${process.env.PATH}`, PI_SESSION_ID: "", PI_SESSION_FILE: "", PI_INTERCOM_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_SESSION_ID: "", GEMINI_HOME: "", ANTIGRAVITY_APP_DATA_DIR: "", ANTIGRAVITY_CONVERSATION_ID: "" };
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { env, encoding: "utf8" }).trim();
+  git("init", "-q");
+  writeFileSync(join(repo, "store.ts"), "const CACHE_LIMIT = 42;\n");
+  git("add", ".");
+  git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init");
+  const head = git("rev-parse", "HEAD");
+  let holdsMode = false, primaryFail = false, delayMs = 0, inFlight = 0, maxInFlight = 0;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body) as { model?: string; messages?: { role: string; content: string | null }[] };
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      const text = (payload.messages ?? []).map((m) => m.content ?? "").join("\n");
+      if (primaryFail && payload.model === "stale-primary" && text.includes("主渠道失败条目")) { res.writeHead(500); res.end("primary failed"); return; }
+      if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+      const content = holdsMode
+        ? JSON.stringify({ verdict: "holds", evidence: [{ path: "store.ts", line_start: 1, line_end: 1, quote: "CACHE_LIMIT = 42" }] })
+        : JSON.stringify({ verdict: "inconclusive", evidence: [] });
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content } }], usage: { total_tokens: 10 } }));
+    } finally { inFlight--; }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+  writeFileSync(join(ab, "extract.json"), JSON.stringify({ baseUrl, model: "stale-primary", fallbacks: [{ baseUrl, model: "stale-backup" }] }));
+  const run = (...args: string[]) => new Promise<{ status: number | null; out: string; err: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, ...args], { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = "";
+    child.stdout.on("data", (b) => (out += b));
+    child.stderr.on("data", (b) => (err += b));
+    child.on("error", reject);
+    child.on("close", (status) => resolve({ status, out, err }));
+  });
+  const src = { host: null, session_id: null, transcript: null, anchor: null, summary: "stale batch" };
+  const seed = (items: { text: string; at: string }[]): string[] => {
+    const store = new Store(join(ab, "store.db"), join(ab, "index.db"));
+    const pid = store.ensureProject("testrepo");
+    const ids = items.map(({ text, at }) => {
+      const id = store.remember(pid, null, false, { kind: "pitfall", text, origin: "extract", confirmed: false, basis: "agent_inference", evidence: [], source: src });
+      store.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: id, body: { outcome: "contradicted", head, refs: [], model: "fixture" } }], () => {});
+      intake.recordVerify(store.workDb, id, head, "contradicted", new Date(at));
+      return id;
+    });
+    store.close();
+    return ids;
+  };
+  const short = (id: string) => id.slice(0, 8);
+  const verifiedIds = (out: string): string[] => [...out.matchAll(/核验 \[([0-9a-f]{8})\]/g)].map((m) => m[1]);
+  const base = Date.parse("2026-01-01T00:00:00Z");
+  const ids = seed(Array.from({ length: 8 }, (_, i) => ({ text: `分批条目-${i}`, at: new Date(base).toISOString() })));
+  const order = [3, 0, 7, 2, 5, 1, 6, 4];
+  const store0 = new Store(join(ab, "store.db"), join(ab, "index.db"));
+  order.forEach((idx, rank) => intake.recordVerify(store0.workDb, ids[idx], head, "contradicted", new Date(base + rank * 60_000)));
+  store0.close();
+  try {
+    const out1 = await run("verify", "--stale", "--limit", "3");
+    assert.equal(out1.status, 0, out1.err);
+    assert.deepEqual([...verifiedIds(out1.out)].sort(), order.slice(0, 3).map((i) => short(ids[i])).sort(), out1.out);
+    const out2 = await run("verify", "--stale", "--limit", "3");
+    assert.equal(out2.status, 0, out2.err);
+    assert.deepEqual([...verifiedIds(out2.out)].sort(), order.slice(3, 6).map((i) => short(ids[i])).sort(), out2.out);
+    assert.equal(new Set([...verifiedIds(out1.out), ...verifiedIds(out2.out)]).size, 6, "两批编号不重复");
+    holdsMode = true;
+    primaryFail = true;
+    delayMs = 1000;
+    maxInFlight = 0;
+    const batchIds = seed(Array.from({ length: 8 }, (_, i) => ({ text: i === 2 ? `主渠道失败条目：并发-${i}` : `并发条目-${i}`, at: new Date(Date.parse("2020-01-01T00:00:00Z") + i * 60_000).toISOString() })));
+    const started = Date.now();
+    const full = await run("verify", "--stale", "--limit", "8");
+    const elapsed = Date.now() - started;
+    assert.equal(full.status, 0, full.err);
+    assert.deepEqual(new Set(verifiedIds(full.out)), new Set(batchIds.map(short)), full.out);
+    assert.equal(verifiedIds(full.out).length, 8, full.out);
+    assert.equal(maxInFlight, 4, `同时最多 4 条，实际 ${maxInFlight}`);
+    assert.ok(elapsed >= 1500 && elapsed < 3800, `8 条并发核验应约 2 秒完成，实际 ${elapsed}ms`);
+    const checkStore = new Store(join(ab, "store.db"), join(ab, "index.db"));
+    try {
+      batchIds.forEach((id, i) => {
+        const row = checkStore.workDb.prepare("SELECT body FROM events WHERE kind='verify' AND target_id=? ORDER BY seq DESC LIMIT 1").get(id) as { body: string };
+        assert.equal(JSON.parse(row.body).model, i === 2 ? "stale-backup" : "stale-primary", `第 ${i} 条记录实际用的模型`);
+      });
+    } finally { checkStore.close(); }
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

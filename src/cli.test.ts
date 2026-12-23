@@ -451,6 +451,7 @@ test("ab correct：直接替代没确认过的旧条目、继承项目/适用情
   // ab correct 直接生效（不等新条目被确认）
   const corrOut = ok(["correct", old.slice(0, 8), "--text", "新坑：锁按账户分", "--summary", "纠正锁"]);
   const neu = idOf(corrOut);
+  assert.match(corrOut, new RegExp(`^已纠正 \\[${neu}\\] 替代 \\[${old.slice(0, 8)}\\]: 新坑：锁按账户分$`, "m"));
   const s2 = new Store(join(own, "store.db"), join(own, "index.db"));
   try {
     const props = s2.project().props;
@@ -467,8 +468,10 @@ test("ab correct：直接替代没确认过的旧条目、继承项目/适用情
   const s3 = new Store(join(own, "store.db"), join(own, "index.db"));
   try { assert.equal(s3.project().props.get(old)!.state, "active", "归档更正后旧条目恢复"); } finally { s3.close(); }
 
-  // 用户确认过的旧条目：照旧等用户确认新条目
-  const uNew = idOf(ok(["correct", userOld.slice(0, 8), "--text", "用户旧坑的更正", "--summary", "纠正"]));
+  // 用户确认过的旧条目：照旧等用户确认新条目，输出说清旧条目仍然有效
+  const uOut = ok(["correct", userOld.slice(0, 8), "--text", "用户旧坑的更正", "--summary", "纠正"]);
+  const uNew = idOf(uOut);
+  assert.match(uOut, new RegExp(`^已写下更正 \\[${uNew}\\]，旧条目 \\[${userOld.slice(0, 8)}\\] 是用户确认的，仍然有效；用户认可后 ab confirm ${uNew} 才替代$`, "m"), uOut);
   let chk = new Store(join(own, "store.db"), join(own, "index.db"));
   assert.deepEqual([chk.project().props.get(userOld)!.state, chk.project().props.get(userOld)!.pending_corrections.map((x) => x.slice(0, 8))], ["active", [uNew]]);
   chk.close();
@@ -478,7 +481,9 @@ test("ab correct：直接替代没确认过的旧条目、继承项目/适用情
   chk.close();
 
   // 代码核对过的旧条目也不是用户确认的：直接替代
-  const cNew = idOf(ok(["correct", codeOld.slice(0, 8), "--text", "代码旧坑的更正", "--summary", "纠正"]));
+  const cOut = ok(["correct", codeOld.slice(0, 8), "--text", "代码旧坑的更正", "--summary", "纠正"]);
+  const cNew = idOf(cOut);
+  assert.match(cOut, new RegExp(`^已纠正 \\[${cNew}\\] 替代 \\[${codeOld.slice(0, 8)}\\]: 代码旧坑的更正$`, "m"), cOut);
   chk = new Store(join(own, "store.db"), join(own, "index.db"));
   assert.equal(chk.project().props.get(codeOld)!.state, "superseded");
   chk.close();
@@ -487,8 +492,10 @@ test("ab correct：直接替代没确认过的旧条目、继承项目/适用情
   assert.equal(chk.project().props.get(codeOld)!.state, "active");
   chk.close();
 
-  // 红线旧条目不自动停用
-  const rNew = idOf(ok(["correct", redOld.slice(0, 8), "--text", "红线旧规则的更正", "--summary", "纠正"]));
+  // 红线旧条目不自动停用，输出说清是红线仍然有效
+  const rOut = ok(["correct", redOld.slice(0, 8), "--text", "红线旧规则的更正", "--summary", "纠正"]);
+  const rNew = idOf(rOut);
+  assert.match(rOut, new RegExp(`^已写下更正 \\[${rNew}\\]，旧条目 \\[${redOld.slice(0, 8)}\\] 是红线，仍然有效；用户认可后 ab confirm ${rNew} 才替代$`, "m"), rOut);
   chk = new Store(join(own, "store.db"), join(own, "index.db"));
   assert.deepEqual([chk.project().props.get(redOld)!.state, chk.project().props.get(redOld)!.pending_corrections.map((x) => x.slice(0, 8))], ["active", [rNew]]);
   chk.close();
@@ -501,6 +508,135 @@ test("ab correct：直接替代没确认过的旧条目、继承项目/适用情
   assert.match(ok(["get", draftOld.slice(0, 8)]), new RegExp(`有更新，以 \\[${draftNew.slice(0, 8)}\\] 为准`));
   assert.match(ok(["search", "被模型判成有更新的旧草稿"]), new RegExp(`\\[有更新，以 ${draftNew.slice(0, 8)} 为准\\]`));
   assert.match(ok(["get", draftNew.slice(0, 8)]), /更新了 \[[0-9a-f]{8}\]：被模型判成有更新的旧草稿/);
+});
+
+test("有更新标记补齐：模型判的替代挂最新新条，新条确认/旧条代码或印证转正/第二目标一样；跨范围只在 get 提示，用户确认照旧待确认", () => {
+  const own = join(dir, "mark-fill-home");
+  const s = new Store(join(own, "store.db"), join(own, "index.db"));
+  const pid = s.ensureProject("alpha");
+  const src0 = { host: null, session_id: null, transcript: null, anchor: null, summary: "fixture" };
+  const put = (text: string, projectId: string | null = pid) => s.remember(projectId, null, false, { kind: "pitfall", text, confirmed: false, origin: "extract", basis: "agent_inference", evidence: [], source: src0 });
+  const relate = (from: string, to: string) => s.commit([{ kind: "relate", project_id: pid, session_id: null, target_id: from, body: { outcome: "supersedes", target: to, reason: "模型建议", model: "fixture" } }], () => {});
+  const old1 = put("有更新的旧坑一：苹果");
+  const new1 = s.remember(pid, null, false, { kind: "pitfall", text: "已确认的新坑一：橘柚", confirmed: true, source: src0 });
+  relate(new1, old1);
+  const oldCode = put("代码核对转正的旧坑二：香蕉");
+  s.lifecycle("confirm", oldCode, null, { by: "code" });
+  const new2 = put("未确认的新坑二：葡萄");
+  relate(new2, oldCode);
+  const oldCorr = put("印证转正的旧坑三：西瓜");
+  s.lifecycle("confirm", oldCorr, null, { by: "corroboration", sessions: ["s1", "s2"] });
+  const new3 = put("未确认的新坑三：荔枝");
+  relate(new3, oldCorr);
+  const oldFirst = put("同一题第一个旧目标");
+  const oldSecond = put("同一题第二个旧目标：山竹");
+  const newMulti = put("同一题的新条目");
+  relate(newMulti, oldFirst);
+  relate(newMulti, oldSecond);
+  const oldMulti = put("被两条新条判替代的旧条目");
+  const newEarly = put("较早的新条目");
+  const newLate = put("最新的新条目");
+  relate(newEarly, oldMulti);
+  relate(newLate, oldMulti);
+  const oldGlobal = put("全局旧条目：橙子", null);
+  const newProj = put("项目新条目：柚子");
+  relate(newProj, oldGlobal);
+  const oldUser = s.remember(pid, null, false, { kind: "pitfall", text: "用户确认的旧坑：樱桃", confirmed: true, source: src0 });
+  const newSug = put("建议替代用户确认旧坑");
+  relate(newSug, oldUser);
+  s.close();
+  const out = (args: string[]) => { const r = ab(args, alpha, own); assert.equal(r.code, 0, r.err); return r.out; };
+  const get = (id: string) => out(["get", id.slice(0, 8)]);
+  assert.match(get(old1), new RegExp(`有更新，以 \\[${new1.slice(0, 8)}\\] 为准`));
+  assert.match(get(oldCode), new RegExp(`有更新，以 \\[${new2.slice(0, 8)}\\] 为准`));
+  assert.match(get(oldCorr), new RegExp(`有更新，以 \\[${new3.slice(0, 8)}\\] 为准`));
+  assert.match(get(oldSecond), new RegExp(`有更新，以 \\[${newMulti.slice(0, 8)}\\] 为准`));
+  assert.match(get(oldMulti), new RegExp(`有更新，以 \\[${newLate.slice(0, 8)}\\] 为准`));
+  assert.doesNotMatch(out(["brief"]), /代码核对转正的旧坑二/);
+  assert.match(out(["search", "代码核对转正的旧坑二"]), new RegExp(`有更新，以 ${new2.slice(0, 8)} 为准`));
+  const globalGet = get(oldGlobal);
+  assert.doesNotMatch(globalGet, /有更新，以 \[/);
+  assert.match(globalGet, new RegExp(`\\[${newProj.slice(0, 8)}\\]（alpha）有更新的说法：项目新条目：柚子`));
+  assert.doesNotMatch(out(["search", "全局旧条目"]), new RegExp(`有更新，以 ${newProj.slice(0, 8)} 为准`));
+  const userGet = get(oldUser);
+  assert.match(userGet, new RegExp(`模型建议替代本条 \\[${newSug.slice(0, 8)}\\]`));
+  assert.doesNotMatch(userGet, new RegExp(`有更新，以 \\[${newSug.slice(0, 8)}\\] 为准`));
+});
+
+test("主题总结句标记：只引用有更新的旧条目才加「有更新，以新编号为准」，已引用新条目或旧条目没有更新不加；搜索页和 ab get th 都带", async () => {
+  const own = join(dir, "summary-mark-home");
+  const s = new Store(join(own, "store.db"), join(own, "index.db"));
+  const pid = s.ensureProject("alpha");
+  const src0 = { host: null, session_id: null, transcript: null, anchor: null, summary: "fixture" };
+  const put = (text: string) => s.remember(pid, null, false, { kind: "pitfall", text, confirmed: false, origin: "extract", basis: "agent_inference", evidence: [], source: src0 });
+  const relate = (from: string, to: string) => s.commit([{ kind: "relate", project_id: pid, session_id: null, target_id: from, body: { outcome: "supersedes", target: to, reason: "模型建议", model: "fixture" } }], () => {});
+  const oldOnly = put("只引用旧条目的总结依据：青柠");
+  const newOnly = put("只引用新条目的依据：柠檬");
+  relate(newOnly, oldOnly);
+  const oldBoth = put("两个都引用的旧条目：蓝莓");
+  const newBoth = put("两个都引用的新条目：树莓");
+  relate(newBoth, oldBoth);
+  const plain = put("旧的没有更新：草莓");
+  for (const [i, id] of [oldOnly, newOnly, oldBoth, newBoth, plain].entries()) {
+    const p = s.project().props.get(id)!;
+    s.commit([{ kind: "member", project_id: pid, session_id: null, target_id: id, body: { theme: "th000001", op: "join", title: i === 0 ? "混合总结主题" : undefined, project_id: pid, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(p) } }], () => {});
+  }
+  const { publishKnowledge, publishSummary } = await import("./knowledge.ts");
+  publishKnowledge(s, "th000001", { fence: () => {} });
+  const basis = s.project().themes.get("th000001")!.knowledge!.basis;
+  publishSummary(s, "th000001", { lines: [
+    { text: "只引用旧的总结", cites: [oldOnly] },
+    { text: "新旧都引用的总结", cites: [oldBoth, newBoth] },
+    { text: "旧的平淡总结", cites: [plain] },
+  ], by: { model: "fixture", prompt_version: "p" } }, { fence: () => {}, run: "summarize-20261223000000-aaaa", basis });
+  s.close();
+  const out = (args: string[]) => { const r = ab(args, alpha, own); assert.equal(r.code, 0, r.err); return r.out; };
+  const searchOut = out(["search", "青柠"]);
+  assert.match(searchOut, new RegExp(`只引用旧的总结（有更新，以 \\[${newOnly.slice(0, 8)}\\] 为准）`), searchOut);
+  const themeOut = out(["get", "th000001"]);
+  const lines = themeOut.split("\n");
+  const onlyLine = lines.find((l) => l.includes("只引用旧的总结"))!;
+  assert.match(onlyLine, new RegExp(`有更新，以 \\[${newOnly.slice(0, 8)}\\] 为准`));
+  const bothLine = lines.find((l) => l.includes("新旧都引用的总结"))!;
+  assert.doesNotMatch(bothLine, /有更新，以/);
+  const plainLine = lines.find((l) => l.includes("旧的平淡总结"))!;
+  assert.doesNotMatch(plainLine, /有更新，以/);
+  assert.match(onlyLine, new RegExp(`\\[${oldOnly.slice(0, 8)}\\]$`));
+  assert.match(bothLine, new RegExp(`\\[${oldBoth.slice(0, 8)} ${newBoth.slice(0, 8)}\\]$`));
+});
+
+test("ab get 用前核对行按上次结果说：与代码不符没位置/证据不足/真没核对过/有位置四种末尾各一次", () => {
+  const own = join(dir, "precheck-last-home");
+  writeFileSync(join(alpha, "ok.ts"), "const OK = 1;\n");
+  const s = new Store(join(own, "store.db"), join(own, "index.db"));
+  const pid = s.ensureProject("alpha");
+  const src0 = { host: null, session_id: null, transcript: null, anchor: null, summary: "fixture" };
+  const put = (text: string) => s.remember(pid, null, false, { kind: "pitfall", text, origin: "extract", confirmed: false, source: src0 });
+  const staleNoPos = put("与代码不符但没有位置的坑");
+  s.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: staleNoPos, body: { outcome: "contradicted", head: "h1", refs: [], model: "fixture" } }], () => {});
+  intake.recordVerify(s.workDb, staleNoPos, "h1", "contradicted", new Date());
+  const inconclusive = put("证据不足的坑");
+  intake.recordVerify(s.workDb, inconclusive, "h1", "inconclusive:2", new Date());
+  const never = put("真没核对过的坑");
+  const withRef = put("有代码位置的坑");
+  s.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: withRef, body: { outcome: "verified", head: "h1", refs: [{ path: "ok.ts", line_start: 1, line_end: 1, quote: "OK = 1" }], model: "fixture" } }], () => {});
+  intake.recordVerify(s.workDb, withRef, "h1", "verified", new Date());
+  s.close();
+  const out = (id: string) => { const r = ab(["get", id.slice(0, 8)], alpha, own); assert.equal(r.code, 0, r.err); return r.out; };
+  const suffix = /；对不上就改：ab correct [0-9a-f]{8} --text <新内容> --summary <…>（写全：旧条目里还成立的也写进去）\n$/;
+  const staleOut = out(staleNoPos);
+  assert.match(staleOut, /与代码不符/);
+  assert.match(staleOut, /\n上次核对和代码对不上，用前先读代码；对不上就改：/);
+  assert.match(staleOut, suffix);
+  const incOut = out(inconclusive);
+  assert.match(incOut, /\n核对过，没找到足够依据，用前先读代码；对不上就改：/);
+  assert.match(incOut, suffix);
+  const neverOut = out(never);
+  assert.match(neverOut, /\n还没和代码核对过，用前先读代码；对不上就改：/);
+  assert.match(neverOut, suffix);
+  const refOut = out(withRef);
+  assert.match(refOut, /\n用前先核对代码：ok\.ts:1（还在）；对不上就改：ab correct /);
+  assert.match(refOut, suffix);
 });
 
 test("ab get 用前先核对代码：引用还在/已变/没核对过/代码之外/全局/规则/没有本地仓库，入队只在该入时入", () => {
@@ -2014,12 +2150,12 @@ test("§8.11 写入口：规则不能带正文、超长和密钥报错退出 1�
   const oldId = first.out.match(/\[([0-9a-f]{8})\]/)![1];
   const corr = ab(["correct", oldId, "--text", "新决定", "--summary", "纠正"], alpha, own);
   assert.equal(corr.code, 0, corr.err);
-  const newId = corr.out.match(/\[([0-9a-f]{8})\] 替代/)![1];
+  const newId = corr.out.match(/(?:已纠正|已写下更正) \[([0-9a-f]{8})\]/)![1];
   const g = ab(["get", newId], alpha, own).out;
   assert.doesNotMatch(g, /正文\n|旧方案|旧原因/, `纠正不继承旧详情：${g}`);
   const withBody = ab(["correct", oldId, "--text", "再改", "--summary", "纠正", "--body-file", bodyFile, "--alternative", "新方案::新原因"], alpha, own);
   assert.equal(withBody.code, 0, withBody.err);
-  const g2 = ab(["get", withBody.out.match(/\[([0-9a-f]{8})\] 替代/)![1], "--expand"], alpha, own).out;
+  const g2 = ab(["get", withBody.out.match(/(?:已纠正|已写下更正) \[([0-9a-f]{8})\]/)![1], "--expand"], alpha, own).out;
   assert.match(g2, /正文/);
   assert.match(g2, /新方案：新原因/);
 });
