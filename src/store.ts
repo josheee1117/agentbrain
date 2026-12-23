@@ -161,6 +161,10 @@ CREATE TABLE IF NOT EXISTS memory_report_ids(
   prop_id TEXT, verified INTEGER NOT NULL, title_mismatch INTEGER NOT NULL,
   PRIMARY KEY(host,session_id,anchor,short_id),
   FOREIGN KEY(host,session_id,anchor) REFERENCES memory_reports(host,session_id,anchor) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS summary_checks(
+  event_id TEXT NOT NULL, prop_id TEXT NOT NULL, judge TEXT NOT NULL, verdict TEXT NOT NULL, ts TEXT NOT NULL,
+  PRIMARY KEY(event_id, prop_id, judge));
+CREATE INDEX IF NOT EXISTS summary_checks_prop ON summary_checks(prop_id);
 `;
 
 /** 开发期的统计表（带 rank 列）结构不同，又只是可丢的 90 天统计：删掉重建，免得之后的写入和看板查询静默失败。 */
@@ -632,7 +636,7 @@ export class Store {
 
   /** 统计表：按记忆 id 删（别的会话引用过它的行也删，inject_log.cited_title 是模型抄的标题），再按会话删。写事务内调用。 */
   private deleteSessionStats(sessionId: string, scope: PurgeScope): void {
-    for (const [table, col] of [["prop_usage", "prop_id"], ["inject_log", "prop_id"], ["verify_attempts", "prop_id"], ["verify_queue", "prop_id"], ["memory_report_ids", "prop_id"]]) {
+    for (const [table, col] of [["prop_usage", "prop_id"], ["inject_log", "prop_id"], ["verify_attempts", "prop_id"], ["verify_queue", "prop_id"], ["memory_report_ids", "prop_id"], ["summary_checks", "prop_id"]]) {
       const del = this.db.prepare(`DELETE FROM ${table} WHERE ${col}=?`);
       for (const id of scope.props) del.run(id);
     }

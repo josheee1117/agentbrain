@@ -96,7 +96,7 @@ test("Truth Maintenance：ab relate --coexist / --refines 解除误报冲突且�
     check.close();
   }
 
-  const getOut = runCli(abHome, "get", b1.slice(0, 8));
+  const getOut = runCli(abHome, "get", b1.slice(0, 8), "--expand");
   assert.equal(getOut.status, 0, getOut.stderr);
   assert.match(getOut.stdout, /被它补充/);
   assert.doesNotMatch(getOut.stdout, /冲突（关系判定）/);

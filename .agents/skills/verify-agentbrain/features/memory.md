@@ -4,15 +4,15 @@
 - 显式记录记忆 (`ab remember --kind <rule|decision|pitfall|note> --text ... --summary ... [--confirmed] [--global] [--for-workers]`)
 - 场景标签 (`ab remember ... --scene design,code` / `ab tag <id> --scene design,code|none`；四种 kind 都能打)，brief 按场景加载见 [scene.md](scene.md)
 - 记忆纠正与替换 (`ab correct <id> --text ... --summary ... [--confirmed]`)
-- 混合检索 (`ab search <query> [--kind ...] [--project ...] [--archived]`)，前 8 条全文加关联关系，第 9 至 16 条单行显示
-- 详情与关联查看 (`ab get <id 前缀>… [--expand]`)，一次可给多个编号，条目与主题编号（`th…`）可混用，重复的只出一次；找不到或前缀不唯一的编号在它的位置写一行说明，其余照常输出，最后退出码 1；`inject_log` 只记打印出来的条目，主题不记。展示双向关联、待确认纠正、向量近邻与原始讨论出处；模型产出的条目另有一段「模型产出记录」（§8.10）
+- 混合检索 (`ab search <query> [--kind ...] [--project ...] [--archived]`)：默认页只列最多 8 个主题（按命中里排名最靠前的成员排序），每个主题一行标题加 1 句最贴的总结（依据里命中排名最高的那句）和方括号依据编号；没归主题的命中最多 4 条原句。原句标「（原句）」，有冲突、待确认纠正、与代码不符沿用现有标记；带 `--kind` 或 `--archived` 时照旧列条目（前 8 条全文、第 9 至 16 条单行）。给出总结句时依据条目各记一行 `summary`，打印原句的条目记 `search`，没打印的不记
+- 详情与关联查看 (`ab get <id 前缀>… [--expand]`)，一次可给多个编号，条目与主题编号（`th…`）可混用，重复的只出一次；找不到或前缀不唯一的编号在它的位置写一行说明，其余照常输出，最后退出码 1。条目默认只给编号行、原句、适用情形（触发/场景）、详情（正文）、可信状态（确认），以及到期、与代码不符、被替代、冲突、待确认纠正、疑似重复的警示和操作提示；来由（为什么、写入、来源、模型产出记录）、否掉的方案、原话、代码锚点与证据、所属主题、关联、近邻、当时对话放在 `--expand`，默认末尾一行写明 `--expand` 能看到什么。主题 `ab get th…` 给标题、全部句子和依据编号，`--expand` 再加成员原句。展示待确认纠正、向量近邻与原始讨论出处
 - 冲突按对双向列出，不混入待确认纠正。判定与归档恢复验收见 [conflicts.md](conflicts.md)。
 - 生命周期操作包括 `ab confirm`、`ab archive [--reactivate]` 和 `ab guidance`。`ab tag --redline` 只接受用户确认的条目，最多 15 条有效红线。自动转正条目可用 `ab confirm` 更新为用户确认，再标红线。
 - `ab lifecycle [--dry-run] [--json]` 应用或预览自动转正、按需降级和草稿归档。实盘采纳要求至少 1 个会话引用且引用或打开过的会话 ≥2。已确认机器条目的零采纳降级要求打开 `cite`。
 
 ## How to get to it (user POV)
 - 用户明确要求记录某条结论时执行 `ab remember --confirmed ...`
-- 检索相关知识执行 `ab search <关键词>`（单 41 起先列命中条目所在的主题，每条一行：主题 id、标题、要点数，标脏时“更新中”。`--scene` 不再列主题：不带 `--kind` 只列用户确认的规则原句，其余种类报条数；见 [scene.md](scene.md)。主题详情 `ab get <主题 id>`）
+- 检索相关知识执行 `ab search <关键词>`（默认页列主题标题、条数（成员数，标脏时带“更新中”）、最贴的一句总结及依据；没归主题的列原句。`--scene` 不再列主题：不带 `--kind` 只列用户确认的规则原句，其余种类报条数；见 [scene.md](scene.md)。主题详情 `ab get <主题 id>`）
 - 查看某条记忆的来源背景与邻近关联执行 `ab get <id 前缀> [<id 前缀>…]`
 - 纠正已被推翻的旧记忆执行 `ab correct <id> ...`
 
@@ -32,3 +32,5 @@
 - 纯向量通道依赖 embedding API key，无 key 时自动降级为 FTS5 全文搜索
 - 这一段按条件出现：手工 `ab remember` 的条目没有它；旧库缺字段的抽取条目、`ab curate --apply` 改写的条目有它但值显示「未记录」（不补造，§8.10）
 - 提示词版本是实发系统提示词全文的 SHA-256 前 12 位；旧话题事件的 `topic.model` / `topic.prompt_version` 原样读出，不回填
+- `ab get` 默认输出末尾有一行「更多用 ab get <id> --expand 看：来由、否掉的方案、原话、关联、近邻、当时对话」；原话、否掉的方案、锚点、模型产出记录、归属说明和所属主题都要 `--expand`
+- `inject_log` 的 `summary` 行只算送到过：`ab lifecycle` 的采纳与注入次数统计都排除它；引用扫描优先取非 `summary` 的交付行，再按时间取最近

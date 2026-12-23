@@ -164,6 +164,9 @@ const HOOK_STOP_TOKENS = new Set([
 /** 含中文虚词/代词/方位量词的跨边界二字切分（如“的改”“用的”“对我”）不算领域区分词。 */
 const CJK_PARTICLE_CHAR = /[的了着过之与及或而对在把被给让跟从到向于为以因按由是有无会能可要就都也还又再只先不没别很更最这那你我他她它咱啥谁哪各每上下左右前后里外中内次个条项点处份种些]/;
 
+/** 每轮提醒里没主题的条目取原句前这么多字。 */
+export const TRIGGER_TEXT_CHARS = 36;
+
 export const HOOK_TRIGGER_TUNING = {
   MIN_PROMPT_CHARS: 14,
   MIN_QUERY_TOKENS: 3,
@@ -269,7 +272,12 @@ export function conditionalTriggerHint(
   if (!scored.length) return { block: "", ids: [] };
   scored.sort((a, b) => b.score - a.score || b.p.seq - a.p.seq);
   const top = scored.slice(0, T.MAX_HINTS);
-  const items = top.map(({ p, terms }) => `[${short(p.id)}] ${KIND_LABEL[p.kind]}（线索：${terms.join("、")}）`).join("；");
+  const triggerLabel = (p: Proposition): string => {
+    const theme = p.themes.map((id) => proj.themes.get(id)).find((t): t is NonNullable<typeof t> => t !== undefined);
+    if (theme) return theme.title;
+    return [...p.text.replace(/\s+/g, " ").trim()].slice(0, TRIGGER_TEXT_CHARS).join("");
+  };
+  const items = top.map(({ p }) => `[${short(p.id)}] ${triggerLabel(p)}`).join("；");
   const cmd = `ab get ${top.map(({ p }) => short(p.id)).join(" ")}`;
   return {
     block: `<agentbrain-recall>\n命中关联记忆线索：${items} → 动手前先跑 \`${cmd}\` 读原文。\n</agentbrain-recall>\n`,

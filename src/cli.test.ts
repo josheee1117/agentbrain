@@ -9,7 +9,7 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { SCHEMA_VERSION } from "./store.ts";
+import { Store, SCHEMA_VERSION } from "./store.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-cli-")));
 const home = join(dir, "store");
@@ -311,8 +311,10 @@ test("search、get、archive 基本流程", () => {
 
   const g = ab(["get", id], beta);
   assert.match(g.out, /别在 alpha 里用全局锁/);
-  assert.match(g.out, /讨论锁/);
+  assert.doesNotMatch(g.out, /讨论锁/, "来源放 --expand");
+  assert.match(g.out, /--expand/);
   const expanded = ab(["get", id, "--expand"], beta);
+  assert.match(expanded.out, /讨论锁/);
   assert.match(expanded.out, /fixture 用户原话/);
   assert.ok(expanded.out.indexOf("fixture 用户原话") < expanded.out.indexOf("fixture 助手回复"));
 
@@ -420,7 +422,7 @@ test("--from-worker 格式错误报错；找不到的子会话仍记下且来源
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /未找到子代理会话记录/);
   const id = r.out.match(/\[([0-9a-f]{8})\]/)![1];
-  const g = ab(["get", id], alpha);
+  const g = ab(["get", id, "--expand"], alpha);
   assert.match(g.out, /（pi）（没有可展开的对话记录）（经 pi 主会话转记）/);
 });
 
@@ -474,7 +476,7 @@ test("没有 embedding 配置：search 提示仅全文检索，status 报不可�
   const corrected = ab(["correct", id, "--text", "无配置也纠正", "--summary", "降级"], alpha);
   assert.equal(corrected.code, 0, corrected.err);
   assert.match(corrected.out, /\n向量未更新：.*embedding\.json\n$/);
-  assert.match(ab(["get", id], alpha).out, /\n相关: 近邻不可用，这条还没有向量\n$/);
+  assert.match(ab(["get", id, "--expand"], alpha).out, /\n相关: 近邻不可用，这条还没有向量\n/);
   assert.equal(existsSync(keyRead), false);
 });
 
@@ -500,8 +502,8 @@ test("假 embedding：remember/correct 同步、search 混合、status 数量、
   const neighbor = run(["remember", "--confirmed", "--kind", "note", "--text", "猫粮放在柜子里", "--summary", "近邻"]);
   const neighborId = neighbor.out.match(/\[([0-9a-f]{8})\]/)![1];
   const correctedId = corrected.out.match(/\[([0-9a-f]{8})\]/)![1];
-  const got = run(["get", correctedId]).out;
-  assert.match(got, new RegExp(`\\n相关（向量近邻）:\\n  \\[${neighborId}\\] alpha 事实\\[用户确认\\]: 猫粮放在柜子里（1\\.00）\\n$`));
+  const got = run(["get", correctedId, "--expand"]).out;
+  assert.match(got, new RegExp(`\\n相关（向量近邻）:\\n  \\[${neighborId}\\] alpha 事实\\[用户确认\\]: 猫粮放在柜子里（1\\.00）\\n`));
   // §11.6 (ii)：被替代的旧条目在"关联"里列一行并标状态，但不当近邻
   assert.match(got, /\n关联:\n  纠正了 \[[0-9a-f]{8}\]（已被替代） alpha 事实\[用户确认\]: 猫咪很可爱\n/);
   assert.doesNotMatch(got.slice(got.indexOf("相关（向量近邻）")), /猫咪很可爱/, "已被替代的旧条目只出现在关联里，不当近邻");
@@ -748,13 +750,13 @@ test("关联双向显示：被补充、合并自（对方已归档，标状态�
   assert.doesNotMatch(s.out, /^  关联: /m, "search 不再展开关联行（§8.11.4 2026-12-01）");
   assert.doesNotMatch(s.out, new RegExp(`^\\s*\\[${id8(c)}\\]`, "m"), "已归档的 c 不变成结果行（全文行和第 9–16 名一行版都不算）");
 
-  const g = ab(["get", id8(a)], alpha, own);
+  const g = ab(["get", id8(a), "--expand"], alpha, own);
   assert.equal(g.code, 0, g.err);
   assert.match(g.out, new RegExp(`\\n关联:\\n(  .*\\n)*  被它补充 \\[${id8(b)}\\] alpha 决定\\[用户确认\\]: 缓存层 Redis 的过期时间定为 300 秒`));
   assert.match(g.out, new RegExp(`  合并自 \\[${id8(c)}\\]（已归档） alpha 决定\\[用户确认\\]: 缓存层用 Redis 做方案甲的旧说法`));
   assert.equal(g.out.split(`[${id8(b)}]`).length - 1, 1, "关联里列过的不再在邻近块里重复");
 
-  const gc = ab(["get", id8(c)], alpha, own);
+  const gc = ab(["get", id8(c), "--expand"], alpha, own);
   assert.equal(gc.code, 0, gc.err);
   assert.match(gc.out, new RegExp(`  已并入 \\[${id8(a)}\\] alpha 决定\\[用户确认\\]: 缓存层采用 Redis 方案甲`));
   assert.match(gc.out, new RegExp(`撤销用 ab archive --reactivate ${id8(c)}`));
@@ -770,7 +772,7 @@ test("搜索结果只给关联数，ab get 全部列出", async () => {
   assert.equal(s.code, 0, s.err);
   const row = s.out.split("\n").find((l) => l.startsWith(`[${a.slice(0, 8)}]`))!;
   assert.match(row, /（关联 4，ab get 看）$/, s.out);
-  const g = ab(["get", a.slice(0, 8)], alpha, own).out;
+  const g = ab(["get", a.slice(0, 8), "--expand"], alpha, own).out;
   for (const x of subs) assert.match(g, new RegExp(`  被它补充 \\[${x.slice(0, 8)}\\]`));
 });
 
@@ -788,7 +790,7 @@ test("冲突两边都显示；被确认的纠正替代后，新条和旧条（�
   assert.match(s.out, new RegExp(`与 \\[${id8(a)}\\] 冲突`));
   assert.match(s.out, new RegExp(`与 \\[${id8(b)}\\] 冲突`), "两端都要看到对方");
   assert.match(s.out.split("\n").find((l) => l.startsWith(`[${id8(fix)}]`))!, /（关联 1，ab get 看）$/, s.out);
-  const g = ab(["get", id8(old)], alpha, own);
+  const g = ab(["get", id8(old), "--expand"], alpha, own);
   assert.equal(g.code, 0, g.err);
   assert.match(g.out, new RegExp(`  被它纠正 \\[${id8(fix)}\\] alpha 决定\\[用户确认\\]: 队列消费者改用 4 线程`));
 });
@@ -813,7 +815,7 @@ test("search 第 9–16 名的一行版也带冲突标记：冲突留在行内�
   const ids = Array.from({ length: 12 }, (_, i) => put(`灰度开关第${i + 1}号规定`));
   for (const id of ids) relate(id, "conflicts", other);
   store.close();
-  const s = ab(["search", "灰度开关"], alpha, own);
+  const s = ab(["search", "灰度开关", "--kind", "decision"], alpha, own);
   assert.equal(s.code, 0, s.err);
   const lines = s.out.split("\n");
   const head = lines.findIndex((l) => l === "更多（第 9–12 名）:");
@@ -828,7 +830,7 @@ test("search 前 8 条一行完整正文，第 9–16 名一行截断，再往�
   const long = "，后面还有很长很长的一段说明文字用来检查一行显示会截断而不是整段铺开".repeat(3);
   const ids = Array.from({ length: 18 }, (_, i) => put(`灰度开关第${i + 1}号规定${long}`, { why: `理由${i + 1}` }));
   store.close();
-  const s = ab(["search", "灰度开关"], alpha, own);
+  const s = ab(["search", "灰度开关", "--kind", "decision"], alpha, own);
   assert.equal(s.code, 0, s.err);
   const lines = s.out.split("\n");
   const full = lines.filter((l) => /^\[[0-9a-f]{8}\]/.test(l));
@@ -1840,10 +1842,10 @@ test("§8.11 remember --body-file / --alternative 写入；ab get 按 text、why
       { anchor: "u2", role: "user", quote_sha256: "h2", quote: "那就上 Redis 吧" },
     ] });
   s.close();
-  const g = ab(["get", withQuote.slice(0, 8)], alpha, own);
+  const g = ab(["get", withQuote.slice(0, 8), "--expand"], alpha, own);
   assert.equal(g.code, 0, g.err);
   const out = g.out;
-  const order = ["为什么: 单机内存扛不住峰值", "继续单机内存", "过期 300 秒", "原话"];
+  const order = ["过期 300 秒", "为什么: 单机内存扛不住峰值", "继续单机内存", "原话"];
   const at = order.map((x) => out.indexOf(x));
   assert.ok(at.every((i) => i >= 0), `缺内容：${out}`);
   assert.deepEqual([...at].sort((a, b) => a - b), at, `顺序不对：${out}`);
@@ -1882,7 +1884,7 @@ test("§8.11 写入口：规则不能带正文、超长和密钥报错退出 1�
   assert.doesNotMatch(g, /正文\n|旧方案|旧原因/, `纠正不继承旧详情：${g}`);
   const withBody = ab(["correct", oldId, "--text", "再改", "--summary", "纠正", "--body-file", bodyFile, "--alternative", "新方案::新原因"], alpha, own);
   assert.equal(withBody.code, 0, withBody.err);
-  const g2 = ab(["get", withBody.out.match(/\[([0-9a-f]{8})\] 替代/)![1]], alpha, own).out;
+  const g2 = ab(["get", withBody.out.match(/\[([0-9a-f]{8})\] 替代/)![1], "--expand"], alpha, own).out;
   assert.match(g2, /正文/);
   assert.match(g2, /新方案：新原因/);
 });
@@ -1970,7 +1972,7 @@ test("§8.11.3 归属显示：project_unresolved 的条目在 search、跨项目
   assert.ok(crossLine, search.out);
   assert.match(crossLine!, /\[归属未定\]/, `跨项目段也要标：${crossLine}`);
 
-  const g = ab(["get", here.slice(0, 8)], alpha, own);
+  const g = ab(["get", here.slice(0, 8), "--expand"], alpha, own);
   assert.equal(g.code, 0, g.err);
   assert.match(g.out, /\[归属未定\]/, g.out);
   assert.match(g.out, /会话在 alpha，抽取没能确认归属/, "ab get 要说清为什么标归属未定");
@@ -1995,10 +1997,10 @@ test("§8.11.3 归属显示：成功跨项目归属的条目，ab get 多一行�
     value: { session_project: "alpha", flags: [] },
   });
   s.close();
-  const g = ab(["get", cross.slice(0, 8)], alpha, own);
+  const g = ab(["get", cross.slice(0, 8), "--expand"], alpha, own);
   assert.equal(g.code, 0, g.err);
   assert.match(g.out, /^归属: 会话在 alpha，抽取判定归属 beta$/m, g.out);
-  const g2 = ab(["get", same.slice(0, 8)], alpha, own);
+  const g2 = ab(["get", same.slice(0, 8), "--expand"], alpha, own);
   assert.doesNotMatch(g2.out, /^归属: /, `同项目不显示归属行：${g2.out}`);
 });
 // ---------- round3：导入正文长度按脱敏后判、ab get 提示正文未入库 ----------
@@ -2094,3 +2096,157 @@ test("brief 放不下的整条跳过，不硬截断结尾", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("ab search 默认页：主题最多 8 个、每主题 1 句最贴的总结和依据、没归主题最多 4 条原句、给出总结记 summary", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-cli-search-view-")));
+  const own = join(base, "home");
+  const cwd = join(base, "alpha");
+  const reg = join(base, "repos");
+  const fake = join(base, "fakehome");
+  for (const d of [cwd, reg, fake]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(reg, "alpha.md"), `- 路径：\`${cwd}\`\n`);
+  const run = (args: string[]) => {
+    const r = spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: "utf8", env: { ...process.env, AB_HOME: own, AGENTBRAIN_HOME: own, AB_REGISTRY: reg, HOME: fake, PI_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "" } });
+    return { out: r.stdout ?? "", err: r.stderr ?? "", code: r.status ?? -1 };
+  };
+  const s = new Store(join(own, "store.db"), join(own, "index.db"));
+  const { relateInput } = await import("./l2.ts");
+  const { publishKnowledge, publishSummary } = await import("./knowledge.ts");
+  const pid = s.ensureProject("alpha");
+  const src = { host: "claude" as const, session_id: null, transcript: null, anchor: null, summary: "搜索页" };
+  const put = (text: string) => s.remember(pid, null, false, { kind: "note", text, confirmed: false, origin: "extract" as const, basis: "user_directive" as const, evidence: [], source: src });
+  const join_ = (entry: string, theme: string, title?: string) => {
+    const p = s.project().props.get(entry)!;
+    s.commit([{ kind: "member", project_id: pid, session_id: null, target_id: entry, body: { theme, op: "join", project_id: pid, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(p), ...(title ? { title } : {}) } }], () => {});
+  };
+  // 一个带总结的主题：两句依据不同的成员，命中谁就选那句
+  const m1 = put("独有总结词一"), m2 = put("独有总结词二"), m3 = put("独有总结词三");
+  join_(m1, "th000001", "总结主题");
+  join_(m2, "th000001");
+  join_(m3, "th000001");
+  publishKnowledge(s, "th000001", { fence: () => {} });
+  const k1 = s.project().themes.get("th000001")!.knowledge!;
+  publishSummary(s, "th000001", { lines: [{ text: "规则一", cites: [m1] }, { text: "规则二", cites: [m2] }], by: { model: "fixture", prompt_version: "p" } }, { fence: () => {}, run: "summarize-20261223000000-aaaa", basis: k1.basis });
+  // 没有总结的主题：打印原句
+  const plain = put("无总结主题词");
+  join_(plain, "th000002", "原句主题");
+  publishKnowledge(s, "th000002", { fence: () => {} });
+  // 10 个主题抢 8 个位置
+  for (let i = 0; i < 10; i++) {
+    const id = `th00010${i}`;
+    const e = put(`多主题搜索词 第${i}号`);
+    join_(e, id, `多主题${i}`);
+    publishKnowledge(s, id, { fence: () => {} });
+  }
+  // 没归主题的 6 条
+  for (let i = 0; i < 6; i++) put(`未归主题搜索词 第${i}条`);
+  s.close();
+
+  const picked = run(["search", "独有总结词二"]);
+  assert.equal(picked.code, 0, JSON.stringify(picked));
+  assert.match(picked.out, /^主题和最贴的一条（总结是模型写的，方括号里是依据，拿不准就 ab get 打开；ab get <主题 id> 看全部）:$/m, picked.out);
+  assert.match(picked.out, /^\[th000001\] 总结主题（3 条）$/m, picked.out);
+  assert.match(picked.out, /^  - 规则二 \[[0-9a-f]{8}\]$/m, picked.out);
+  assert.doesNotMatch(picked.out, /^  - 规则一/m, "按命中成员选依据里排名最高的那句");
+  const db = new DatabaseSync(join(own, "store.db"));
+  const summaryRows = db.prepare("SELECT prop_id FROM inject_log WHERE path='summary'").all() as { prop_id: string }[];
+  db.close();
+  assert.deepEqual(summaryRows.map((r) => r.prop_id), [m2], "给出总结句时依据条目各记一行 summary");
+
+  const plainOut = run(["search", "无总结主题词"]).out;
+  assert.match(plainOut, /无总结主题词.*（原句）/, plainOut);
+
+  const many = run(["search", "多主题搜索词"]).out;
+  const themeLines = many.split("\n").filter((l) => /^\[th/.test(l));
+  assert.equal(themeLines.length, 8, `主题最多 8 个：\n${many}`);
+
+  const before = new DatabaseSync(join(own, "store.db"));
+  const searchBefore = (before.prepare("SELECT COUNT(*) AS n FROM inject_log WHERE path='search'").get() as { n: number }).n;
+  before.close();
+  const unthemed = run(["search", "未归主题搜索词"]);
+  assert.equal(unthemed.code, 0, unthemed.err);
+  assert.match(unthemed.out, /^没归主题的:$/m, unthemed.out);
+  const rows = unthemed.out.split("\n").filter((l) => /^\[[0-9a-f]{8}\]/.test(l));
+  assert.equal(rows.length, 4, `没归主题最多 4 条：\n${unthemed.out}`);
+  const db2 = new DatabaseSync(join(own, "store.db"));
+  const searchAfter = (db2.prepare("SELECT COUNT(*) AS n FROM inject_log WHERE path='search'").get() as { n: number }).n;
+  db2.close();
+  assert.equal(searchAfter - searchBefore, 4, "只记打印出来的原句条目，没打印的不记");
+});
+
+test("ab get 条目默认精简到原句/适用情形/详情/可信状态和六类警示，--expand 给全其余内容", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-cli-get-view-")));
+  const own = join(base, "home");
+  const cwd = join(base, "alpha");
+  const reg = join(base, "repos");
+  const fake = join(base, "fakehome");
+  for (const d of [cwd, reg, fake]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(reg, "alpha.md"), `- 路径：\`${cwd}\`\n`);
+  const run = (args: string[]) => {
+    const r = spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: "utf8", env: { ...process.env, AB_HOME: own, AGENTBRAIN_HOME: own, AB_REGISTRY: reg, HOME: fake, PI_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "" } });
+    return { out: r.stdout ?? "", err: r.stderr ?? "", code: r.status ?? -1 };
+  };
+  const s = new Store(join(own, "store.db"), join(own, "index.db"));
+  const pid = s.ensureProject("alpha");
+  const src = { host: "pi" as const, session_id: "s", transcript: null, anchor: "a", summary: "详情" };
+  const rich = s.remember(pid, "s", false, {
+    kind: "decision", text: "详情条目", why: "为什么在这里", trigger: "当要做这件事时", confirmed: true,
+    body: "这里是正文详情", alternatives: [{ option: "旧方案", rejected_because: "不合适" }],
+    source: src, evidence: [{ anchor: "u1", role: "user", quote_sha256: "h1", quote: "这是原话", said_at: "2026-12-01T00:00:00Z" }],
+  });
+  // 六类警示
+  const c1 = s.remember(pid, "s", false, { kind: "rule", text: "冲突甲", confirmed: true, source: src });
+  const c2 = s.remember(pid, "s", false, { kind: "rule", text: "冲突乙", confirmed: true, source: src });
+  const pOld = s.remember(pid, "s", false, { kind: "rule", text: "旧规则", confirmed: true, source: src });
+  const pNew = s.remember(pid, "s", false, { kind: "rule", text: "待确认新规则", confirmed: false, supersedes: pOld, source: src });
+  const staleId = s.remember(pid, "s", false, { kind: "pitfall", text: "代码已变的坑", confirmed: true, source: src });
+  const supOld = s.remember(pid, "s", false, { kind: "rule", text: "被替代旧规则", confirmed: true, source: src });
+  const supNew = s.remember(pid, "s", false, { kind: "rule", text: "替代新规则", confirmed: true, supersedes: supOld, source: src });
+  const expiredId = s.remember(pid, "s", false, { kind: "pitfall", text: "过期条目", confirmed: false, origin: "extract" as const, source: src });
+  const d1 = s.remember(pid, "s", false, { kind: "rule", text: "疑似重复甲", confirmed: true, source: src });
+  const d2 = s.remember(pid, "s", false, { kind: "rule", text: "疑似重复乙", confirmed: true, source: src });
+  const relateEv = (from: string, to: string, outcome: string) => ({ kind: "relate" as const, project_id: pid, session_id: null, target_id: from, body: { outcome, target: to, reason: "夹具", model: "fixture" } });
+  s.commit([
+    relateEv(c2, c1, "conflicts"),
+    relateEv(d2, d1, "duplicate"),
+    { kind: "verify", project_id: pid, session_id: null, target_id: staleId, body: { outcome: "contradicted", head: "abcdef1234", refs: [{ path: "a.ts", line_start: 1, line_end: 1, quote: "x" }], model: "m" } },
+  ], () => {});
+  s.lifecycle("archive", expiredId, null, { reason: "expired" });
+  const id8 = (x: string) => x.slice(0, 8);
+  s.close();
+
+  const g = run(["get", id8(rich)]);
+  assert.equal(g.code, 0, JSON.stringify(g));
+  assert.match(g.out, new RegExp(`^\\[${id8(rich)}\\]`), g.out);
+  assert.match(g.out, /^触发: 当要做这件事时$/m);
+  assert.match(g.out, /^正文:\n这里是正文详情$/m);
+  assert.match(g.out, /^确认: 用户确认 /m);
+  assert.doesNotMatch(g.out, /^为什么: /m, "来由放进 --expand");
+  assert.doesNotMatch(g.out, /^否掉的方案:/m);
+  assert.doesNotMatch(g.out, /旧方案/);
+  assert.doesNotMatch(g.out, /^原话:/m, "原话放进 --expand");
+  const last = g.out.trimEnd().split("\n").at(-1)!;
+  assert.match(last, /--expand/, "末尾一行写明 --expand 能看到什么");
+  for (const piece of ["来由", "否掉的方案", "原话", "关联", "近邻", "当时对话"]) assert.ok(last.includes(piece), `末尾要写 ${piece}：${last}`);
+  const exp = run(["get", id8(rich), "--expand"]);
+  assert.equal(exp.code, 0, exp.err);
+  for (const piece of ["为什么在这里", "旧方案", "不合适", "这是原话", "详情条目", "正文详情", "确认: 用户确认"]) assert.ok(exp.out.includes(piece), `--expand 不能少内容: ${piece}\n${exp.out}`);
+  assert.match(exp.out, /^写入: /m);
+  assert.match(exp.out, /^来源: /m);
+
+  const expectations: [string, RegExp][] = [
+    [c1, /冲突/],
+    [pOld, /待确认的纠正/],
+    [staleId, /与代码不符/],
+    [supOld, /已被替代/],
+    [expiredId, /到期未确认/],
+    [d1, /疑似重复/],
+  ];
+  for (const [id, re] of expectations) {
+    const out = run(["get", id8(id)]).out;
+    assert.match(out, re, `默认输出警示 ${re}:\n${out}`);
+    assert.match(out, /ab archive|ab confirm|ab verify|ab relate/, `默认输出要带操作提示:\n${out}`);
+  }
+  void pNew; void supNew;
+});
+

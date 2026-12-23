@@ -383,6 +383,8 @@ export interface ThemeKnowledge {
   title_by: DeriveBody["title_by"] | null;
   /** 总结：当前版本自己的事件或 of 指向当前版本的最近一个带总结的事件；钉回版取被钉那一版；不往更早的版本找。没有为 null。 */
   summary: ThemeSummary | null;
+  /** 写这份总结的 derive 事件 id（summary_checks.event_id 和按版本跳过抽查用）；没有总结为 null。 */
+  summary_event_id: string | null;
 }
 
 /** 主题：一组讲同一件事的 L2 条目，是 L3 知识的身份。members = 已 join 未 leave 且当前 active 的条目，按 id 排序。 */
@@ -815,11 +817,11 @@ function titleOf(versions: DeriveRow[], i: number, index: ReadonlyMap<string, nu
 }
 
 /** 总结只认这一版：自己的事件，或 of 指向本版本的最近一个带总结的事件；钉回版取被钉那一版，不往更早版本找（和标题不同）。 */
-function summaryOf(versions: DeriveRow[], i: number, index: ReadonlyMap<string, number>, summaries: ReadonlyMap<string, DeriveRow>): ThemeSummary | null {
+function summaryOf(versions: DeriveRow[], i: number, index: ReadonlyMap<string, number>, summaries: ReadonlyMap<string, DeriveRow>): { summary: ThemeSummary; event_id: string } | null {
   const row = versions[i];
   if (!row || row.body.scrubbed === true) return null;
-  const hit = (r: DeriveRow | undefined): ThemeSummary | null =>
-    r?.body.summary !== undefined ? { lines: r.body.summary.lines, by: r.body.summary.by, basis: r.body.basis } : null;
+  const hit = (r: DeriveRow | undefined): { summary: ThemeSummary; event_id: string } | null =>
+    r?.body.summary !== undefined ? { summary: { lines: r.body.summary.lines, by: r.body.summary.by, basis: r.body.basis }, event_id: r.id } : null;
   const direct = hit(summaries.get(row.id)) ?? hit(row);
   if (direct) return direct;
   const source = row.body.pinned === undefined ? undefined : index.get(row.body.pinned);
@@ -853,7 +855,7 @@ function knowledgeOf(all: DeriveRow[]): { knowledge: ThemeKnowledge; previous: T
   const titled = titleOf(versions, versions.length - 1, versionIndex, retitles);
   const summary = summaryOf(versions, versions.length - 1, versionIndex, summaries);
   return {
-    knowledge: { event_id: version.id, seq: version.seq, ts: version.ts, pinned: version.body.pinned !== undefined, points: version.body.points!, basis: current.body.basis, groups: current.body.groups, title: titled?.title ?? null, title_by: titled?.by ?? null, summary },
+    knowledge: { event_id: version.id, seq: version.seq, ts: version.ts, pinned: version.body.pinned !== undefined, points: version.body.points!, basis: current.body.basis, groups: current.body.groups, title: titled?.title ?? null, title_by: titled?.by ?? null, summary: summary?.summary ?? null, summary_event_id: summary?.event_id ?? null },
     previous: before
       ? { event_id: before.id, seq: before.seq, ts: before.ts, points: before.body.points!, sessions: before.body.sessions }
       : null,

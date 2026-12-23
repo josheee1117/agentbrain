@@ -40,7 +40,7 @@ function fixture() {
   const store = new Store(join(home, "store.db"), join(home, "index.db"));
   ensureRelateWatermark(store); // 夹具模拟"库早已在用，之后才写的条目"：覆盖水位之前的存量不由 worker 判
   const pid = store.ensureProject("fixture");
-  const get = (id: string) => execFileSync(process.execPath, [join(root, "src/cli.ts"), "get", id], {
+  const get = (id: string) => execFileSync(process.execPath, [join(root, "src/cli.ts"), "get", id, "--expand"], {
     cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, AB_HOME: home, AGENTBRAIN_HOME: home, AB_REGISTRY: registry, HOME: dir, AGENTBRAIN_REVIEWER: "1" },
   });
@@ -179,14 +179,22 @@ test("§8.10 代码核验保留原抽取版本，L3 删除重建后展示一致�
     checkOutput(f, "verify", sys(f.calls, "代码核验员"));
     checkOutput(f, "remember", sys(f.calls, "记忆抽取器"));
     assert.notEqual(extraction.prompt_version, JSON.parse(f.events().find((r) => r.kind === "verify")!.body!).prompt_version);
-    const before = f.get(id).split("模型产出记录:\n")[1].split("相关")[0];
+    const modelBlock = (out: string): string => {
+      const lines: string[] = [];
+      for (const l of (out.split("模型产出记录:\n")[1] ?? "").split("\n")) {
+        if (!l.startsWith("  [")) break;
+        lines.push(l);
+      }
+      return lines.join("\n");
+    };
+    const before = modelBlock(f.get(id));
     const l1 = JSON.stringify(f.events());
     f.store.close();
     for (const suffix of ["", "-wal", "-shm"]) rmSync(join(f.home, `index.db${suffix}`), { force: true });
     const reopened = new Store(join(f.home, "store.db"), join(f.home, "index.db"));
     f.store = reopened;
     assert.equal(reopened.search("核验记忆", { projects: "all", includeGlobal: true }).length, 1);
-    assert.equal(f.get(id).split("模型产出记录:\n")[1].split("相关")[0], before);
+    assert.equal(modelBlock(f.get(id)), before);
     assert.equal(JSON.stringify(reopened.workDb.prepare("SELECT * FROM events ORDER BY seq").all()), l1);
   } finally { f.close(); }
 });

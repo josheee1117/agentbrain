@@ -197,7 +197,7 @@ const body = { source, basis: 'observed_failure', evidence: [], window_id: 'w_ve
 db.prepare('INSERT INTO events(id,ts,kind,target_id,session_id,body) VALUES(?,?,?,?,?,?)').run('modelev1', new Date().toISOString(), 'evidence', target, null, JSON.stringify(body));
 db.close();
 "
-    step cli-get-model-output env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" get "$ID"
+    step cli-get-model-output env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" get "$ID" --expand
     step cli-get-model-output-text bash -c "grep -qF '模型产出记录' '$EV/cli-get-model-output.log' && grep -qF '追加证据: qwen-plus，提示词版本 abc123def456' '$EV/cli-get-model-output.log'"
 
     # 2d. extract.json 的 extraBody（§8.10 抽取模型配置）：对象照用，非对象在 ab status 里报错
@@ -293,13 +293,13 @@ db.close();
     }
     step cli-detail-remember drive_remember_detail
     DETAIL_ID=$(sed -n 's/^已记住 \[\([0-9a-f]\{8\}\)\].*/\1/p' "$EV/cli-detail-remember.log" 2>/dev/null | head -1)
-    step cli-detail-get env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" get "$DETAIL_ID"
+    step cli-detail-get env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" get "$DETAIL_ID" --expand
     step cli-detail-get-body bash -c "grep -qF '回滚：切回 60 秒。' '$EV/cli-detail-get.log'"
     step cli-detail-get-alt bash -c "grep -qF '继续单机内存：多实例下不一致' '$EV/cli-detail-get.log'"
     step cli-detail-search env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" node "$ROOT/src/cli.ts" search "缓存统一" --all
     # search-compact（§8.11.4）：search 每条一行，不再展开正文，背景走 ab get
     step cli-detail-search-body bash -c "! grep -qF '正文: 过期 300 秒。' '$EV/cli-detail-search.log' && grep -q \"^\\[$DETAIL_ID\\]\" '$EV/cli-detail-search.log'"
-    step cli-detail-search-hint bash -c "grep -qF '背景（为什么、正文、关联）用 ab get <id>' '$EV/cli-detail-search.log'"
+    step cli-detail-search-hint bash -c "grep -qF '没归主题的:' '$EV/cli-detail-search.log'"
     step cli-detail-rule-body bash -c "! env AB_HOME='$AB_HOME' AGENTBRAIN_HOME='$AB_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' remember --confirmed --kind rule --text '规则不能带正文（verify）' --summary 'x' --body-file '$S/body.md' >/dev/null 2>&1"
     step cli-detail-correct env AB_HOME="$AB_HOME" AGENTBRAIN_HOME="$AB_HOME" AB_REGISTRY="$AB_REGISTRY" node "$ROOT/src/cli.ts" correct "$DETAIL_ID" --text "缓存改 600 秒（verify）" --summary "纠正" --confirmed
     CORRECT_ID=$(sed -n 's/^已纠正 \[\([0-9a-f]\{8\}\)\].*/\1/p' "$EV/cli-detail-correct.log" 2>/dev/null | head -1)
@@ -378,8 +378,8 @@ import('$ROOT/src/store.ts').then(({ Store }) => {
     ATTR_UNRESOLVED=$(cut -d' ' -f1 "$EV/cli-attr-seed.log")
     ATTR_CROSS=$(cut -d' ' -f2 "$EV/cli-attr-seed.log")
     step cli-attr-search bash -c "(cd '$REPO' && env AB_HOME='$XP_HOME' AGENTBRAIN_HOME='$XP_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' search '归属未定的缓存决定') > '$EV/cli-attr-search.log' 2>&1; grep -qF \"[$ATTR_UNRESOLVED] testrepo 决定[未确认·自动沉淀][归属未定][字面+相似 1.00]: 归属未定的缓存决定（verify）\" '$EV/cli-attr-search.log'"
-    step cli-attr-get-unresolved bash -c "env AB_HOME='$XP_HOME' AGENTBRAIN_HOME='$XP_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' get '$ATTR_UNRESOLVED' > '$EV/cli-attr-get-unresolved.log' 2>&1; grep -qF '[归属未定]' '$EV/cli-attr-get-unresolved.log' && grep -qF '归属: 会话在 testrepo，抽取没能确认归属' '$EV/cli-attr-get-unresolved.log'"
-    step cli-attr-get-cross bash -c "env AB_HOME='$XP_HOME' AGENTBRAIN_HOME='$XP_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' get '$ATTR_CROSS' > '$EV/cli-attr-get-cross.log' 2>&1; grep -qF '归属: 会话在 testrepo，抽取判定归属 testrepo2' '$EV/cli-attr-get-cross.log'"
+    step cli-attr-get-unresolved bash -c "env AB_HOME='$XP_HOME' AGENTBRAIN_HOME='$XP_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' get '$ATTR_UNRESOLVED' --expand > '$EV/cli-attr-get-unresolved.log' 2>&1; grep -qF '[归属未定]' '$EV/cli-attr-get-unresolved.log' && grep -qF '归属: 会话在 testrepo，抽取没能确认归属' '$EV/cli-attr-get-unresolved.log'"
+    step cli-attr-get-cross bash -c "env AB_HOME='$XP_HOME' AGENTBRAIN_HOME='$XP_HOME' AB_REGISTRY='$AB_REGISTRY' node '$ROOT/src/cli.ts' get '$ATTR_CROSS' --expand > '$EV/cli-attr-get-cross.log' 2>&1; grep -qF '归属: 会话在 testrepo，抽取判定归属 testrepo2' '$EV/cli-attr-get-cross.log'"
     kill $XP_PID 2>/dev/null
 
 
@@ -602,13 +602,13 @@ db.close();
     anc_ab(){ (cd "$ANC_REPO" && env HOME="$FAKE_HOME" AB_HOME="$ANC_AB" AGENTBRAIN_HOME="$ANC_AB" AB_REGISTRY="$ANC_REG" node "$ROOT/src/cli.ts" "$@"); }
     step cli-anchors-remember anc_ab remember --kind decision --text "锚点 CLI 验证决定" --summary "锚点验证" --anchor "./src/锚点模块.ts"
     ANC_ID=$(sed -n 's/^已记住 \[\([0-9a-f]\{8\}\)\].*/\1/p' "$EV/cli-anchors-remember.log" 2>/dev/null | head -1)
-    step cli-anchors-get anc_ab get "$ANC_ID"
+    step cli-anchors-get anc_ab get "$ANC_ID" --expand
     step cli-anchors-get-text bash -c "grep -qF '代码锚点（基准 ' '$EV/cli-anchors-get.log' && grep -qF 'src/锚点模块.ts' '$EV/cli-anchors-get.log'"
     step cli-anchors-correct anc_ab correct "$ANC_ID" --text "锚点 CLI 继承决定" --summary "纠正继承"
     ANC_COR=$(sed -n 's/^已纠正 \[\([0-9a-f]\{8\}\)\].*/\1/p' "$EV/cli-anchors-correct.log" 2>/dev/null | head -1)
-    step cli-anchors-correct-get bash -c "(cd '$ANC_REPO' && env HOME='$FAKE_HOME' AB_HOME='$ANC_AB' AGENTBRAIN_HOME='$ANC_AB' AB_REGISTRY='$ANC_REG' node '$ROOT/src/cli.ts' get '$ANC_COR') > '$EV/cli-anchors-correct-get.log' 2>&1 && grep -qF 'src/锚点模块.ts' '$EV/cli-anchors-correct-get.log'"
+    step cli-anchors-correct-get bash -c "(cd '$ANC_REPO' && env HOME='$FAKE_HOME' AB_HOME='$ANC_AB' AGENTBRAIN_HOME='$ANC_AB' AB_REGISTRY='$ANC_REG' node '$ROOT/src/cli.ts' get '$ANC_COR' --expand) > '$EV/cli-anchors-correct-get.log' 2>&1 && grep -qF 'src/锚点模块.ts' '$EV/cli-anchors-correct-get.log'"
     step cli-anchors-tag-none anc_ab tag "$ANC_COR" --anchor none
-    step cli-anchors-tag-none-check bash -c "! (cd '$ANC_REPO' && env HOME='$FAKE_HOME' AB_HOME='$ANC_AB' AGENTBRAIN_HOME='$ANC_AB' AB_REGISTRY='$ANC_REG' node '$ROOT/src/cli.ts' get '$ANC_COR' | grep -qF '代码锚点')"
+    step cli-anchors-tag-none-check bash -c "! (cd '$ANC_REPO' && env HOME='$FAKE_HOME' AB_HOME='$ANC_AB' AGENTBRAIN_HOME='$ANC_AB' AB_REGISTRY='$ANC_REG' node '$ROOT/src/cli.ts' get '$ANC_COR' --expand | grep -qF '代码锚点')"
     step cli-anchors-tag-set anc_ab tag "$ANC_COR" --anchor src/锚点模块.ts
     printf 'export const ANC = 2;\n' > "$ANC_REPO/src/锚点模块.ts"
     git -C "$ANC_REPO" add . && git -C "$ANC_REPO" -c user.name=verify -c user.email=v@local commit -qm bump
@@ -632,7 +632,7 @@ MOCK
     step cli-backfill-preview env HOME="$FAKE_HOME" AB_HOME="$ANC_AB" AGENTBRAIN_HOME="$ANC_AB" AB_REGISTRY="$ANC_REG" node "$ROOT/scripts/backfill-decision-anchors.ts" preview --project ancrepo --out "$EV/backfill-plan.json" --md "$EV/backfill-plan.md"
     step cli-backfill-preview-check bash -c "grep -qF 'src/锚点模块.ts' '$EV/backfill-plan.json' && grep -qF '| ancrepo |' '$EV/backfill-plan.md'"
     step cli-backfill-apply env HOME="$FAKE_HOME" AB_HOME="$ANC_AB" AGENTBRAIN_HOME="$ANC_AB" AB_REGISTRY="$ANC_REG" node "$ROOT/scripts/backfill-decision-anchors.ts" apply --plan "$EV/backfill-plan.json" --ids "$ANC_BF"
-    step cli-backfill-apply-check bash -c "(cd '$ANC_REPO' && env HOME='$FAKE_HOME' AB_HOME='$ANC_AB' AGENTBRAIN_HOME='$ANC_AB' AB_REGISTRY='$ANC_REG' node '$ROOT/src/cli.ts' get '$ANC_BF') > '$EV/cli-backfill-get.log' 2>&1 && grep -qF 'src/锚点模块.ts' '$EV/cli-backfill-get.log' && grep -qF '未确认' '$EV/cli-backfill-get.log'"
+    step cli-backfill-apply-check bash -c "(cd '$ANC_REPO' && env HOME='$FAKE_HOME' AB_HOME='$ANC_AB' AGENTBRAIN_HOME='$ANC_AB' AB_REGISTRY='$ANC_REG' node '$ROOT/src/cli.ts' get '$ANC_BF' --expand) > '$EV/cli-backfill-get.log' 2>&1 && grep -qF 'src/锚点模块.ts' '$EV/cli-backfill-get.log' && grep -qF '未确认' '$EV/cli-backfill-get.log'"
     step cli-backfill-apply-idempotent env HOME="$FAKE_HOME" AB_HOME="$ANC_AB" AGENTBRAIN_HOME="$ANC_AB" AB_REGISTRY="$ANC_REG" node "$ROOT/scripts/backfill-decision-anchors.ts" apply --plan "$EV/backfill-plan.json" --ids "$ANC_BF"
     step cli-backfill-apply-idempotent-check bash -c "grep -qF 'applied=0，skipped=1' '$EV/cli-backfill-apply-idempotent.log'"
     kill $ANC_PID 2>/dev/null || true
@@ -693,7 +693,7 @@ const b = JSON.parse(row.body);
 if (b.confirmed !== false || b.origin !== 'auto' || !Array.isArray(b.anchors) || b.anchors[0] !== 'src/模块.ts') process.exit(1);
 "
     SYNTH_CREATED_ID=$(node -e "const j=JSON.parse(require('fs').readFileSync('$EV/cli-synthesize-write.log','utf8'));console.log(j.created[0].id.slice(0,8))")
-    step cli-synthesize-get synth_ab get "$SYNTH_CREATED_ID"
+    step cli-synthesize-get synth_ab get "$SYNTH_CREATED_ID" --expand
     step cli-synthesize-get-check bash -c "grep -qF '未确认（收口提炼）' '$EV/cli-synthesize-get.log' && grep -qF 'src/模块.ts' '$EV/cli-synthesize-get.log' && grep -qF '收口提炼: synth-mock' '$EV/cli-synthesize-get.log'"
     kill $SYNTH_PID 2>/dev/null || true
 

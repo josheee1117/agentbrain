@@ -2,27 +2,90 @@
  * 知识层读路径（单 41，设计 §5.7"读路径"）：ab search 先列的主题、ab inbox 的"知识更新"。都是对投影的纯读，不写库。
  * brief 的逐要点资格在 brief.ts（要用同一份条目资格判断）。
  */
-import type { KnowledgePoint, Projection, Theme } from "./l2.ts";
+import type { KnowledgePoint, Projection, Proposition, Theme } from "./l2.ts";
+import { KIND_LABEL, short } from "./present.ts";
+import { summaryView, type SummaryViewItem } from "./summary.ts";
 
-export const SEARCH_MAX_THEMES = 5;
+export const SEARCH_MAX_THEMES = 8;
+export const SEARCH_THEME_LINES = 1;
+export const SEARCH_UNTHEMED_MAX = 4;
 export const KNOWLEDGE_UPDATE_DAYS = 7;
 export const KNOWLEDGE_UPDATE_MAX_ITEMS = 10;
+/** 总结块开头的固定说明。 */
+export const SUMMARY_DISCLAIMER = "总结是模型写的，方括号里是依据，拿不准就 ab get 打开";
+export const SEARCH_THEME_HEADER = "主题和最贴的一条（总结是模型写的，方括号里是依据，拿不准就 ab get 打开；ab get <主题 id> 看全部）:";
 
 type InScope = (projectId: string | null) => boolean;
 
 /** 主题是否还算数：成员都失效（归档、退出、被清除）的主题不出现。 */
 const live = (t: Theme): boolean => t.members.length > 0;
 
-/** 命中条目所在的主题：按命中成员数多的在前，同数按 id；范围外的、成员全失效的不列。 */
+/** 命中条目所在的主题：按命中里排名最靠前的成员排序，同排名按 id；范围外的、成员全失效的不列。 */
 export function themesOfHits(proj: Projection, hitIds: readonly string[], inScope: InScope, max = SEARCH_MAX_THEMES): Theme[] {
-  const count = new Map<string, number>();
-  for (const id of hitIds) for (const themeId of proj.props.get(id)?.themes ?? []) count.set(themeId, (count.get(themeId) ?? 0) + 1);
-  return [...count.entries()]
-    .map(([id, n]) => ({ theme: proj.themes.get(id)!, n }))
+  const best = new Map<string, number>();
+  hitIds.forEach((id, rank) => {
+    for (const themeId of proj.props.get(id)?.themes ?? []) {
+      const prev = best.get(themeId);
+      if (prev === undefined || rank < prev) best.set(themeId, rank);
+    }
+  });
+  return [...best.entries()]
+    .map(([id, rank]) => ({ theme: proj.themes.get(id)!, rank }))
     .filter(({ theme }) => theme && live(theme) && inScope(theme.project_id))
-    .sort((a, b) => b.n - a.n || (a.theme.id < b.theme.id ? -1 : 1))
+    .sort((a, b) => a.rank - b.rank || (a.theme.id < b.theme.id ? -1 : 1))
     .slice(0, max)
     .map((x) => x.theme);
+}
+
+/** 总结行上的警示：依据条目里有冲突、待确认纠正、与代码不符时沿用现有标记。 */
+function summaryItemMarks(cites: readonly string[], props: ReadonlyMap<string, Proposition>): string {
+  const cited = cites.map((id) => props.get(id)).filter((p): p is Proposition => p !== undefined);
+  const conflictIds = [...new Set(cited.flatMap((p) => p.conflicts))];
+  const corrIds = [...new Set(cited.flatMap((p) => p.pending_corrections))];
+  const stale = cited.some((p) => p.stale) ? "[与代码不符]" : "";
+  const bits = [
+    ...conflictIds.map((id) => `与 [${short(id)}] 冲突`),
+    ...(corrIds.length ? [`有待确认的纠正 ${corrIds.map((id) => `[${short(id)}]`).join("")}`] : []),
+  ];
+  return `${stale}${bits.length ? `（${bits.join("；")}）` : ""}`;
+}
+
+/** 一句总结/提示/原句的单行显示：正文、警示、方括号依据编号；原句在句尾标「原句」。 */
+export function renderSummaryItem(item: SummaryViewItem, props: ReadonlyMap<string, Proposition>, prefix: string): string {
+  const marks = summaryItemMarks(item.cites, props);
+  const suffix = item.source === "原句" ? "（原句）" : "";
+  return `${prefix}${item.text}${marks} [${item.cites.map(short).join(" ")}]${suffix}`;
+}
+
+export interface ThemeView {
+  lines: string[];
+  /** 打印了总结/提示句时要记 summary 的依据条目。 */
+  summaryIds: string[];
+  /** 打印了原句的条目 id（主题原句、失效句换回的原句、用户确认原句、--expand 成员原句）。 */
+  originalIds: string[];
+}
+
+/** ab get <主题>：标题、全部句子和依据编号；--expand 再加成员原句。 */
+export function renderThemeView(theme: Theme, proj: Projection, opts: { scope: string; wrongProps?: ReadonlySet<string>; expand?: boolean }): ThemeView {
+  const items = summaryView(theme, proj, opts.wrongProps);
+  const lines = [`[${theme.id}] 主题（${opts.scope}）: ${theme.title}`];
+  if (items.some((item) => item.source !== "原句")) lines.push(SUMMARY_DISCLAIMER);
+  const summaryIds: string[] = [];
+  const originalIds = new Set<string>();
+  for (const item of items) {
+    lines.push(renderSummaryItem(item, proj.props, "- "));
+    if (item.source === "原句") for (const id of item.cites) originalIds.add(id);
+    else summaryIds.push(...item.cites);
+  }
+  if (opts.expand) {
+    lines.push(`成员原句（${theme.members.length} 条）:`);
+    for (const id of theme.members) {
+      const m = proj.props.get(id)!;
+      lines.push(`  [${short(id)}] ${KIND_LABEL[m.kind]}: ${m.text}`);
+      originalIds.add(id);
+    }
+  }
+  return { lines, summaryIds, originalIds: [...originalIds] };
 }
 
 /** 主题一行：id、标题、要点数；标脏时标"更新中"（读的是上一版）。points 不给就取当前版全部要点数。 */

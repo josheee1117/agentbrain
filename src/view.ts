@@ -727,7 +727,7 @@ const ST={user:'用户确认',code:'代码核验',corroboration:'跨会话印证
 const STATE={active:'有效',archived:'已归档',superseded:'已被替代'};
 const LINK={merged_into:'已并入',merged_from:'合并自',refines:'补充了',refined_by:'被补充',conflicts:'冲突',supersedes:'替代了',supersedes_pending:'替代（未生效）',superseded_by:'被替代',pending_correction:'待确认纠正'};
 const EC={refines:'#64748b',refined_by:'#64748b',merged_into:'#60a5fa',merged_from:'#60a5fa',conflicts:'#ef4444',supersedes:'#e2e8f0',superseded_by:'#e2e8f0',supersedes_pending:'#f59e0b',pending_correction:'#f59e0b'};
-const PATH={recall:'相似度召回',brief:'brief',search:'主动搜索',get:'主动查看',prefs:'首轮偏好'};
+const PATH={recall:'相似度召回',brief:'brief',search:'主动搜索',get:'主动查看',prefs:'首轮偏好',summary:'主题总结'};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
 const $=id=>document.getElementById(id),short=id=>id.slice(0,8),n=x=>Number(x||0).toLocaleString();
 const gen=new Date(D.generated),age=Math.floor((Date.now()-gen.getTime())/864e5);
@@ -787,7 +787,7 @@ const probRows=O.windows.recent.map(p=>'<tr><td style="white-space:nowrap">'+esc
 const opsCard='<div class="card" id="ops"><h3>运行状况</h3><table>'+opsRows+'</table><h3 style="margin-top:14px">最近没做成的抽取窗口（最多 10 个）</h3>'+(probRows?'<table><tr><th>时间</th><th>会话</th><th>状态</th><th>错误</th><th>原因</th></tr>'+probRows+'</table>':'<div class="sub">没有失败或延后的窗口</div>')+'</div>';
 const hero='<div class="card" style="text-align:center;padding:28px 16px"><div style="font-size:20px;font-weight:700;margin-bottom:8px">'+n(A.length)+' 条有效记忆 · '+matrixProjects.length+' 个项目 · 过去 90 天召回 '+n(T.recall_runs.total)+' 轮</div><div class="sub">命中 '+n(T.recall_runs.hit)+' · 没命中 '+n(T.recall_runs.nohit)+' · 出错 '+n(T.recall_runs.error)+(T.recall_runs.model_failed?' · 模型没回答 '+n(T.recall_runs.model_failed):'')+'</div>'+trustBar+'</div>';
 const timelineCard='<div class="card"><h3>'+days.length+' 天时间轴（召回轮数 + 新增记忆，从有数据的第一天画起）</h3>'+timeline+'<div class="lg"><span><i style="background:#7c5cff"></i>命中</span><span><i style="background:#334155"></i>没命中</span><span><i style="background:#ef4444"></i>出错</span><span><i style="background:#2dd4bf"></i>新增记忆（下方）</span></div></div>';
-const matrixCard='<div class="card"><h3>类型 × 项目矩阵（被交付数 / 总数，颜色深浅 = 交付率）</h3>'+matrixTable+'<div class="sub" style="margin-top:6px">「被交付」= 该条目出现在 inject_log 的次数（含 brief/search/get/recall），不等于「被召回」。点击单元格看该组合下的记忆。</div></div>';
+const matrixCard='<div class="card"><h3>类型 × 项目矩阵（被交付数 / 总数，颜色深浅 = 交付率）</h3>'+matrixTable+'<div class="sub" style="margin-top:6px">「被交付」= 该条目出现在 inject_log 的次数（含 brief/search/get/recall/summary），不等于「被召回」。点击单元格看该组合下的记忆。</div></div>';
 const top=A.filter(e=>e.usage.inject_total>0).sort((a,b)=>b.usage.inject_sessions-a.usage.inject_sessions).slice(0,8);
 const conflicts=A.filter(e=>e.links.some(l=>l.type==='conflicts'||l.type==='pending_correction')).length;
 const pendingSup=E.filter(e=>e.links.some(l=>l.type==='supersedes_pending')).length;
@@ -965,7 +965,7 @@ $('kq').oninput=e=>{kqs=e.target.value.trim().toLowerCase();draw()};
 $('kside').addEventListener('click',ev=>{const n=ev.target.closest('[data-node]');if(n)goNode(n.dataset.node);else if(ev.target.closest('[data-back]')){ksel=null;home();draw()}});
 window.addEventListener('resize',()=>{if($('km').classList.contains('on'))kresize()});
 // ===== Agent 视角 =====
-const AG=D.agent,AI=AG.items,PH=['brief','prefs','recall','search','get'];
+const AG=D.agent,AI=AG.items,PH=['brief','prefs','recall','search','get','summary'];
 $('ag-s').innerHTML='<span class="sub">场景</span> '+AG.scenes.map(x=>'<label style="margin-left:6px"><input type="checkbox" class="ag-sc" value="'+x+'"> '+x+'</label>').join('');
 const agScenes=()=>[...document.querySelectorAll('.ag-sc')].filter(c=>c.checked).map(c=>c.value).join(',');
 $('ag-p').innerHTML=AG.projects.map(p=>'<option value="'+esc(p)+'">'+esc(p)+'</option>').join('');if(AG.projects.includes('pm'))$('ag-p').value='pm';

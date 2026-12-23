@@ -124,9 +124,9 @@ export interface SummaryViewItem {
 
 /**
  * 读时判断：按顺序输出用户确认过的成员原句、仍然有效的总结句、失效句子换成依据里还在的原句、没被覆盖的成员原句。
- * 同一条目的原句只出一次；没有总结时等于全部成员原句。
+ * 同一条目的原句只出一次；没有总结时等于全部成员原句。wrongProps：被任一评判模型判 wrong 的条目，引用它的句子按失效处理。
  */
-export function summaryView(theme: Theme, proj: Projection): SummaryViewItem[] {
+export function summaryView(theme: Theme, proj: Projection, wrongProps: ReadonlySet<string> = new Set()): SummaryViewItem[] {
   const members = theme.members.map((id) => proj.props.get(id)!);
   const memberSet = new Set(theme.members);
   const original = (id: string): SummaryViewItem => ({ source: "原句", text: proj.props.get(id)!.text, cites: [id] });
@@ -146,7 +146,7 @@ export function summaryView(theme: Theme, proj: Projection): SummaryViewItem[] {
   const covered = new Set<string>();
   const invalid: SummaryLine[] = [];
   for (const line of summary.lines) {
-    if (citesUsable(line.cites, summary.basis, memberSet, proj.props)) {
+    if (citesUsable(line.cites, summary.basis, memberSet, proj.props) && !line.cites.some((id) => wrongProps.has(id))) {
       out.push({ source: line.hint ? "提示" : "总结", text: line.text, cites: [...line.cites] });
       for (const id of line.cites) covered.add(id);
     } else invalid.push(line);

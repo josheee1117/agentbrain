@@ -67,14 +67,17 @@ test("T4：ab get 写明谁确认的、谁写的、哪台机器、是不是在 a
   const inSess = idOf(ab(["remember", "--confirmed", "--kind", "decision", "--text", "灰度比例定 17%", "--summary", "灰度"]).out);
   const g1 = ab(["get", inSess]).out;
   assert.match(g1, new RegExp(`^确认: 用户确认 · ${WHO} · \\d{4}-\\d\\d-\\d\\d · 在 agent 会话 sess-abc 里执行$`, "m"));
-  assert.match(g1, new RegExp(`^写入: ${WHO} · 在 pi 会话 sess-abc 里执行 · \\d{4}-\\d\\d-\\d\\d$`, "m"));
+  assert.doesNotMatch(g1, /^写入: /m, "写入放 --expand");
+  const g1Exp = ab(["get", inSess, "--expand"]).out;
+  assert.match(g1Exp, new RegExp(`^写入: ${WHO} · 在 pi 会话 sess-abc 里执行 · \\d{4}-\\d\\d-\\d\\d$`, "m"));
 
   const term = idOf(ab(["remember", "--confirmed", "--kind", "decision", "--text", "人在终端里记的决定", "--summary", "终端"], { inSession: false }).out);
   const g2 = ab(["get", term]).out;
   assert.match(g2, new RegExp(`^确认: 用户确认 · ${WHO} · \\d{4}-\\d\\d-\\d\\d · 不在 agent 会话里执行$`, "m"));
-  assert.match(g2, new RegExp(`^写入: ${WHO} · 不在 agent 会话里执行 · `, "m"));
-  assert.match(g2, /^来源: 终端（命令行）（没有可展开的对话记录）/m);
-  assert.doesNotMatch(g2, /未知宿主/);
+  const g2Exp = ab(["get", term, "--expand"]).out;
+  assert.match(g2Exp, new RegExp(`^写入: ${WHO} · 不在 agent 会话里执行 · `, "m"));
+  assert.match(g2Exp, /^来源: 终端（命令行）（没有可展开的对话记录）/m);
+  assert.doesNotMatch(g2Exp, /未知宿主/);
 
   const pending = idOf(ab(["remember", "--kind", "rule", "--text", "还没人确认的规则", "--summary", "待定"]).out);
   assert.match(ab(["get", pending]).out, /^确认: 还没有人确认$/m);

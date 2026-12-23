@@ -270,13 +270,11 @@ test("ab search：先列主题（每条一行：id、标题、要点数，标脏
   const r = await c.ab(["search", "邮箱"]);
   assert.equal(r.code, 0, r.err);
   const rows = r.out.split("\n");
-  const themeHeader = rows.findIndex((l) => l.startsWith("知识（主题）"));
-  const firstEntry = rows.findIndex((l) => /^\[[0-9a-f]{8}\]/.test(l));
-  assert.ok(themeHeader >= 0 && firstEntry > themeHeader, `先知识后条目：\n${r.out}`);
-  assert.match(lineOf(r.out, "[th000001]")!, /^ {2}\[th000001\] 取用户邮箱的字段（2 个要点）$/);
-  assert.match(lineOf(r.out, "[th000003]")!, /（1 个要点，更新中）/);
+  assert.match(r.out, /^主题和最贴的一条（总结是模型写的，方括号里是依据，拿不准就 ab get 打开；ab get <主题 id> 看全部）:$/m, r.out);
+  assert.match(lineOf(r.out, "[th000001]")!, /^\[th000001\] 取用户邮箱的字段（2 条）$/);
+  assert.match(lineOf(r.out, "[th000003]")!, /^\[th000003\] 邮箱第三主题（1 条，更新中）$/);
   assert.equal(r.out.includes("th000002"), false, "成员全失效的主题不出现");
-  for (const l of rows.filter((x) => /^\[[0-9a-f]{8}\]/.test(x))) assert.equal(l.includes("\n"), false);
+  assert.match(r.out, /^  - .*\[[0-9a-f]{8}.*（原句）$/m, "没有总结时列成员原句并标原句");
   assert.match(r.out, /ab get <主题 id>/);
 });
 
@@ -340,7 +338,8 @@ test("ab knowledge revert：钉回上一版，ab get 标明；ab inbox 的知识
   assert.match(r.out, /已把主题 \[th000001\] 钉回上一版（2 个要点）/);
   assert.match(r.out, /不是永久钉住/);
   const got = await c.ab(["get", "th000001"]);
-  assert.match(got.out, /知识（2 个要点，原句生成，已按 ab knowledge revert 钉回上一版/);
+  assert.match(got.out, /^\[th000001\] 主题（alpha）: 重试$/m);
+  assert.match(got.out, /坑甲 一 \[[0-9a-f]{8}\]（原句）/);
   const again = await c.ab(["inbox"]);
   assert.match(again.out, /\[th000001\] 重试：新增 0 个要点、去掉 1 个要点（共 2 个），已钉回上一版/);
   const st = c.open();

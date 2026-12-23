@@ -15,7 +15,7 @@ export const TITLE_MATCH_MIN = 0.3;
 export const CITE_KEY = "cite";
 export const CITE_INSTRUCTION = "每个最终回答末尾单独一行写「记忆：简短标题 (8位id)；…」，只列这次专门用到、实际影响结论或做法的记忆，来自 brief、主动查询或前几轮都算；常驻偏好（agentbrain-prefs 里的）照做但不列；看过、提到或驳斥的不算。没用上写「记忆：本轮未用」。";
 
-export type InjectPath = "recall" | "brief" | "search" | "get" | "prefs";
+export type InjectPath = "recall" | "brief" | "search" | "get" | "prefs" | "summary";
 export type RecallOutcome = "hit" | "nohit" | "error";
 
 export interface Ctx {
@@ -219,7 +219,8 @@ export function scanSession(db: DatabaseSync, host: Host, sessionId: string, tur
   const rounds = userRounds(turns);
   const runs = db.prepare("SELECT id,ts,cite,outcome FROM recall_runs WHERE host=? AND session_id=? ORDER BY ts,id").all(host, sessionId) as { id: number; ts: string; cite: number; outcome: string }[];
   const matches = matchRuns(rounds, runs);
-  const find = db.prepare("SELECT id,prop_id FROM inject_log WHERE host=? AND session_id=? AND substr(prop_id,1,8)=? AND ts<=? ORDER BY ts DESC,id DESC LIMIT 1");
+  // 引用记到交付行：同一会话里非 summary 的优先（先看总结、再打开、再引用时记在 get 行），再按时间取最近
+  const find = db.prepare("SELECT id,prop_id FROM inject_log WHERE host=? AND session_id=? AND substr(prop_id,1,8)=? AND ts<=? ORDER BY CASE WHEN path='summary' THEN 1 ELSE 0 END, ts DESC,id DESC LIMIT 1");
   const query = db.prepare("SELECT 1 FROM memory_queries WHERE host=? AND session_id=? AND ts>=? AND ts<=? UNION ALL SELECT 1 FROM inject_log WHERE host=? AND session_id=? AND path IN ('search','get') AND ts>=? AND ts<=? LIMIT 1");
   const report = db.prepare("INSERT INTO memory_reports(host,session_id,anchor,ts,cite,status,queried) VALUES(?,?,?,?,?,?,?)");
   const idRow = db.prepare("INSERT INTO memory_report_ids(host,session_id,anchor,short_id,prop_id,verified,title_mismatch) VALUES(?,?,?,?,?,?,?)");

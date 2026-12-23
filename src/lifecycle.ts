@@ -106,7 +106,7 @@ function loadPropTelemetry(store: Store, now: Date): Map<string, PropTelemetry> 
               SUM(CASE WHEN (cited=1 OR path='get') AND ts >= ? THEN 1 ELSE 0 END) AS adopted_30d,
               SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END) AS inj_60d,
               SUM(CASE WHEN (cited=1 OR path='get') AND ts >= ? THEN 1 ELSE 0 END) AS adopted_60d
-       FROM inject_log WHERE failed=0
+       FROM inject_log WHERE failed=0 AND path!='summary'
        GROUP BY prop_id`,
     )
     .all(since30, since30, since60, since60) as {

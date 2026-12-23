@@ -656,7 +656,7 @@ test("回归 5：下游展示口径对齐 origin=auto（brief、view、ab get �
   assert.match(html, /收口提炼/);
 
   const getOut = await new Promise<{ status: number | null; out: string }>((resolve, reject) => {
-    const child = spawn(process.execPath, [CLI, "get", createdId.slice(0, 8)], {
+    const child = spawn(process.execPath, [CLI, "get", createdId.slice(0, 8), "--expand"], {
       cwd: e.repo,
       env: e.env,
       stdio: ["ignore", "pipe", "pipe"],

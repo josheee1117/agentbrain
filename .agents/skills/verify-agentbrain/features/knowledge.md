@@ -17,13 +17,15 @@
 - 总结提示词在 `src/summary.ts`（逐字固定），模型和标题共用 `<home>/knowledge.json`；单句 ≤200 字、非空、cites 非空且都对应成员、正文不含 `m数字`；不过重试一次，再不过不写总结。交给总结模型的成员 = 有效成员去掉 `trustOf === "user"`，不到 3 条不调用。
 - 后台排空出新版时标题和总结用 `Promise.all` 同时调，一边失败不影响另一边（总结失败照常写新版、没有总结），两次调用都记当日用量；租约、写前复核沿用标题。
 - `ab knowledge --summarize [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json]`：处理不脏、可总结成员 ≥3、且没有总结或模型/提示词版本不同或有句子已失效的主题；脏主题跳过留给后台。写核对形状的总结事件（`points: null`、`of`、成员依赖 `sessions`、带运行 id `summarize-…`），`ab revert <run>` 整次撤销；运行报告不放总结正文。和 `--retitle` 共用 `runModelBatch` 循环。
-- 清除反查会把依赖被清会话的 derive（含总结事件）抹成骨架，总结一起消失；`ab search`、`ab get` 本单不改显示。
-- `ab search` 先列的主题、`ab get <主题 id>`、`ab inbox` 的知识更新显示新标题（只改标题不出新版，不进通知）；`ab brief` 的知识要点行只带「（主题 id）」下钻入口（本来就不显示标题）。
-- `ab status` 加一行「知识标题: 近 7 天改标题 N 次，标题失败 M 次」；N+M ≥ 10 且失败率 > 20% 列进「要处理」。
+- 清除反查会把依赖被清会话的 derive（含总结事件）抹成骨架，总结一起消失；清除时按 `prop_id` 一起删 `summary_checks` 行。
+- 显示（方案 D）：`ab search 词` 默认页列最多 8 个主题（按命中里排名最靠前的成员排序），每个主题一行 `[th…] 标题（N 条）` 加 1 句最贴的总结（依据里命中排名最高的那句，`SEARCH_THEME_LINES = 1`，提示类也可选中）和 `[依据短 id]`，来源是原句的句尾标「（原句）」；没归主题的命中最多 4 条原句；标题行带固定说明「总结是模型写的，方括号里是依据，拿不准就 ab get 打开」；冲突、待确认纠正、与代码不符沿用现有标记。带 `--kind` 或 `--archived` 照旧列条目。`ab get th…` 默认给标题、全部句子和依据编号，`--expand` 再加成员原句。`ab search` 默认页与 `ab get th…` 的记账：打印原句的条目记 `search`/`get`，给出总结或提示句时依据条目各记一行 `summary`，没打印的不记；`lifecycle.ts` 的采纳与注入次数统计排除 `path='summary'`，引用扫描取交付行时非 `summary` 优先再按时间取最近。
+- 看准不准（方案 E）：新表 `summary_checks(event_id, prop_id, judge, verdict, ts)`，主键前三列。`ab knowledge --check-summaries --judge <模型> [--sample N] [--json]`（N 默认 30，条目数）：先抽近 30 天给出过的当前总结，再抽其余；同一版总结同一评判模型查过的不再抽；地址、密钥和 extraBody 用 `knowledge.json`，只换模型名，和写总结的模型同名就拒绝；可见内容是 `ab get th…` 默认给 agent 看的那段，原条目是主题里交给总结模型的成员；提示词在 `src/summary-check.ts` 逐字固定；判定写 `summary_checks`。被任一评判模型判 `wrong` 的条目，读时经 `summaryView` 把引用它的总结句按失效处理换成依据原句。
+- `ab inbox` 的知识更新显示新标题（只改标题不出新版，不进通知）；`ab brief` 的知识要点行只带「（主题 id）」下钻入口（本来就不显示标题）。
+- `ab status` 加一行「知识标题: 近 7 天改标题 N 次，标题失败 M 次」（N+M ≥ 10 且失败率 > 20% 列进「要处理」）和「主题总结: 应有 A 个，已有 B 个；近 30 天给出 C 次，之后打开原条目 D%，引用 E%；抽查 F 条：够用 a / 要打开 b / 看不出 c / 说错 d」（说错的另起一行列主题编号；应有 = 去掉用户确认成员后还有 ≥3 条的主题，已有 = 其中有当前总结的）。
 
 ## 验证
 
 - `verify.sh run` 的 `retitle` 步骤：`src/retitle.test.ts`（假模型只在边界）、`src/retitle-review.test.ts`（单 65 的复现改写）、`src/retitle-cli.test.ts`（真跑 ab 子进程 + 本机假网关）、`src/consolidate.test.ts`；`status.test.ts`、`purge-knowledge.test.ts` 各有一例。
-- `verify.sh run` 的 `summary` 步骤：`src/summary.test.ts`（假模型跑真实 `runWork` 背景写总结/坏输出重试、读时六种判断、`--summarize` 批量和撤销、标题/总结互不顶掉、钉回取被钉版本、清除后库文件无残留）、`src/summary-cli.test.ts`（真跑 `ab knowledge --summarize` / `ab revert` 子进程 + 本机假网关）。
+- `verify.sh run` 的 `summary` 步骤：`src/summary.test.ts`（假模型跑真实 `runWork` 背景写总结/坏输出重试、读时六种判断与判 wrong 失效、`--summarize` 批量和撤销、标题/总结互不顶掉、钉回取被钉版本、清除后库文件无残留、`summary_checks` 按 prop_id 清除、`path='summary'` 不计入 lifecycle 采纳与注入次数）、`src/summary-cli.test.ts`（真跑 `ab knowledge --summarize` / `--check-summaries` / `ab revert` / search / get 子进程 + 本机假网关：同名评判拒绝、近 30 天给出优先、判 wrong 后回原句、同版同模型跳过）；`cli.test.ts` 覆盖搜索默认页与 `ab get` 精简/警示/展开，`telemetry.test.ts` 覆盖引用扫描优先非 summary 行，`status.test.ts` 覆盖主题总结行。
 - 真模型端到端：`verify.sh retitle-live [--limit N]`（正式库只读复制 → `--retitle --limit 20` → inbox 前后一致 → search/get → revert 全部回到原标题且要点还在 → 再跑 → 归档 5 个主题的成员、`ab work --drain` 量到新版可读的耗时 → 清除一个改过标题主题的成员会话（ab get 和运行报告无残留）→ status → 全量估算）。Magpie 网关不通记 blocked（退出码 75），不降级。证据在 `~/.cache/verify-evidence/agentbrain/<时间>/retitle-live/`。
 - 评测复测（上线一周后）用 `scripts/eval-knowledge.ts` 的 `report` / `judge-themes` / `pick-title` / `export-baseline`；归纳、拆分原型在提交 `3c30625`（`scripts/knowledge-prototype.ts`、旧 `src/consolidate.ts`），可复现。

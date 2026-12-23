@@ -233,8 +233,8 @@ test("真实 CLI：ab get 把多个补充目标列全，两端互相可见", () 
     return r.stdout;
   };
   try {
-    const outA = cli(["get", a]);
+    const outA = cli(["get", a, "--expand"]);
     for (const other of [b, c]) assert.ok(outA.includes(`补充了 [${other.slice(0, 8)}]`), `A 要列出补充 ${other.slice(0, 8)}：\n${outA}`);
-    for (const other of [b, c]) assert.ok(cli(["get", other]).includes(`被它补充 [${a.slice(0, 8)}]`), `${other.slice(0, 8)} 要列出被 A 补充`);
+    for (const other of [b, c]) assert.ok(cli(["get", other, "--expand"]).includes(`被它补充 [${a.slice(0, 8)}]`), `${other.slice(0, 8)} 要列出被 A 补充`);
   } finally { s.close(); rmSync(dir, { recursive: true, force: true }); }
 });

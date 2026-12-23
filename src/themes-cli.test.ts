@@ -97,16 +97,16 @@ test("端到端：邮箱 5 条 ab relate --backfill → ab themes --backfill →
   const themes = peek((s) => [...s.project().themes.values()]);
   const mail = themes.find((t) => t.title === MAIL)!;
   const env = themes.find((t) => t.title === ENV)!;
-  const getMail = await ab(["get", mail.id]);
+  const getMail = await ab(["get", mail.id, "--expand"]);
   assert.equal(getMail.code, 0, getMail.err);
   assert.match(getMail.out, new RegExp(`\\[${mail.id}\\] 主题（alpha）: ${MAIL}`));
-  assert.match(getMail.out, /成员 3 条/);
+  assert.match(getMail.out, /成员原句（3 条）:/);
   for (const tag of ["e6", "0e", "8c"]) assert.match(getMail.out, new RegExp(`\\[${ids.get(tag)!.slice(0, 8)}\\] 事实: `));
   assert.doesNotMatch(getMail.out, new RegExp(ids.get("27")!.slice(0, 8)));
 
-  const get8c = await ab(["get", ids.get("8c")!.slice(0, 8)]);
+  const get8c = await ab(["get", ids.get("8c")!.slice(0, 8), "--expand"]);
   assert.match(get8c.out, new RegExp(`所属主题: \\[${[mail.id, env.id].sort().join("\\] .+；\\[")}\\]`));
-  const get27 = await ab(["get", ids.get("27")!.slice(0, 8)]);
+  const get27 = await ab(["get", ids.get("27")!.slice(0, 8), "--expand"]);
   assert.match(get27.out, new RegExp(`所属主题: \\[${env.id}\\] ${ENV}`));
 
   const again = await ab(["themes", "--backfill"]);
@@ -117,7 +117,7 @@ test("端到端：邮箱 5 条 ab relate --backfill → ab themes --backfill →
   const gone = await ab(["get", mail.id]);
   assert.notEqual(gone.code, 0);
   assert.match(gone.out, /找不到主题/);
-  assert.doesNotMatch((await ab(["get", ids.get("8c")!.slice(0, 8)])).out, /所属主题/, "撤销后条目不再有所属主题");
+  assert.doesNotMatch((await ab(["get", ids.get("8c")!.slice(0, 8), "--expand"])).out, /所属主题/, "撤销后条目不再有所属主题");
   assert.equal(peek((s) => s.project().themes.size), 0, "成员集合恢复为空");
 });
 

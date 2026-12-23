@@ -223,6 +223,45 @@ test("回答里提到 <agentbrain-recall> 标签不影响后面的 ab-used 行�
   assert.equal((s.workDb.prepare("SELECT marked FROM recall_runs").get() as { marked: number }).marked, 1);
 });
 
+test("引用扫描取交付行：非 summary 的优先，再按时间取最近；只有 summary 时记在 summary 行", () => {
+  const s = new Store(":memory:", ":memory:");
+  const a = s.remember(null, null, false, { kind: "rule", text: "取邮箱读 biz_mail 不读 email", confirmed: true, source: src });
+  const ctx = { host: "pi" as const, session_id: "sum1", transcript: null, project_id: null };
+  const t = new Date("2026-12-23T02:00:00Z");
+  logInjections(s.workDb, ctx, "get", [a], t);
+  logInjections(s.workDb, ctx, "summary", [a], t);
+  const turns = [
+    { anchor: "u1", role: "user" as const, text: "取邮箱读哪个字段", ts: "2026-12-23T01:59:00.000Z" },
+    { anchor: "a2", role: "assistant" as const, final: true, text: `读 biz_mail\nab-used: 取邮箱读 biz_mail (${a.slice(0, 8)})`, ts: "2026-12-23T02:01:00.000Z" },
+  ];
+  scanSession(s.workDb, "pi", "sum1", turns, () => "取邮箱读 biz_mail 不读 email", null, new Date("2026-12-23T03:00:00Z"));
+  const rows = s.workDb.prepare("SELECT path, cited FROM inject_log WHERE prop_id=? AND session_id='sum1' ORDER BY id").all(a) as { path: string; cited: number }[];
+  assert.deepEqual(rows.map((r) => ({ path: r.path, cited: r.cited })), [{ path: "get", cited: 1 }, { path: "summary", cited: 0 }], "同时间时非 summary 的 get 行优先");
+
+  const ctx2 = { ...ctx, session_id: "sum2" };
+  logInjections(s.workDb, ctx2, "summary", [a], t);
+  const turns2 = [
+    { anchor: "u1", role: "user" as const, text: "取邮箱读哪个字段", ts: "2026-12-23T01:59:00.000Z" },
+    { anchor: "a2", role: "assistant" as const, final: true, text: `读 biz_mail\nab-used: 取邮箱读 biz_mail (${a.slice(0, 8)})`, ts: "2026-12-23T02:01:00.000Z" },
+  ];
+  scanSession(s.workDb, "pi", "sum2", turns2, () => "取邮箱读 biz_mail 不读 email", null, new Date("2026-12-23T03:00:00Z"));
+  assert.equal((s.workDb.prepare("SELECT cited FROM inject_log WHERE session_id='sum2' AND path='summary'").get() as { cited: number }).cited, 1);
+
+  // 先看总结、再打开、再引用：引用记在 get 行，答复里引用的依据编号核对得上
+  const ctx3 = { ...ctx, session_id: "sum3" };
+  logInjections(s.workDb, ctx3, "summary", [a], new Date("2026-12-23T02:00:00Z"));
+  logInjections(s.workDb, ctx3, "get", [a], new Date("2026-12-23T02:00:30Z"));
+  const turns3 = [
+    { anchor: "u1", role: "user" as const, text: "取邮箱读哪个字段", ts: "2026-12-23T01:59:00.000Z" },
+    { anchor: "a2", role: "assistant" as const, final: true, text: `读 biz_mail\nab-used: 取邮箱读 biz_mail (${a.slice(0, 8)})`, ts: "2026-12-23T02:01:00.000Z" },
+  ];
+  scanSession(s.workDb, "pi", "sum3", turns3, () => "取邮箱读 biz_mail 不读 email", null, new Date("2026-12-23T03:00:00Z"));
+  const rows3 = (s.workDb.prepare("SELECT path, cited FROM inject_log WHERE session_id='sum3' ORDER BY id").all() as { path: string; cited: number }[]).map((r) => ({ path: r.path, cited: r.cited }));
+  assert.deepEqual(rows3, [{ path: "summary", cited: 0 }, { path: "get", cited: 1 }]);
+  const report = s.workDb.prepare("SELECT verified FROM memory_report_ids WHERE session_id='sum3' AND short_id=?").get(a.slice(0, 8)) as { verified: number } | undefined;
+  assert.equal(report?.verified, 1, "答复里引用依据编号能核对上");
+});
+
 test("引用说明：常驻偏好不列，只列这次专门用到的记忆", () => {
   assert.match(CITE_INSTRUCTION, /常驻偏好[^。]*不列/);
   assert.doesNotMatch(CITE_INSTRUCTION, /包括常驻偏好/);

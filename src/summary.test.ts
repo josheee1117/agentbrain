@@ -21,6 +21,8 @@ import { purge } from "./admin.ts";
 import { SUMMARY_SYSTEM, SUMMARY_MIN_MEMBERS, SUMMARY_MAX_CHARS, readSummary, summaryView, summaryOutdated, summarizableMembers, buildSummaryMessages } from "./summary.ts";
 import * as intake from "./intake.ts";
 import { RELATE_WATERMARK_KEY, ensureRelateWatermark, runWork, type WorkDeps } from "./work.ts";
+import { runLifecyclePass } from "./lifecycle.ts";
+import { setCite } from "./telemetry.ts";
 import { matterVector, modelReply } from "./theme-fixtures.ts";
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "ab-summary-")));
@@ -593,6 +595,61 @@ test("清除一个来源会话后，相关总结从库里和 store.db 正文里�
   e.store.close();
   const buf = readFileSync(join(e.dir, "store.db"));
   assert.equal(buf.includes(Buffer.from(needle)), false, "store.db 正文里搜不到那句话");
+});
+
+test("读时判断：被任一评判模型判 wrong 的依据，引用它的句子失效并换成依据原句", () => {
+  const e = env();
+  const a = e.put("甲"), b = e.put("乙"), c = e.put("丙");
+  e.theme("th000001", a, b, c);
+  e.publish("th000001");
+  e.summarizeNow("th000001", [
+    { text: "规则甲乙", cites: [a, b] },
+    { text: "提示丙", cites: [c], hint: true },
+  ]);
+  const P = e.store.project();
+  assert.deepEqual(summaryView(P.themes.get("th000001")!, P, new Set([b])), [
+    { source: "提示", text: "提示丙", cites: [c] },
+    { source: "原句", text: "原句 甲", cites: [a] },
+    { source: "原句", text: "原句 乙", cites: [b] },
+  ]);
+  e.store.close();
+});
+
+test("记账：path='summary' 只算送到过，不算实盘采纳，也不算注入次数降级依据", () => {
+  const e = env();
+  const draft = e.put("只有总结送到的草稿");
+  const now = new Date(e.clock.t);
+  const db = e.store.workDb;
+  const ins = db.prepare("INSERT INTO inject_log(ts,host,session_id,prop_id,path,cited,failed) VALUES(?,?,?,?,?,?,0)");
+  for (const sid of ["s1", "s2"]) ins.run(now.toISOString(), "pi", sid, draft, "summary", 1);
+  const promoted = runLifecyclePass(e.store, { now });
+  assert.equal(promoted.promotedAdoption.some((x) => x.id === draft), false, "summary 引用不算实盘采纳");
+  assert.equal(e.store.project().props.get(draft)!.confirmed, false);
+
+  setCite(db, true);
+  const machine = e.put("机器确认的老条目");
+  e.store.commit([{ kind: "confirm", project_id: e.pid, session_id: null, target_id: machine, body: { by: "corroboration", sessions: ["x", "y"] } }], () => {});
+  db.prepare("UPDATE events SET ts=? WHERE id=?").run(new Date(now.getTime() - 61 * 86_400_000).toISOString(), machine);
+  for (let i = 0; i < 5; i++) ins.run(new Date(now.getTime() - i * 86_400_000).toISOString(), "pi", `m${i}`, machine, "summary", 0);
+  const demoted = runLifecyclePass(e.store, { now });
+  assert.equal(demoted.demotedToOnDemand.some((x) => x.id === machine), false, "summary 行不算注入次数");
+  e.store.close();
+});
+
+test("清除会话按 prop_id 删掉 summary_checks 相关行，其他条目的留存", () => {
+  const e = env();
+  const a = e.put("甲", { session: "sess-A" });
+  const b = e.put("乙", { session: "sess-B" });
+  const c = e.put("丙", { session: "sess-C" });
+  e.theme("th000001", b, a, c);
+  e.publish("th000001");
+  const ins = e.store.workDb.prepare("INSERT INTO summary_checks(event_id,prop_id,judge,verdict,ts) VALUES(?,?,?,?,?)");
+  ins.run("evt-1", a, "judge-a", "wrong", new Date(e.clock.t).toISOString());
+  ins.run("evt-1", b, "judge-a", "enough", new Date(e.clock.t).toISOString());
+  purge(e.store, e.dir, "sess-A", { dropBackups: true });
+  const left = e.store.workDb.prepare("SELECT prop_id FROM summary_checks").all() as { prop_id: string }[];
+  assert.deepEqual(left.map((r) => r.prop_id), [b]);
+  e.store.close();
 });
 
 test("summarizableMembers 只保留有效成员里非用户确认的；模型消息和判断共用这个口径", () => {

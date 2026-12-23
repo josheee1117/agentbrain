@@ -83,7 +83,8 @@ test("端到端：邮箱 5 条 relate → themes → knowledge --build → ab ge
   const env = themes.find((t) => t.title === ENV)!;
 
   const before = await ab(["get", mail.id]);
-  assert.match(before.out, /知识: 尚未生成（存量主题/, "存量主题后台不碰，在批量命令之前没有知识");
+  assert.match(before.out, new RegExp(`\\[${mail.id}\\] 主题（alpha）: ${MAIL}`));
+  assert.doesNotMatch(before.out, /总结是模型写的/, "没有总结时列成员原句");
   assert.deepEqual(deriveBodies(), []);
 
   const dry = await ab(["knowledge", "--build", "--dry-run", "--json"]);
@@ -103,12 +104,14 @@ test("端到端：邮箱 5 条 relate → themes → knowledge --build → ab ge
 
   const getMail = await ab(["get", mail.id]);
   assert.equal(getMail.code, 0, getMail.err);
-  assert.match(getMail.out, /知识（3 个要点，原句生成）:/);
+  assert.match(getMail.out, new RegExp(`\\[${mail.id}\\] 主题（alpha）: ${MAIL}`));
   for (const tag of ["e6", "0e", "8c"]) {
-    assert.match(getMail.out, new RegExp(`引用 ${ids.get(tag)!.slice(0, 8)} \\| 条件 ${FIX[tag].trigger.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\| 场景 全阶段 \\| 含未确认`));
+    assert.match(getMail.out, new RegExp(`\\[${ids.get(tag)!.slice(0, 8)}\\]（原句）`));
   }
-  assert.ok(getMail.out.indexOf("知识（") < getMail.out.indexOf("成员 3 条"), "知识在成员列表之上");
-  assert.match((await ab(["get", env.id])).out, /知识（3 个要点/);
+  const getMailExp = await ab(["get", mail.id, "--expand"]);
+  assert.match(getMailExp.out, /成员原句（3 条）:/);
+  for (const tag of ["e6", "0e", "8c"]) assert.ok(getMailExp.out.includes(FIX[tag].text), `--expand 列成员原句 ${tag}`);
+  assert.match((await ab(["get", env.id])).out, new RegExp(`\\[${env.id}\\] 主题（alpha）: ${ENV}`));
   assert.match((await ab(["knowledge", "--build"])).out, /没有待生成/);
 
   // 改一个成员的按需标签：fp 变了，后台排空只写核对事件（该主题已有知识，不再是"从没有过知识"的存量）
@@ -125,7 +128,7 @@ test("端到端：邮箱 5 条 relate → themes → knowledge --build → ab ge
   // 撤销整次建库：知识清空，回到"尚未生成"
   assert.equal((await ab(["revert", report.run])).code, 0);
   assert.equal(peek((s) => [...s.project().themes.values()].filter((t) => t.knowledge).length), 0);
-  assert.match((await ab(["get", mail.id])).out, /知识: 尚未生成/);
+  assert.match((await ab(["get", mail.id])).out, new RegExp(`\\[${mail.id}\\] 主题（alpha）: ${MAIL}`));
 });
 
 test("端到端：ab knowledge 的参数校验", async () => {

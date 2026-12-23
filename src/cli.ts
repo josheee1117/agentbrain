@@ -8,7 +8,7 @@ import { homedir, tmpdir } from "node:os";
 import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
-import { Store, tighten, type Embedder } from "./store.ts";
+import { Store, tighten, type Embedder, type SearchHit } from "./store.ts";
 import { backup, backupDue, inspectDb, listBackups, purge, purgePlan, renderPurge, restore } from "./admin.ts";
 import { createInterface } from "node:readline/promises";
 import { checkAnchors, parseAnchor, type Alternative, type Host, type Projection, type PropKind, type Proposition, type Scene, type SourcePointer, type TagBody, type Theme, SCENES } from "./l2.ts";
@@ -25,9 +25,11 @@ import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
 import { formatSceneBackfill, runSceneBackfill } from "./scene-backfill.ts";
 import { formatThemeBackfill, planThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
 import { formatKnowledgeBuild, formatRetitle, formatSummarize, planKnowledgeBuild, runKnowledgeBuild, runKnowledgeRetitle, runKnowledgeSummarize } from "./knowledge-build.ts";
-import { createTitler } from "./retitle.ts";
+import { createTitler, loadKnowledgeConfig } from "./retitle.ts";
 import { pinPreviousKnowledge } from "./knowledge.ts";
-import { formatKnowledgeUpdates, themeLine as themeRow, themesOfHits } from "./knowledge-read.ts";
+import { formatKnowledgeUpdates, renderSummaryItem, renderThemeView, SEARCH_THEME_HEADER, SEARCH_THEME_LINES, SEARCH_UNTHEMED_MAX, themeLine as themeRow, themesOfHits } from "./knowledge-read.ts";
+import { summaryView } from "./summary.ts";
+import { formatSummaryChecks, runSummaryChecks, SUMMARY_CHECK_SAMPLE, wrongSummaryProps } from "./summary-check.ts";
 import { describeRun, findRevertable, listRuns, revertRun } from "./runs.ts";
 import { BACKLOG_WINDOWS_PER_SWEEP, MAX_MANUAL_VERIFY_PER_RUN, RELATE_BATCH, RELATE_SIM, RELATE_TOP, formatRecheck, kickWork, nextVerifyOutcome, piSessionId, requestWork, runWork, runWorkDrain, verifyQueuedForProject, workPending, type WorkDeps } from "./work.ts";
 import { resolveTrunkRef, scanChangedProject, type ChangeScanResult } from "./changeverify.ts";
@@ -863,33 +865,55 @@ function printSceneSummary(all: Proposition[], rows: Proposition[], scenes: Scen
   if (rows.length || rest.length) console.log(buildSceneTriggerLine(all.filter((p) => p.on_demand), scenes));
 }
 
-/** 关键词：混合检索命中，先列命中条目所在的主题，再列条目；项目目录里再带一段其他项目里相近的。 */
-async function searchByQuery(scope: SearchScope, query: string, values: { kind?: string; archived?: boolean }): Promise<void> {
-  const { store, projects, includeGlobal, crossProject } = scope;
+/** 默认页：最多 8 个主题各一句最贴的总结/原句，没归主题的最多 4 条原句。返回要记账的原句和总结依据条目。 */
+function printCompactSearch(scope: SearchScope, projection: Projection, hits: readonly SearchHit[]): { printedSearch: string[]; printedSummary: string[] } {
+  const { store } = scope;
   const names = namesOf(store);
-  const projection = store.project();
   const props = projection.props;
-  const { embedder, reason } = createEmbedder();
-  const { hits, cross, degraded } = await store.searchHybrid(query, {
-    projects,
-    includeGlobal,
-    kind: values.kind as PropKind | undefined,
-    includeArchived: values.archived,
-    limit: SEARCH_MAX_HITS,
-    crossProject,
-  }, embedder);
-  if (!hits.length) {
-    console.log("没有匹配的记忆。");
-  }
-  // 先列知识（单 41）：命中条目所在的主题，每条一行；标脏的照常列，标"更新中"
-  printThemeBlock(themesOfHits(projection, hits.map((h) => h.id), projectInScope(scope)).map((theme) => ({ theme })));
   const links = linkIndex(props, projection.relations);
+  const hitRank = new Map<string, number>();
+  hits.forEach((h, i) => { if (!hitRank.has(h.id)) hitRank.set(h.id, i); });
+  const printedSearch: string[] = [];
+  const printedSummary: string[] = [];
+  const themeList = themesOfHits(projection, hits.map((h) => h.id), projectInScope(scope));
+  if (themeList.length) {
+    console.log(SEARCH_THEME_HEADER);
+    const wrongProps = wrongSummaryProps(store.workDb);
+    for (const theme of themeList) {
+      console.log(`[${theme.id}] ${theme.title}（${theme.members.length} 条${theme.dirty ? "，更新中" : ""}）`);
+      const items = summaryView(theme, projection, wrongProps).map((item, idx) => ({
+        item, idx, rank: Math.min(...item.cites.map((id) => hitRank.get(id) ?? Infinity)),
+      })).sort((a, b) => a.rank - b.rank || a.idx - b.idx).slice(0, SEARCH_THEME_LINES);
+      for (const { item } of items) {
+        console.log(renderSummaryItem(item, props, "  - "));
+        (item.source === "原句" ? printedSearch : printedSummary).push(...item.cites);
+      }
+    }
+  }
+  const unthemed = hits.filter((h) => (props.get(h.id)?.themes.length ?? 0) === 0).slice(0, SEARCH_UNTHEMED_MAX);
+  if (unthemed.length) {
+    console.log("没归主题的:");
+    for (const h of unthemed) {
+      const p = props.get(h.id);
+      const scopeName = p ? SCOPE_LABEL(p, names) : "未知";
+      console.log(`[${short(h.id)}] ${scopeName} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}${hitMark(h)}${p ? linkState(p) : ""}${p ? disputed(p) : ""}: ${oneLine(p ? p.text : h.text)}${p ? linkCount(links, p.id) : ""}`);
+      printedSearch.push(h.id);
+    }
+  }
+  return { printedSearch, printedSummary };
+}
+
+/** 带 --kind 或 --archived：照旧先列主题，再列前 8 条全文和第 9 名起的一行版。 */
+function printFullSearch(scope: SearchScope, projection: Projection, hits: readonly SearchHit[]): void {
+  const { store } = scope;
+  const names = namesOf(store);
+  const props = projection.props;
+  const links = linkIndex(props, projection.relations);
+  printThemeBlock(themesOfHits(projection, hits.map((h) => h.id), projectInScope(scope)).map((theme) => ({ theme })));
   hits.slice(0, SEARCH_FULL_ROWS).forEach((h) => {
     const p = props.get(h.id);
-    const scope = p ? SCOPE_LABEL(p, names) : "未知";
-    const mark = p ? marks(p) : "";
-    // 正文用投影里的 p.text：命中里的 text 是索引文本（正文 + why + body）
-    console.log(`[${short(h.id)}] ${scope} ${KIND_LABEL[h.kind]}${mark}${hitMark(h)}${p ? linkState(p) : ""}${p ? disputed(p) : ""}: ${oneLine(p ? p.text : h.text)}${p ? linkCount(links, p.id) : ""}`);
+    const scopeName = p ? SCOPE_LABEL(p, names) : "未知";
+    console.log(`[${short(h.id)}] ${scopeName} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}${hitMark(h)}${p ? linkState(p) : ""}${p ? disputed(p) : ""}: ${oneLine(p ? p.text : h.text)}${p ? linkCount(links, p.id) : ""}`);
   });
   const more = hits.slice(SEARCH_FULL_ROWS);
   if (more.length) {
@@ -900,24 +924,52 @@ async function searchByQuery(scope: SearchScope, query: string, values: { kind?:
     }
   }
   if (hits.length) console.log(SEARCH_EXPAND_HINT);
-  if (degraded) console.log(`（仅全文检索：${reason ?? degraded}${crossProject && !cross ? "；跨项目段也要算查询向量，这次没查" : ""}）`);
-  let crossIds: string[] = [];
-  if (cross && (cross.hits.length || cross.pending > 0)) {
-    if (cross.hits.length) {
-      console.log("其他项目里相近的：");
-      for (const h of cross.hits) {
-        const p = props.get(h.id);
-        console.log(`[${short(h.id)}] ${names.get(h.project_id) ?? "未知项目"} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}${p ? disputed(p) : ""}: ${firstLine(p ? p.text : h.text, SEARCH_BRIEF_CHARS)}（${h.similarity.toFixed(2)}）`);
-      }
+}
+
+/** 项目目录里搜索：其他项目里相近的段；返回要记入 search 的跨项目条目 id。 */
+function printCrossProject(store: Store, projection: Projection, cross: Awaited<ReturnType<Store["searchHybrid"]>>["cross"]): string[] {
+  if (!cross || (!cross.hits.length && cross.pending <= 0)) return [];
+  const names = namesOf(store);
+  const props = projection.props;
+  if (cross.hits.length) {
+    console.log("其他项目里相近的：");
+    for (const h of cross.hits) {
+      const p = props.get(h.id);
+      console.log(`[${short(h.id)}] ${names.get(h.project_id) ?? "未知项目"} ${KIND_LABEL[h.kind]}${p ? marks(p) : ""}${p ? disputed(p) : ""}: ${firstLine(p ? p.text : h.text, SEARCH_BRIEF_CHARS)}（${h.similarity.toFixed(2)}）`);
     }
-    if (cross.pending > 0) console.log(`另有 ${cross.pending} 条其他项目的记忆还没算向量，可能漏`);
-    crossIds = cross.hits.map((h) => h.id);
   }
+  if (cross.pending > 0) console.log(`另有 ${cross.pending} 条其他项目的记忆还没算向量，可能漏`);
+  return cross.hits.map((h) => h.id);
+}
+
+/** 关键词：混合检索命中。默认页列最贴的总结（主题与没归主题的原句），带 --kind / --archived 时照旧列条目；项目目录里再带一段其他项目里相近的。 */
+async function searchByQuery(scope: SearchScope, query: string, values: { kind?: string; archived?: boolean }): Promise<void> {
+  const { store, projects, includeGlobal, crossProject } = scope;
+  const projection = store.project();
+  const { embedder, reason } = createEmbedder();
+  const { hits, cross, degraded } = await store.searchHybrid(query, {
+    projects,
+    includeGlobal,
+    kind: values.kind as PropKind | undefined,
+    includeArchived: values.archived,
+    limit: SEARCH_MAX_HITS,
+    crossProject,
+  }, embedder);
+  if (!hits.length) console.log("没有匹配的记忆。");
+  const compact = !values.kind && !values.archived;
+  const printed = compact ? printCompactSearch(scope, projection, hits) : (printFullSearch(scope, projection, hits), { printedSearch: [], printedSummary: [] });
+  if (degraded) console.log(`（仅全文检索：${reason ?? degraded}${crossProject && !cross ? "；跨项目段也要算查询向量，这次没查" : ""}）`);
+  const crossIds = printCrossProject(store, projection, cross);
   telemetry(() => {
     const ctx = detectCtx(store, process.cwd());
     const now = new Date();
     logQuery(store.workDb, ctx, "search", now);
-    logInjections(store.workDb, ctx, "search", [...hits.map((h) => h.id), ...crossIds], now);
+    if (compact) {
+      logInjections(store.workDb, ctx, "search", [...printed.printedSearch, ...crossIds], now);
+      if (printed.printedSummary.length) logInjections(store.workDb, ctx, "summary", printed.printedSummary, now);
+    } else {
+      logInjections(store.workDb, ctx, "search", [...hits.map((h) => h.id), ...crossIds], now);
+    }
   });
 }
 
@@ -928,131 +980,138 @@ function themeLine(store: Store, p: Proposition): string {
   return `所属主题: ${p.themes.map((id) => `[${id}] ${themes.get(id)!.title}`).join("；")}（ab get <主题 id> 看全部成员）`;
 }
 
-/** ab get <主题>：标题、范围、成员（每条一行：id、种类、正文前 60 字）。 */
-function showTheme(store: Store, theme: Theme): void {
-  const props = store.project().props;
-  const scope = theme.project_id === null ? "全局" : (namesOf(store).get(theme.project_id) ?? "未知项目");
-  console.log([
-    `[${theme.id}] 主题（${scope}）: ${theme.title}`,
-    ...knowledgeLines(theme),
-    `成员 ${theme.members.length} 条${theme.members.length ? "" : "（成员都已归档或退出）"}:`,
-    ...theme.members.map((id) => {
-      const m = props.get(id)!;
-      return `  [${short(id)}] ${KIND_LABEL[m.kind]}: ${firstLine(m.text, SEARCH_BRIEF_CHARS)}`;
-    }),
-  ].join("\n"));
-}
-
 const SCENE_ZH: Record<string, string> = { design: "设计", code: "开发", test: "测试", review: "review" };
-const KNOWLEDGE_TEXT_CHARS = 80;
 
-/** ab get <主题> 在成员列表之上的知识（B2）：每个要点一行，标脏时标"更新中"。 */
-function knowledgeLines(theme: Theme): string[] {
-  const k = theme.knowledge;
-  if (!k) return [!theme.dirty ? "知识: 没有" : theme.run !== undefined ? "知识: 尚未生成（存量主题，用 ab knowledge --build 生成）" : "知识: 更新中（后台生成）"];
-  const stale = theme.dirty ? "，更新中（下面是上一版）" : "";
-  const pinned = k.pinned ? "，已按 ab knowledge revert 钉回上一版（依据变化后自动重算）" : "";
-  const rows = k.points.map((pt, i) => [
-    `  ${i + 1}. ${firstLine(pt.text, KNOWLEDGE_TEXT_CHARS)}`,
-    `引用 ${pt.cites.map(short).join("、")}`,
-    pt.conditions.length ? `条件 ${pt.conditions.join("；")}` : "无条件",
-    `场景 ${pt.scenes.length ? pt.scenes.map((x) => SCENE_ZH[x]).join("/") : "全阶段"}`,
-    pt.conflict ? `冲突 ${pt.conflict.map(short).join("、")}` : "",
-    pt.confirmed ? "全部已确认" : "含未确认",
-  ].filter(Boolean).join(" | "));
-  return [`知识（${k.points.length} 个要点，原句生成${pinned}${stale}）:`, ...rows];
+/** ab get <主题>：标题、全部句子和依据编号；--expand 再加成员原句。 */
+function showTheme(store: Store, proj: Projection, theme: Theme, expand: boolean, wrongProps: ReadonlySet<string>): { summaryIds: string[]; originalIds: string[] } {
+  const names = namesOf(store);
+  const scope = theme.project_id === null ? "全局" : (names.get(theme.project_id) ?? "未知项目");
+  const view = renderThemeView(theme, proj, { scope, wrongProps, expand });
+  console.log(view.lines.join("\n"));
+  return { summaryIds: view.summaryIds, originalIds: view.originalIds };
 }
 
-/** 输出一个条目。 */
-function showProp(store: Store, p: Proposition, expand: boolean): void {
-  const names = namesOf(store);
-  const stateMark = p.state === "archived" ? "（已归档）" : p.state === "superseded" ? "（已被替代）" : "";
-  // §8.11.4 顺序：text、why、alternatives（每项附它引用的原话）、body、全部原话，然后才是关联和近邻
-  const altLines = p.alternatives.length
-    ? ["否掉的方案:", ...p.alternatives.map((a) => {
-      const q = a.evidence === undefined ? "" : p.evidence[a.evidence]?.quote;
-      return `  ${a.option}：${a.rejected_because}${q ? `（「${q}」）` : ""}`;
-    })]
-    : [];
-  const quotes = quoteLines(p);
-  const linesOut = [
-    `[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${stateMark}${p.confirmed ? "" : p.origin === "extract" ? " 未确认（自动沉淀）" : p.origin === "auto" ? " 未确认（收口提炼）" : " 未确认（agent 自记）"}${unresolvedMark(p)}${p.unreconciled ? " 关系未判定" : ""}: ${p.text}`,
-    confirmedLine(p),
-    writtenLine(p),
+function propAltLines(p: Proposition): string[] {
+  if (!p.alternatives.length) return [];
+  return ["否掉的方案:", ...p.alternatives.map((a) => {
+    const q = a.evidence === undefined ? "" : p.evidence[a.evidence]?.quote;
+    return `  ${a.option}：${a.rejected_because}${q ? `（「${q}」）` : ""}`;
+  })];
+}
+
+/** 默认输出里的六类警示和操作提示。 */
+function propWarningLines(store: Store, p: Proposition): string[] {
+  const proj = store.project();
+  const all = proj.props;
+  const supersededBy = p.superseded_by ? all.get(p.superseded_by) : undefined;
+  return [
     p.expired ? `到期未确认，已归档（撤销用 ab archive --reactivate ${short(p.id)}）` : "",
-    p.trigger ? `触发: ${p.trigger}` : "",
+    p.stale ? `与代码不符（HEAD ${p.stale.head.slice(0, 10)}）: ${p.stale.refs.map(codeRef).join("；")}（待用户核实：ab verify ${short(p.id)} 重核，ab confirm ${short(p.id)} 保留）` : "",
+    p.state === "superseded" ? `已被替代${supersededBy ? `: [${short(supersededBy.id)}] ${supersededBy.text}` : ""}（要恢复旧条目用 ab archive --reactivate ${short(p.id)}）` : "",
+    p.superseded_draft ? `[已被草稿 ${short(p.superseded_draft)} 替代] 不再召回或计入待确认。归档新草稿用 ab archive ${short(p.superseded_draft)}，保留其中一条用 ab confirm <id>。` : "",
+    p.merged_into ? `已判定为重复并归档（撤销用 ab archive --reactivate ${short(p.id)}）` : "",
+    ...p.conflicts.map((id) => {
+      const c = all.get(id)!;
+      return `与 [${short(id)}] 冲突（关系判定）: ${c.text}（两条不能同时成立；作废哪条就 ab archive 哪条）`;
+    }),
+    ...p.pending_corrections.map((id) => {
+      const c = all.get(id)!;
+      // 模型建议替代已确认条目：确认建议方改不了本条，要采纳就归档本条
+      if (c.supersedes_by_relate && p.confirmed) return `模型建议替代本条 [${short(id)}]: ${c.text}（采纳用 ab archive ${short(p.id)}，不采纳用 ab relate ${short(id)} ${short(p.id)} --coexist）`;
+      return `待确认的纠正 [${short(id)}]: ${c.text}（认可用 ab confirm ${short(id)}，否决用 ab archive ${short(id)}）`;
+    }),
+    ...proj.relations.flatMap((r) => {
+      if (r.outcome !== "duplicate" || !r.ids.includes(p.id)) return [];
+      const other = all.get(r.ids[0] === p.id ? r.ids[1] : r.ids[0])!;
+      if (other.state !== "active" || p.state !== "active" || !(p.confirmed || other.confirmed)) return [];
+      return [`疑似重复 [${short(other.id)}]（关系判定）: ${other.text}（确属重复就 ab archive ${short(p.id)} 或 ab archive ${short(other.id)}（归档多余的那条）；不是重复用 ab relate ${short(p.id)} ${short(other.id)} --coexist）`];
+    }),
+  ].filter(Boolean);
+}
+
+/** --expand 的来由、否掉的方案、原话、归属、锚点、主题与来源。 */
+function propExpandDetailLines(store: Store, p: Proposition, names: Map<string, string>, altLines: string[], quotes: string[]): string[] {
+  return [
+    writtenLine(p),
     p.import_ref ? `导入自 Pensieve ${p.import_ref.id}: ${p.import_ref.path}${p.import_ref.also?.length ? `（另有 ${p.import_ref.also.length} 处相同副本）` : ""}` : "",
     p.why ? `为什么: ${p.why}` : "",
     ...altLines,
-    p.body ? `正文:\n${p.body}` : "",
-    p.value?.flags?.includes("body_dropped") ? "正文未入库（抽取时被校验拦下）" : "",
     ...quotes,
     ownershipLine(p, names),
     p.basis ? `依据: ${BASIS_LABEL[p.basis] ?? p.basis}，引文 ${p.evidence.length} 处（${p.evidence.map((e) => `${e.role}@${e.anchor.slice(0, 12)}`).join("、")}）` : "",
     p.extra_sources.length ? `另有 ${p.extra_sources.length} 处来源（${p.extra_sources.map((x) => `${x.host ?? "?"}:${(x.session_id ?? "?").slice(0, 8)} ${BASIS_LABEL[x.basis] ?? x.basis}`).join("、")}）` : "",
     p.anchors.length ? `代码锚点（基准 ${p.anchor_head ? p.anchor_head.slice(0, 10) : "未记"}）: ${p.anchors.join("；")}` : "",
     p.code_evidence ? `代码证据（HEAD ${p.code_evidence.head.slice(0, 10)}）: ${p.code_evidence.refs.map(codeRef).join("；")}` : "",
-    p.stale ? `与代码不符（HEAD ${p.stale.head.slice(0, 10)}）: ${p.stale.refs.map(codeRef).join("；")}` : "",
-    p.superseded_draft ? `[已被草稿 ${short(p.superseded_draft)} 替代] 不再召回或计入待确认。归档新草稿用 ab archive ${short(p.superseded_draft)}，保留其中一条用 ab confirm <id>。` : "",
-    // 并入、替代的对方在下面"关联"里列；冲突和待确认纠正在这里带操作提示。
-    p.merged_into ? `已判定为重复并归档（撤销用 ab archive --reactivate ${short(p.id)}）` : "",
-    ...p.conflicts.map((id) => {
-      const c = store.project().props.get(id)!;
-      return `与 [${short(id)}] 冲突（关系判定）: ${c.text}（两条不能同时成立；作废哪条就 ab archive 哪条）`;
-    }),
-    ...p.pending_corrections.map((id) => {
-      const c = store.project().props.get(id)!;
-      // 模型建议替代已确认条目：确认建议方改不了本条，要采纳就归档本条
-      if (c.supersedes_by_relate && p.confirmed) return `模型建议替代本条 [${short(id)}]: ${c.text}（采纳用 ab archive ${short(p.id)}，不采纳用 ab relate ${short(id)} ${short(p.id)} --coexist）`;
-      return `待确认的纠正 [${short(id)}]: ${c.text}（认可用 ab confirm ${short(id)}，否决用 ab archive ${short(id)}）`;
-    }),
-    ...store.project().relations.flatMap((r) => {
-      if (r.outcome !== "duplicate" || !r.ids.includes(p.id)) return [];
-      const other = store.project().props.get(r.ids[0] === p.id ? r.ids[1] : r.ids[0])!;
-      if (other.state !== "active" || p.state !== "active" || !(p.confirmed || other.confirmed)) return [];
-      return [`疑似重复 [${short(other.id)}]（关系判定）: ${other.text}（确属重复就 ab archive ${short(p.id)} 或 ab archive ${short(other.id)}（归档多余的那条）；不是重复用 ab relate ${short(p.id)} ${short(other.id)} --coexist）`];
-    }),
     themeLine(store, p),
     `来源: ${p.source.summary}（${p.source.host ?? "命令行"}）${p.source.transcript ? "" : "（没有可展开的对话记录）"}${p.source.relayed_by ? `（经 ${p.source.relayed_by.host} 主会话转记）` : ""}  记录于 ${p.ts.slice(0, 10)}`,
   ].filter(Boolean);
-  if (p.model_outputs.length) {
-    const rememberLabel = p.origin === "auto" ? "收口提炼" : "抽取";
-    const labels = { remember: rememberLabel, evidence: "追加证据", relate: "关系判定", verify: "代码核验" };
-    linesOut.push("模型产出记录:", ...p.model_outputs.map((o) =>
-      `  [${short(o.event_id)}] ${labels[o.kind]}: ${o.model ?? "未记录"}，提示词版本 ${o.prompt_version ?? "未记录"}`));
-  }
-  // 双向关联（§11.6 (ii)）：每个一行，带对方状态和正文第一行；上面已列出的冲突和待确认纠正不重复。
+}
+
+/** --expand 的模型产出记录、双向关联和向量近邻。 */
+function propRelationLines(store: Store, p: Proposition, names: Map<string, string>): string[] {
   const proj = store.project();
   const all = proj.props;
   const rel = (linkIndex(all, proj.relations).get(p.id) ?? []).filter((l) => !p.pending_corrections.includes(l.id) && !(l.type === "conflicts" && p.conflicts.includes(l.id)));
+  const lines: string[] = [];
+  if (p.model_outputs.length) {
+    const rememberLabel = p.origin === "auto" ? "收口提炼" : "抽取";
+    const labels = { remember: rememberLabel, evidence: "追加证据", relate: "关系判定", verify: "代码核验" };
+    lines.push("模型产出记录:", ...p.model_outputs.map((o) => `  [${short(o.event_id)}] ${labels[o.kind]}: ${o.model ?? "未记录"}，提示词版本 ${o.prompt_version ?? "未记录"}`));
+  }
   if (rel.length) {
-    linesOut.push("关联:", ...rel.map((l) => {
+    lines.push("关联:", ...rel.map((l) => {
       const n = all.get(l.id)!;
       return `  ${LINK_LABEL[l.type]} [${short(n.id)}]${linkState(n)} ${SCOPE_LABEL(n, names)} ${KIND_LABEL[n.kind]}${marks(n)}: ${firstLine(n.text, SEARCH_BRIEF_CHARS)}`;
     }));
   }
   const shown = new Set<string | undefined>([p.supersedes, p.superseded_by, ...p.conflicts, ...p.pending_corrections, ...rel.map((l) => l.id)]);
   const near = store.neighbors(p.id);
-  if (near === null) linesOut.push("相关: 近邻不可用，这条还没有向量");
+  if (near === null) lines.push("相关: 近邻不可用，这条还没有向量");
   else {
     const rows = near.filter((n) => !shown.has(n.prop.id)).slice(0, GET_MAX_NEIGHBORS).map(({ prop: n, similarity }) =>
       `  [${short(n.id)}] ${SCOPE_LABEL(n, names)} ${KIND_LABEL[n.kind]}${marks(n)}: ${n.text.split("\n")[0]}（${similarity.toFixed(2)}）`);
-    if (rows.length) linesOut.push("相关（向量近邻）:", ...rows);
+    if (rows.length) lines.push("相关（向量近邻）:", ...rows);
   }
-  if (expand) {
-    const disc = expandSource(p.source);
-    if (disc || !p.import_ref) {
-      // §8.11.4：原对话不在了，先列库里存的原话，再说原对话不可用
-      if (!disc && quotes.length) linesOut.push("", `--- 原对话已不可用：transcript 不存在或定位点失效（${p.source.transcript ? "定位点失效" : "没有 transcript"}），下面是库里存的原话 ---`, ...quotes);
-      else linesOut.push("", "--- 当时的讨论 ---", disc ? disc : "来源不可用：transcript 不存在或定位点失效。");
-    } else {
-      // Pensieve 导入条没有 transcript：打开导入时记下的原 md 文件（§11.6 (iii)）
-      const r = expandImport(p.import_ref);
-      linesOut.push("", "--- Pensieve 原文件 ---");
-      if (r.ok) linesOut.push(`${displayPath(r.path, homedir())}${r.changed ? "（导入后改过：内容哈希与导入时不同，下面是现在的内容）" : ""}`, r.text, ...(r.truncated ? ["（已截断，完整内容看原文件）"] : []));
-      else linesOut.push(`原文件不可用：${r.reason}`);
-    }
+  return lines;
+}
+
+/** --expand 的当时对话或导入的原文件。 */
+function propDiscussionLines(p: Proposition, quotes: string[]): string[] {
+  const disc = expandSource(p.source);
+  if (disc || !p.import_ref) {
+    // §8.11.4：原对话不在了，先列库里存的原话，再说原对话不可用
+    if (!disc && quotes.length) return ["", `--- 原对话已不可用：transcript 不存在或定位点失效（${p.source.transcript ? "定位点失效" : "没有 transcript"}），下面是库里存的原话 ---`, ...quotes];
+    return ["", "--- 当时的讨论 ---", disc ? disc : "来源不可用：transcript 不存在或定位点失效。"];
   }
+  // Pensieve 导入条没有 transcript：打开导入时记下的原 md 文件（§11.6 (iii)）
+  const r = expandImport(p.import_ref);
+  if (r.ok) return ["", "--- Pensieve 原文件 ---", `${displayPath(r.path, homedir())}${r.changed ? "（导入后改过：内容哈希与导入时不同，下面是现在的内容）" : ""}`, r.text, ...(r.truncated ? ["（已截断，完整内容看原文件）"] : [])];
+  return ["", "--- Pensieve 原文件 ---", `原文件不可用：${r.reason}`];
+}
+
+/** 输出一个条目：默认给编号行、原句、适用情形、详情、可信状态和警示；其余放 --expand。 */
+function showProp(store: Store, p: Proposition, expand: boolean): void {
+  const names = namesOf(store);
+  const stateMark = p.state === "archived" ? "（已归档）" : p.state === "superseded" ? "（已被替代）" : "";
+  const header = `[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${stateMark}${p.confirmed ? "" : p.origin === "extract" ? " 未确认（自动沉淀）" : p.origin === "auto" ? " 未确认（收口提炼）" : " 未确认（agent 自记）"}${unresolvedMark(p)}${p.unreconciled ? " 关系未判定" : ""}: ${p.text}`;
+  const linesOut = [
+    header,
+    p.trigger ? `触发: ${p.trigger}` : "",
+    p.scenes.length ? `场景: ${p.scenes.map((s) => SCENE_ZH[s] ?? s).join("/")}` : "",
+    p.body ? `正文:\n${p.body}` : "",
+    p.value?.flags?.includes("body_dropped") ? "正文未入库（抽取时被校验拦下）" : "",
+    confirmedLine(p),
+    ...propWarningLines(store, p),
+  ].filter(Boolean);
+  if (!expand) {
+    linesOut.push(`更多用 ab get ${short(p.id)} --expand 看：来由、否掉的方案、原话、关联、近邻、当时对话`);
+    console.log(linesOut.join("\n"));
+    return;
+  }
+  const quotes = quoteLines(p);
+  linesOut.push(...propExpandDetailLines(store, p, names, propAltLines(p), quotes));
+  linesOut.push(...propRelationLines(store, p, names));
+  linesOut.push(...propDiscussionLines(p, quotes));
   console.log(linesOut.join("\n"));
 }
 
@@ -1070,6 +1129,29 @@ function resolveGetTarget(proj: Projection, prefix: string): GetTarget | string 
   return hits.length === 0 ? `找不到记忆: ${prefix}` : `前缀不唯一，匹配了 ${hits.length} 条: ${prefix}`;
 }
 
+function printGetTarget(store: Store, proj: Projection, target: GetTarget, expand: boolean, wrongProps: ReadonlySet<string>, logged: { get: string[]; summary: string[] }): void {
+  const add = (id: string): void => { if (!logged.get.includes(id)) logged.get.push(id); };
+  if (target.kind === "theme") {
+    const shown = showTheme(store, proj, target.theme, expand, wrongProps);
+    for (const id of shown.originalIds) add(id);
+    logged.summary.push(...shown.summaryIds);
+  } else {
+    showProp(store, target.prop, expand);
+    add(target.prop.id);
+  }
+}
+
+function logGetDeliveries(store: Store, logged: { get: string[]; summary: string[] }): void {
+  if (!logged.get.length && !logged.summary.length) return;
+  telemetry(() => {
+    const ctx = detectCtx(store, process.cwd());
+    const now = new Date();
+    logQuery(store.workDb, ctx, "get", now);
+    if (logged.get.length) logInjections(store.workDb, ctx, "get", logged.get, now);
+    if (logged.summary.length) logInjections(store.workDb, ctx, "summary", logged.summary, now);
+  });
+}
+
 function cmdGet(argv: string[]): void {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -1082,10 +1164,11 @@ function cmdGet(argv: string[]): void {
   let failed = false;
   let blocks = 0;
   const separate = (): void => { if (blocks++) console.log(""); };
-  const logged: string[] = [];
+  const logged = { get: [] as string[], summary: [] as string[] };
   const seen = new Set<string>();
   try {
     const proj = store.project();
+    const wrongProps = wrongSummaryProps(store.workDb);
     for (const prefix of positionals) {
       const target = resolveGetTarget(proj, prefix);
       if (typeof target === "string") {
@@ -1099,20 +1182,9 @@ function cmdGet(argv: string[]): void {
       if (seen.has(id)) continue;
       seen.add(id);
       separate();
-      if (target.kind === "theme") showTheme(store, target.theme);
-      else {
-        showProp(store, target.prop, values.expand === true);
-        logged.push(target.prop.id);
-      }
+      printGetTarget(store, proj, target, values.expand === true, wrongProps, logged);
     }
-    if (logged.length) {
-      telemetry(() => {
-        const ctx = detectCtx(store, process.cwd());
-        const now = new Date();
-        logQuery(store.workDb, ctx, "get", now);
-        logInjections(store.workDb, ctx, "get", logged, now);
-      });
-    }
+    logGetDeliveries(store, logged);
   } finally {
     store.close();
   }
@@ -1791,16 +1863,28 @@ async function cmdThemes(argv: string[]): Promise<void> {
   }
 }
 
-const KNOWLEDGE_USAGE = "用法: ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json] | ab knowledge --retitle [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json] | ab knowledge --summarize [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json] | ab knowledge revert <主题 id 前缀>";
+const KNOWLEDGE_USAGE = "用法: ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json] | ab knowledge --retitle [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json] | ab knowledge --summarize [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json] | ab knowledge --check-summaries --judge <模型> [--sample N] [--json] | ab knowledge revert <主题 id 前缀>";
 
 /** ab knowledge 的参数校验：非法输入在这里一次拒掉，之后相信合同。 */
-function parseKnowledgeArgs(argv: string[]): { retitle: boolean; summarize: boolean; concurrency?: number; project?: string; limit?: number; dryRun: boolean; json: boolean } {
+function parseCheckSummariesOptions(values: { project?: string; limit?: string; concurrency?: string; "dry-run"?: boolean; judge?: string; sample?: string }): { judge: string; sample: number } {
+  if (values.project !== undefined || values.limit !== undefined || values.concurrency !== undefined || values["dry-run"] === true) die("--check-summaries 只接受 --judge <模型> [--sample N] [--json]");
+  const judge = typeof values.judge === "string" ? values.judge.trim() : "";
+  if (!judge) die("--check-summaries 需要 --judge <模型>");
+  const sample = values.sample === undefined ? SUMMARY_CHECK_SAMPLE : Number(values.sample);
+  if (!Number.isInteger(sample) || sample < 1) die("--sample 必须是正整数");
+  return { judge, sample };
+}
+
+function parseKnowledgeArgs(argv: string[]): { retitle: boolean; summarize: boolean; checkSummaries: boolean; concurrency?: number; project?: string; limit?: number; dryRun: boolean; json: boolean; judge?: string; sample?: number } {
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
       build: { type: "boolean", default: false },
       retitle: { type: "boolean", default: false },
       summarize: { type: "boolean", default: false },
+      "check-summaries": { type: "boolean", default: false },
+      judge: { type: "string" },
+      sample: { type: "string" },
       concurrency: { type: "string" },
       project: { type: "string" },
       limit: { type: "string" },
@@ -1810,19 +1894,26 @@ function parseKnowledgeArgs(argv: string[]): { retitle: boolean; summarize: bool
     strict: true,
     allowPositionals: true,
   });
-  const modes = Number(values.build === true) + Number(values.retitle === true) + Number(values.summarize === true);
+  const modes = Number(values.build === true) + Number(values.retitle === true) + Number(values.summarize === true) + Number(values["check-summaries"] === true);
   if (modes !== 1 || positionals.length) die(KNOWLEDGE_USAGE);
+  const checkSummaries = values["check-summaries"] === true;
+  if (checkSummaries) {
+    const { judge, sample } = parseCheckSummariesOptions(values);
+    return { retitle: false, summarize: false, checkSummaries: true, dryRun: false, json: values.json === true, judge, sample };
+  }
+  if (values.judge !== undefined || values.sample !== undefined) die("--judge 和 --sample 只能和 --check-summaries 一起用");
   const limit = values.limit === undefined ? undefined : Number(values.limit);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) die("--limit 必须是正整数");
   const concurrency = values.concurrency === undefined ? undefined : Number(values.concurrency);
   if (concurrency !== undefined && (!(values.retitle || values.summarize) || !Number.isInteger(concurrency) || concurrency < 1)) die("--concurrency 只能和 --retitle 或 --summarize 一起用，且必须是正整数");
-  return { retitle: values.retitle === true, summarize: values.summarize === true, concurrency, project: values.project, limit, dryRun: values["dry-run"] === true, json: values.json === true };
+  return { retitle: values.retitle === true, summarize: values.summarize === true, checkSummaries: false, concurrency, project: values.project, limit, dryRun: values["dry-run"] === true, json: values.json === true };
 }
 
 /** ab knowledge --build：存量主题的原句知识批量生成（B2）。零模型，derive 事件带运行 id，ab revert 整次撤销。 */
 async function cmdKnowledge(argv: string[]): Promise<void> {
   if (argv[0] === "revert") return cmdKnowledgeRevert(argv.slice(1));
-  const { json, retitle, summarize, ...parsed } = parseKnowledgeArgs(argv);
+  const { json, retitle, summarize, checkSummaries, judge, sample, ...parsed } = parseKnowledgeArgs(argv);
+  if (checkSummaries) return cmdKnowledgeCheckSummaries({ judge: judge!, sample: sample! }, json);
   if (retitle) return cmdKnowledgeRetitle(parsed, json);
   if (summarize) return cmdKnowledgeSummarize(parsed, json);
   const { concurrency: _unused, ...rest } = parsed;
@@ -1897,6 +1988,30 @@ async function cmdKnowledgeSummarize(parsed: { concurrency?: number; project?: s
   } finally {
     if (handle) handle.cleanup();
     else store.close();
+  }
+}
+
+/** ab knowledge --check-summaries --judge <模型>：抽当前总结给另一个模型逐条判够不够用、会不会说错。 */
+async function cmdKnowledgeCheckSummaries(parsed: { judge: string; sample: number }, json: boolean): Promise<void> {
+  const cfg = loadKnowledgeConfig(home());
+  if (cfg === null) die(`没有 ${join(home(), "knowledge.json")}：先配置评判模型用的地址和密钥（baseUrl、model、keyService）`);
+  if ("error" in cfg) die(cfg.error);
+  if (parsed.judge === cfg.model) die(`评判模型 ${parsed.judge} 和写总结的模型同名：换一个别的模型做评判（地址和密钥沿用 knowledge.json）`);
+  const key = readKey(cfg.keyService);
+  if (typeof key !== "string") die(`knowledge.json 的钥匙串 ${cfg.keyService} 读不到密钥: ${key.error}`);
+  const chat = chatClient({ baseUrl: cfg.baseUrl, model: parsed.judge, keyService: cfg.keyService, ...(cfg.extraBody !== undefined ? { extraBody: cfg.extraBody } : {}) }, key, cfg.timeoutMs);
+  const store = open();
+  try {
+    let report;
+    try {
+      report = await runSummaryChecks({ store, now: () => new Date(), chat, concurrency: cfg.concurrency, judge: parsed.judge }, { sample: parsed.sample });
+    } catch (e) {
+      die(e instanceof Error ? e.message : String(e));
+    }
+    console.log(json ? JSON.stringify(report) : formatSummaryChecks(report));
+    if (report.failed > 0 || report.errors > 0) process.exitCode = 1;
+  } finally {
+    store.close();
   }
 }
 
@@ -2770,6 +2885,8 @@ const USAGE = `用法:
                                     用 <home>/knowledge.json 配的标题模型，给已有知识的主题按全部成员重写标题（并发调用，逐主题提交）；写带运行 id 的新版，ab revert <run> 整次撤销，重跑跳过已改过的
   ab knowledge --summarize [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json]
                                     用 <home>/knowledge.json 配的模型，给不脏的主题补写短总结（没有总结、模型/提示词版本不同或有句子已失效）；跳过脏主题留给后台；写带运行 id 的总结事件（points 为 null、of 指向当前版本），ab revert <run> 整次撤销，重跑跳过已写好的；运行报告里不放总结正文
+  ab knowledge --check-summaries --judge <模型> [--sample N] [--json]
+                                    用另一个模型抽查当前总结准不准（地址和密钥用 knowledge.json，只换模型名，和写总结的模型同名拒绝）；近 30 天给出过的先抽，同一版总结同一评判模型不重复；判成说错的条目，之后引用它的总结句按失效换成原句
   ab knowledge --build [--project <名>] [--limit N] [--dry-run] [--json]
                                     存量主题的原句知识批量生成：给脏主题（没有知识、成员或成员内容变了）用成员原句生成要点（引用、适用条件、场景、冲突），不调模型；内容没变只写核对事件；derive 事件带运行 id，逐主题结果写 <库>/runs/<run>.json；持工作租约；--dry-run 只报待处理主题数；有主题没过校验退出码为 1。后台排空自己维护新增主题的知识，存量主题（批量运行建立、从没有过知识）留给本命令
   ab revert <run> [--dry-run] [--reason <文字>]

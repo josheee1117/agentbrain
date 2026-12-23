@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store, SCHEMA_VERSION } from "./store.ts";
-import type { DeriveBody, RememberBody } from "./l2.ts";
+import { relateInput, type DeriveBody, type MemberBody, type RememberBody } from "./l2.ts";
 import { fmtCounts, statusReport, type StatusContext } from "./status.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-status-")));
@@ -187,4 +187,33 @@ test("知识标题行：N+M 不到 10 次时失败率不算，不进要处理", 
   const out = statusReport(s, ctx());
   assert.match(out, /^知识标题: 近 7 天改标题 0 次，标题失败 5 次$/m);
   assert.doesNotMatch(out, /标题模型失败率/);
+});
+
+test("主题总结行：应有/已有、近 30 天给出后打开与引用比例、抽查四种结果，说错的另起一行列主题编号", () => {
+  const s = new Store(":memory:", ":memory:");
+  const pid = s.ensureProject("alpha");
+  const put = (text: string, confirmed = false) => s.remember(pid, "s", false, { kind: "note", text, confirmed, ...(confirmed ? {} : { origin: "extract" as const }), source: src });
+  const a = put("甲条目"), b = put("乙条目"), c = put("丙条目"), u = put("用户确认条目", true);
+  const joins = [a, b, c, u].map((id, i): { kind: "member"; project_id: string; session_id: null; target_id: string; body: MemberBody } => {
+    const p = s.project().props.get(id)!;
+    return { kind: "member", project_id: pid, session_id: null, target_id: id, body: { theme: "th000001", op: "join", project_id: pid, reason: "夹具", model: "fixture", prompt_version: "v0", input: relateInput(p), ...(i === 0 ? { title: "测试主题" } : {}) } };
+  });
+  s.commit(joins, () => {});
+  const [versionId] = s.commit([{ kind: "derive", project_id: pid, session_id: null, target_id: null, body: { theme: "th000001", mode: "verbatim", points: [], basis: {}, groups: [], sessions: [], check: { ok: true, missing: [] }, summary: { lines: [{ text: "总结句", cites: [a, b] }], by: { model: "writer", prompt_version: "p" } } } }], () => {});
+  const now = new Date("2026-12-23T12:00:00Z");
+  const t1 = new Date(now.getTime() - 2 * 3_600_000).toISOString();
+  const t2 = new Date(now.getTime() - 3_600_000).toISOString();
+  const ins = s.workDb.prepare("INSERT INTO inject_log(ts,host,session_id,prop_id,path,cited,failed) VALUES(?,?,?,?,?,?,0)");
+  ins.run(t1, "pi", "s1", a, "summary", 0);
+  ins.run(t2, "pi", "s1", a, "get", 1);
+  ins.run(t1, "pi", "s1", b, "summary", 0);
+  ins.run(new Date(now.getTime() - 31 * 86_400_000).toISOString(), "pi", "old", b, "summary", 0);
+  const check = s.workDb.prepare("INSERT INTO summary_checks(event_id,prop_id,judge,verdict,ts) VALUES(?,?,?,?,?)");
+  for (const [prop, verdict] of [[a, "wrong"], [b, "enough"], [c, "dive"], [u, "miss"]] as const) check.run(versionId, prop, "judge-a", verdict, now.toISOString());
+  const out = statusReport(s, ctx({ now }));
+  assert.match(out, /^主题总结: 应有 1 个，已有 1 个；近 30 天给出 2 次，之后打开原条目 50%，引用 50%；抽查 4 条：够用 1 \/ 要打开 1 \/ 看不出 1 \/ 说错 1$/m, out);
+  const lines = out.split("\n");
+  const at = lines.findIndex((l) => l.startsWith("主题总结:"));
+  assert.match(lines[at + 1], /th000001/, "有说错的另起一行列主题编号");
+  s.close();
 });

@@ -12,6 +12,7 @@ import { listBackups } from "./admin.ts";
 import { agyDiscover, agyRoots } from "./agy.ts";
 import { staleWarning } from "./visibility.ts";
 import { recentHookErrors } from "../integrations/agy/hook-errors.ts";
+import { summaryStatus } from "./summary-check.ts";
 
 export interface AgyRootStatus {
   label: string;
@@ -283,6 +284,7 @@ export function statusReport(store: Store, ctx: StatusContext): string {
     const stale = all.filter(p => p.state === "active" && staleWarning(p)).length;
     const due = reviewList(all, store.usage(), ctx.now, sourceClock()).length;
     const titling = titleStats(proj.titling, ctx.now);
+    const summary = summaryStatus(store, ctx.now);
     const todo = [
       hookErrorWarning(ctx),
       titling.failRate !== null && titling.failRate > TITLE_FAIL_RATE_MAX ? `标题模型失败率 ${Math.round(titling.failRate * 100)}%（${titling.failed}/${titling.changed + titling.failed}，近 7 天）：检查 ${"knowledge.json"} 的模型和网关，失败的主题标题还是旧的` : "",
@@ -321,6 +323,8 @@ export function statusReport(store: Store, ctx: StatusContext): string {
         ...agy.lines,
         `清单: ${problems.length ? problems.join("；") : "全部可解析"}`,
         `知识标题: 近 7 天改标题 ${titling.changed} 次，标题失败 ${titling.failed} 次`,
+        `主题总结: 应有 ${summary.should} 个，已有 ${summary.have} 个；近 30 天给出 ${summary.delivered} 次，之后打开原条目 ${summary.openedPct}%，引用 ${summary.citedPct}%；抽查 ${summary.checked} 条：够用 ${summary.enough} / 要打开 ${summary.dive} / 看不出 ${summary.miss} / 说错 ${summary.wrong}`,
+        ...(summary.wrongThemes.length ? [`说错的主题: ${summary.wrongThemes.join("、")}`] : []),
         ...sedimentLines(store, ctx.chatConfig, ctx.now),
         ...probLines,
         ...orphanLines,

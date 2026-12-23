@@ -158,7 +158,7 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
         assert.equal(prop(oldDraft).state, "active");
         assert.equal(prop(oldDraft).confirmed, false);
 
-        const getOut = await ok("get", createdId);
+        const getOut = await ok("get", createdId, "--expand");
         assert.match(getOut, /未确认（收口提炼）/);
         assert.match(getOut, new RegExp(`代码锚点（基准 ${current.slice(0, 10)}）: 中文\\.ts；repo2:共享\\.ts`));
         assert.match(getOut, /模型产出记录/);
@@ -199,7 +199,7 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
         assert.equal(prop(decId).anchor_head, target);
 
         // get 展示锚点与 10 位基准 sha
-        const getOut = await ok("get", decId);
+        const getOut = await ok("get", decId, "--expand");
         assert.ok(getOut.includes(`代码锚点（基准 ${target.slice(0, 10)}）: 中文.ts；repo2:共享.ts`), getOut);
 
         // 2. remember 拒绝 --anchor none、全局裸路径、未登记项目、非法路径、超 5 个
@@ -290,7 +290,7 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
           anchors: ["中文.ts"],
           source: { host: null, session_id: null, transcript: null, anchor: null, summary: "s" },
         });
-        assert.match(await ok("get", noHeadId.slice(0, 8)), /代码锚点（基准 未记）: 中文\.ts/);
+        assert.match(await ok("get", noHeadId.slice(0, 8), "--expand"), /代码锚点（基准 未记）: 中文\.ts/);
       } finally {
         evidencePath = "中文.ts"; quote = "CACHE_LIMIT = 42"; verdict = "verified";
         writeFileSync(join(repos, "testrepo.md"), `- 路径：\`${repo}\`\n`);

@@ -284,9 +284,10 @@ test("动态 brief 索引与 <2.5ms BM25 条件触发钩子：常规对话零噪
       scenes: ["design"],
       source: SRC,
     });
+    const mysqlText = "MySQL utf8mb4 组合唯一索引单列前缀避免突破 767 字节上限";
     const mysqlRule = s.remember(null, "s", false, {
       kind: "rule",
-      text: "MySQL utf8mb4 组合唯一索引单列前缀避免突破 767 字节上限",
+      text: mysqlText,
       trigger: "当给 MySQL utf8mb4 表新增组合唯一索引时",
       confirmed: true,
       for_workers: true,
@@ -310,7 +311,12 @@ test("动态 brief 索引与 <2.5ms BM25 条件触发钩子：常规对话零噪
     assert.ok(elapsedMs < 200, `BM25 触发耗时在并行负载下应低于 200ms，实测 ${elapsedMs.toFixed(2)}ms`);
     assert.ok(hitRes.ids.includes(mysqlRule));
     assert.match(hitRes.block, new RegExp(`命中关联记忆线索：\\[${mysqlRule.slice(0, 8)}\\]`));
+    assert.ok(hitRes.block.includes(`[${mysqlRule.slice(0, 8)}] ${[...mysqlText].slice(0, 36).join("")}`), `没有主题用原句前 36 字：${hitRes.block}`);
+    assert.doesNotMatch(hitRes.block, /（线索：/);
     assert.match(hitRes.block, new RegExp(`ab get ${mysqlRule.slice(0, 8)}`));
+    check.commit([{ kind: "member", project_id: null, session_id: null, target_id: mysqlRule, body: { theme: "th0000aa", op: "join", title: "MySQL 索引注意事项", project_id: null, reason: "夹具", model: "fixture", prompt_version: "v0", input: "x" } }], () => {});
+    const themed = conditionalTriggerHint(check, "准备给 MySQL utf8mb4 配置表加一个组合唯一索引要注意什么", sb.alpha, false);
+    assert.ok(themed.block.includes(`[${mysqlRule.slice(0, 8)}] MySQL 索引注意事项`), `有主题用主题标题：${themed.block}`);
     check.close();
 
     // 3. CLI recall --hook：常规对话及含“的改/用的”跨虚词总结提问均完全静默（additionalContext === ""）
