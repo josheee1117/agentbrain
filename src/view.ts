@@ -537,7 +537,7 @@ export function buildViewData(store: Store, now: Date = new Date(), env: { home?
   const props = projection.props;
   const names = new Map(store.listProjects().map((p) => [p.id, p.name]));
   const usage = store.usage();
-  const due = new Set(reviewList(props.values(), usage, now, sourceClock()).map((d) => d.prop.id));
+  const due = new Set(reviewList(props.values(), store.used(), now, sourceClock()).map((d) => d.prop.id));
   const vecs = store.currentVectors();
   const ids = [...props.keys()].filter((id) => vecs.has(id));
   const reverse = new Map<string, ViewEntry["links"]>();

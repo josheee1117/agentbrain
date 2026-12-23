@@ -255,7 +255,7 @@ export function expiryReminder(store: Store, projectName: string | undefined, no
     if (p.project_id === null) return true;
     return pid !== undefined && p.project_id === pid;
   };
-  const due = reviewList(proj.props.values(), store.usage(), now).filter((d) => inScope(d.prop.id));
+  const due = reviewList(proj.props.values(), store.used(), now).filter((d) => inScope(d.prop.id));
   if (!due.length) return null;
   const oldest = Math.max(...due.map((d) => d.overdueDays));
   return `到期未复审 ${due.length} 条（最老超期 ${oldest} 天）：ab review 看清单，ab confirm 留用，ab review --archive 归档。`;

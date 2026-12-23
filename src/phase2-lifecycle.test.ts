@@ -472,7 +472,7 @@ test("收口扩展（synthesize）：支持 decision / rule / pitfall 三类，r
   }
 });
 
-test("四档注入档位流转（红线/常驻/按需/草稿）与 inbox 收敛：红线豁免与 15 条上限、印证/采纳自动转正、零引用降级、14天草稿归档、双草稿冲突屏蔽", () => {
+test("四档注入档位流转（红线/常驻/按需/草稿）与 inbox 收敛：红线豁免与 15 条上限、印证/采纳自动转正、规则不自动转正、零引用降级、30天没用过草稿归档、双草稿冲突屏蔽", () => {
   const sb = makeSandbox();
   const prevReg = process.env.AB_REGISTRY;
   process.env.AB_REGISTRY = sb.repos;
@@ -550,17 +550,17 @@ test("四档注入档位流转（红线/常驻/按需/草稿）与 inbox 收敛�
       kind: "rule", text: "只有无会话坐标的读取", confirmed: false, source: SRC,
     });
     const deliveredDraft = s.remember(pid, null, false, {
-      kind: "pitfall", text: "已有交付的旧抽取草稿", confirmed: false, origin: "extract",
-      said_at: new Date(now.getTime() - 15 * dayMs).toISOString(), source: SRC,
+      kind: "pitfall", text: "已有 get 打开的旧抽取草稿", confirmed: false, origin: "extract",
+      said_at: new Date(now.getTime() - 40 * dayMs).toISOString(), source: SRC,
     });
 
     // 6. 15 天零采纳抽取草稿（应自动归档）vs 7 天新草稿（应保留）vs 15 天收口提炼决定（应保留）
     const oldExtractDraft = s.remember(pid, "s1", false, {
       kind: "note",
-      text: "满 15 天无人问津的抽取草稿",
+      text: "满 40 天无人问津的抽取草稿",
       confirmed: false,
       origin: "extract",
-      said_at: new Date(now.getTime() - 15 * dayMs).toISOString(),
+      said_at: new Date(now.getTime() - 40 * dayMs).toISOString(),
       source: SRC,
     });
     const freshExtractDraft = s.remember(pid, "s1", false, {
@@ -605,7 +605,7 @@ test("四档注入档位流转（红线/常驻/按需/草稿）与 inbox 收敛�
     ins.run(recentTs, "pi", null, anonymous, "get", 0);
     ins.run(recentTs, "pi", null, anonymous, "get", 0);
     ins.run(recentTs, "pi", "", anonymous, "get", 0);
-    ins.run(recentTs, "pi", "ad-1", deliveredDraft, "recall", 0);
+    ins.run(recentTs, "pi", "ad-1", deliveredDraft, "get", 0);
 
     // 验证默认 inbox 屏蔽双 extract 草稿冲突，仅剩收口提炼决定 1 条
     const inboxDefault = collectInbox(s, { cwd: sb.alpha, now });
@@ -644,7 +644,7 @@ test("四档注入档位流转（红线/常驻/按需/草稿）与 inbox 收敛�
     const rep = runLifecyclePass(verifyStore, { now });
     assert.equal(rep.redlineCount, REDLINE_MAX);
     assert.deepEqual(rep.promotedCorroboration.map((x) => x.id), [corrCand]);
-    assert.deepEqual(rep.promotedAdoption.map((x) => x.id), [adoptCand]);
+    assert.deepEqual(rep.promotedAdoption.map((x) => x.id), [], "规则不自动转正");
     assert.deepEqual(rep.warmTieredCode.map((x) => x.id), [codeVerified]);
     assert.deepEqual(rep.demotedToOnDemand.map((x) => x.id), [noisyL1]);
     assert.deepEqual(rep.archivedDrafts.map((x) => x.id), [oldExtractDraft]);
@@ -654,7 +654,15 @@ test("四档注入档位流转（红线/常驻/按需/草稿）与 inbox 收敛�
     assert.equal(afterProps.get(redIds[REDLINE_MAX - 1])?.redline, true);
     assert.equal(afterProps.get(redIds[REDLINE_MAX - 1])?.on_demand, false);
     assert.equal(afterProps.get(corrCand)?.confirmed_by, "corroboration");
-    assert.equal(afterProps.get(adoptCand)?.confirmed_by, "adoption");
+    assert.equal(afterProps.get(adoptCand)?.confirmed_by, null, "规则不自动采纳转正");
+    assert.equal(afterProps.get(adoptCand)?.confirmed, false);
+    {
+      const check = new Store(join(sb.abHome, "store.db"), join(sb.abHome, "index.db"));
+      try {
+        const rules = collectInbox(check, { cwd: sb.alpha, now }).items.filter((it) => it.kind === "rule");
+        assert.deepEqual(rules.map((it) => it.id), [adoptCand], "够原条件的规则列进 ab inbox，等用户确认");
+      } finally { check.close(); }
+    }
     assert.equal(afterProps.get(codeVerified)?.on_demand, true);
     assert.equal(afterProps.get(noisyL1)?.on_demand, true, "项目规则的无效 guidance 标签不能阻止降级");
     assert.equal(afterProps.get(userRule)?.on_demand, false);
@@ -673,6 +681,82 @@ test("四档注入档位流转（红线/常驻/按需/草稿）与 inbox 收敛�
     if (prevReg === undefined) delete process.env.AB_REGISTRY;
     else process.env.AB_REGISTRY = prevReg;
     sb.cleanup();
+  }
+});
+
+test("规则不自动转正：原来自动转正两种条件都不转，够条件的规则列进 ab inbox 按引用次数排", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    const pid = s.ensureProject("alpha");
+    const now = new Date("2026-12-23T12:00:00Z");
+    const draft = (text: string, extra: Partial<RememberBody> = {}) => s.remember(pid, "s1", false, { kind: "rule", text, confirmed: false, origin: "extract", evidence: [{ anchor: "#1", role: "tool", quote_sha256: `q-${text}` }], source: { ...SRC, session_id: "sess-a" }, ...extra });
+    // 够跨会话印证条件的规则（2 个独立会话）
+    const corr = draft("够印证条件的规则");
+    s.commit([{ kind: "evidence", project_id: pid, session_id: "sess-b", target_id: corr, body: { source: { ...SRC, session_id: "sess-b" }, basis: "observed_failure", evidence: [{ anchor: "#2", role: "tool", quote_sha256: "q-b" }], window_id: "w2" } }], () => {});
+    // 够实盘采纳条件的规则：2 个会话里被打开/引用，且至少 1 个会话引用；多引用几次排在前面
+    const adopt = draft("够采纳条件的规则");
+    const ins = s.workDb.prepare("INSERT INTO inject_log(ts,host,session_id,prop_id,path,cited,failed) VALUES(?,?,?,?,?,?,0)");
+    ins.run(new Date(now.getTime() - 2 * 86_400_000).toISOString(), "pi", "b-1", adopt, "get", 0);
+    ins.run(new Date(now.getTime() - 86_400_000).toISOString(), "claude", "b-2", adopt, "search", 1);
+    ins.run(new Date(now.getTime() - 3_600_000).toISOString(), "claude", "b-2", adopt, "search", 1);
+    // 非规则的同类草稿照常自动转正
+    const pit = s.remember(pid, "s1", false, { kind: "pitfall", text: "非规则草稿照常转正", confirmed: false, origin: "extract", evidence: [{ anchor: "#1", role: "tool", quote_sha256: "q-pit" }], source: { ...SRC, session_id: "sess-a" } });
+    s.commit([{ kind: "evidence", project_id: pid, session_id: "sess-b", target_id: pit, body: { source: { ...SRC, session_id: "sess-b" }, basis: "observed_failure", evidence: [{ anchor: "#2", role: "tool", quote_sha256: "q-pit-b" }], window_id: "w2" } }], () => {});
+
+    const rep = runLifecyclePass(s, { now });
+    assert.deepEqual(rep.promotedCorroboration.map((x) => x.id), [pit], "规则不自动印证转正，非规则照常");
+    assert.deepEqual(rep.promotedAdoption, [], "规则不自动采纳转正");
+    const props = s.project().props;
+    assert.equal(props.get(corr)!.confirmed, false);
+    assert.equal(props.get(adopt)!.confirmed, false);
+    const inbox = collectInbox(s, { cwd: "/", all: true, now });
+    const rules = inbox.items.filter((it) => it.kind === "rule");
+    assert.deepEqual(rules.map((it) => it.id), [adopt, corr], "够条件的规则列进 inbox，按引用次数排（采纳 2 次 > 印证）");
+    assert.equal(inbox.counts.rule, 2);
+  } finally {
+    s.close();
+  }
+});
+
+test("长期没用满 30 天就过期：只管后台抽取、没确认、没代码依据的；带用户原话、红线、替代过别人的不归档", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    const pid = s.ensureProject("alpha");
+    const now = new Date("2026-12-23T12:00:00Z");
+    const DAY = 86_400_000;
+    const ago = (d: number) => new Date(now.getTime() - d * DAY).toISOString();
+    const draft = (text: string, extra: Partial<RememberBody> = {}) => s.remember(pid, "s1", false, { kind: "note", text, confirmed: false, origin: "extract", said_at: ago(40), source: SRC, ...extra });
+    const ins = s.workDb.prepare("INSERT INTO inject_log(ts,host,session_id,prop_id,path,cited,cited_at,failed) VALUES(?,?,?,?,?,?,?,0)");
+    const old = draft("满 30 天没用的抽取草稿");
+    const recent = draft("29 天内记下的抽取草稿", { said_at: ago(29) });
+    const usedGet = draft("10 天前被 get 打开过");
+    ins.run(ago(10), "pi", "s1", usedGet, "get", 0, null);
+    const usedCite = draft("20 天前被答复引用过");
+    ins.run(ago(30), "pi", "s2", usedCite, "search", 1, ago(20));
+    const listedOnly = draft("只在 brief 和 search 里出现过");
+    ins.run(ago(5), "pi", "s3", listedOnly, "brief", 0, null);
+    ins.run(ago(5), "pi", "s3", listedOnly, "search", 0, null);
+    const userQuote = draft("带用户原话的草稿", { basis: "user_directive", evidence: [{ anchor: "u1", role: "user", quote_sha256: "uq" }] });
+    const replaced = draft("替代过别人的草稿", { supersedes: old });
+    const manual = s.remember(pid, "s1", false, { kind: "note", text: "人工记的旧条目", confirmed: false, origin: "manual", said_at: ago(40), source: SRC });
+    const confirmed = draft("已确认的抽取条目", { confirmed: true });
+    const codeDraft = draft("代码核对过还成立的条目");
+    s.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: codeDraft, body: { outcome: "holds", head: "h", refs: [], model: "fixture" } }], () => {});
+    const redDraft = draft("红线草稿");
+    s.lifecycle("tag", redDraft, null, { redline: true });
+
+    const rep = runLifecyclePass(s, { now });
+    assert.deepEqual(rep.archivedDrafts.map((x) => x.id).sort(), [old, listedOnly].sort());
+    const props = s.project().props;
+    for (const id of [old, listedOnly]) assert.equal(props.get(id)!.state, "archived", id);
+    assert.equal(props.get(old)!.expired, true);
+    for (const id of [recent, usedGet, usedCite, userQuote, replaced, manual, confirmed, codeDraft, redDraft]) assert.equal(props.get(id)!.state, "active", id);
+    assert.equal(rep.promotedCorroboration.length + rep.promotedAdoption.length, 0);
+    s.lifecycle("reactivate", old, null);
+    assert.equal(s.project().props.get(old)!.state, "active");
+    assert.equal(s.project().props.get(old)!.expired, false);
+  } finally {
+    s.close();
   }
 });
 
@@ -747,7 +831,7 @@ test("自动转正（实盘采纳）：至少 1 个会话引用且引用或打�
   const s = new Store(":memory:", ":memory:");
   try {
     const pid = s.ensureProject("alpha");
-    const make = (text: string) => s.remember(pid, null, false, { kind: "rule", text, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source: SRC });
+    const make = (text: string) => s.remember(pid, null, false, { kind: "pitfall", text, confirmed: false, origin: "extract", basis: "user_directive", evidence: [], source: SRC });
     const opened = make("只被两个会话打开过");
     const mixed = make("一个会话引用另一个会话打开");
     const same = make("同一个会话里引用又打开");
@@ -781,10 +865,10 @@ test("注入档位改名（§10.3）：lifecycle 输出用红线 / 常驻 / 按�
     s.remember(null, "s", false, { kind: "rule", text: "红线规则", confirmed: true, redline: true, source: SRC });
     s.remember(pid, "s1", false, {
       kind: "pitfall",
-      text: "满 20 天零使用的抽取草稿",
+      text: "满 40 天没用过的抽取草稿",
       confirmed: false,
       origin: "extract",
-      said_at: new Date(now.getTime() - 20 * 86_400_000).toISOString(),
+      said_at: new Date(now.getTime() - 40 * 86_400_000).toISOString(),
       source: SRC,
     });
     const out = formatLifecycleReport(runLifecyclePass(s, { now, dryRun: true }));

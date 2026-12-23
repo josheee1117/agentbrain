@@ -5,7 +5,8 @@
 - 第二轮只审新条目 (`ab curate --skip-run <run>`，可重复)：跳过那次运行审过的候选和它改写新建的条目；输出写「跳过已审 N 条」；报告不存在直接报错（`src/fix-review37.test.ts`「curate --skip-run」）
 - 审稿回滚 (`ab curate --undo <run>`)：撤销本批打的 guidance 标记、归档和改写生成的新条目
 - worker 原话审计 (`ab audit worker-quotes [--apply]`)：找出只靠 worker 派活提示当"用户原话"的条目，`--apply` 撤销其自动转正
-- 到期条目复审清单 (`ab review [--limit N] [--archive <id 前缀…> | --archive --all]`)：未确认、过了预计有效期、期间没被注入过的条目；`--archive` 归档，可撤销
+- 到期条目复审清单 (`ab review [--limit N] [--archive <id 前缀…> | --archive --all]`)：未确认、过了预计有效期、期间没被打开（`ab get`）或答复引用（`cited=1`）过的条目；`--archive` 归档，可撤销。口径与 `ab lifecycle` 一致：`inject_log` 里只认 `path='get'` 或 `cited=1`，brief/search/recall/prefs/summary 里列出来过不算，`prop_usage` 不参与
+- 审稿的自动 merge 遇这一对最新判定是 `supersedes` 时拒绝并写明理由（不能把新的并进它替代的旧条目）
 - 旧候选区条目迁移对照 (`AB_HOME=<库或副本> node scripts/staging-report.ts [--json]`)：只读列出旧版本写成候选或被 `ab stage` 移进候选区的条目，现在是什么状态、能不能进召回
 
 ## How to get to it (user POV)

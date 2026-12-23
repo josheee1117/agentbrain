@@ -27,7 +27,7 @@ test("默认有效天数按种类；条目自带 valid_days 时优先", () => {
   assert.equal(validDays(props.get(b)!), 14);
 });
 
-test("复审清单：只收未确认、active、超期且期间没被注入的；已确认（任何途径）永不进", () => {
+test("复审清单：只收未确认、active、超期且期间没被用过（打开或引用）的；已确认（任何途径）永不进", () => {
   const s = new Store(":memory:", ":memory:");
   const mk = (text: string, confirmed: boolean, days: number, extra: Partial<RememberBody> = {}) => {
     const id = s.remember(null, "s", false, { kind: "pitfall", text, confirmed, source: src, ...extra });
@@ -41,19 +41,47 @@ test("复审清单：只收未确认、active、超期且期间没被注入的�
   s.lifecycle("confirm", corroborated, null, { by: "corroboration", sessions: ["a", "b"] });
   const archived = mk("archived old", false, 400);
   s.lifecycle("archive", archived, null);
+  const ins = s.workDb.prepare("INSERT INTO inject_log(ts,host,session_id,prop_id,path,cited,cited_at,failed) VALUES(?,?,?,?,?,?,?,0)");
   const used = mk("used recently", false, 200);
-  s.markUsed([used], new Date(Date.now() - 5 * DAY));
+  ins.run(new Date(Date.now() - 5 * DAY).toISOString(), "pi", "s1", used, "get", 0, null);
   const shortLived = mk("short", false, 20, { valid_days: 7 });
-  const due = reviewList(s.project().props.values(), s.usage(), new Date());
+  const due = reviewList(s.project().props.values(), s.used(), new Date());
   assert.deepEqual(due.map((d) => d.prop.id), [stale, shortLived]);
   assert.equal(due[0].lastUsed, null);
   assert.ok(due[0].overdueDays >= 109);
-  // 很久以前注入过、之后又放了很久：从最近注入起算，仍到期
-  s.markUsed([used], new Date(Date.now() - 150 * DAY));
-  s.markUsed([used], new Date(Date.now() - 100 * DAY));
-  const again = reviewList(s.project().props.values(), s.usage(), new Date());
-  assert.ok(again.some((d) => d.prop.id === used));
-  assert.equal(s.usage().get(used)!.uses, 3);
+  // 很久以前打开或引用过、之后又放了很久：从最近用过起算，仍到期
+  const usedOld = mk("used long ago", false, 200);
+  ins.run(new Date(Date.now() - 150 * DAY).toISOString(), "pi", "s1", usedOld, "get", 0, null);
+  ins.run(new Date(Date.now() - 100 * DAY).toISOString(), "pi", "s2", usedOld, "search", 1, new Date(Date.now() - 99 * DAY).toISOString());
+  const again = reviewList(s.project().props.values(), s.used(), new Date());
+  assert.ok(again.some((d) => d.prop.id === usedOld));
+  assert.equal(s.used().get(usedOld)!.uses, 2);
+});
+
+test("用过只算 ab get 或答复引用（cited=1）：search/brief/recall/prefs/summary 列出来不算，prop_usage 也不参与", () => {
+  const s = new Store(":memory:", ":memory:");
+  const now = new Date("2026-12-23T12:00:00Z");
+  const mk = (text: string) => {
+    const id = s.remember(null, "s", false, { kind: "pitfall", text, confirmed: false, source: src });
+    s.workDb.prepare("UPDATE events SET ts=? WHERE id=?").run(new Date(now.getTime() - 300 * DAY).toISOString(), id);
+    return id;
+  };
+  const listed = mk("只在搜索和 brief 里列过");
+  const opened = mk("被 ab get 打开过");
+  const cited = mk("答复里引用了编号");
+  const ins = s.workDb.prepare("INSERT INTO inject_log(ts,host,session_id,prop_id,path,cited,cited_at,failed) VALUES(?,?,?,?,?,?,?,0)");
+  const recent = new Date(now.getTime() - 2 * DAY).toISOString();
+  for (const path of ["search", "brief", "recall", "prefs", "summary"]) ins.run(recent, "pi", "s1", listed, path, 0, null);
+  s.markUsed([listed], new Date(now.getTime() - 2 * DAY));
+  ins.run(recent, "pi", "s1", opened, "get", 0, null);
+  ins.run(new Date(now.getTime() - 20 * DAY).toISOString(), "pi", "s2", cited, "brief", 1, recent);
+  const due = reviewList(s.project().props.values(), s.used(), now).map((d) => d.prop.id);
+  assert.ok(due.includes(listed), "只列出来过不算用过，仍到期");
+  assert.ok(!due.includes(opened), "ab get 打开算用过");
+  assert.ok(!due.includes(cited), "答复里引用算用过（cited_at）");
+  assert.equal(s.used().get(cited)!.last_used, recent, "引用时间按 cited_at 记");
+  assert.equal(s.used().has(listed), false, "prop_usage 和其他来源不算用过");
+  s.close();
 });
 
 test("归档走 reason=expired，可 reactivate 撤销；撤销后条目回到 active", () => {

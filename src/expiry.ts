@@ -1,5 +1,5 @@
 /**
- * 到期复审（§21 2026-10-14）：未确认条目过了预计有效期、期间也没被注入过，就进复审清单。
+ * 到期复审（§21 2026-10-14）：未确认条目过了预计有效期、期间也没被用过（ab get 打开或答复引用），就进复审清单。
  * 只列出，不自动动：归档要用户（或代理按用户要求）跑 `ab review --archive`，归档可用 ab archive --reactivate 撤销。
  * 已确认的条目（任何途径）永远不进清单。
  */
@@ -18,7 +18,7 @@ export interface Usage {
 export interface ReviewItem {
   prop: Proposition;
   validDays: number;
-  /** 计时起点：最近一次被注入，没用过就是记下的时间。 */
+  /** 计时起点：最近一次用过（打开或引用），没用过就是记下的时间。 */
   since: string;
   lastUsed: string | null;
   /** 已超期天数。 */
@@ -56,7 +56,7 @@ export function sourceClock(): Clock {
   };
 }
 
-/** 到期待复审：active、未确认、自 max(起算时间, 最近注入) 起超过有效天数。最久超期的在前。 */
+/** 到期待复审：active、未确认、自 max(起算时间, 最近用过) 起超过有效天数。最久超期的在前。 */
 export function reviewList(props: Iterable<Proposition>, usage: Map<string, Usage>, now: Date, clock: Clock = ownClock): ReviewItem[] {
   const out: ReviewItem[] = [];
   for (const p of props) {

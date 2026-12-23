@@ -1,7 +1,7 @@
 /** 关系判定输出的确定性校验。运行：node --test src/relate.test.ts */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyVerdict, buildRelateMessages, parseRelate, RELATE_BODY_MAX_CHARS, type MergePolicy, type RelateItem } from "./relate.ts";
+import { applyVerdict, buildRecheckMessages, buildRelateMessages, parseRelate, RELATE_BODY_MAX_CHARS, type MergePolicy, type RelateItem } from "./relate.ts";
 import { relateInput, type Proposition } from "./l2.ts";
 
 const prop = (id: string, text: string, confirmed = false) => ({ id, text, kind: "rule", confirmed }) as unknown as Proposition;
@@ -15,6 +15,21 @@ test("prompt：题号 q、近邻编号 m、确认状态；正文脱敏", () => {
   assert.match(m, /## q1\nN: \[rule，未确认\] 新条目/);
   assert.match(m, /m1: \[rule，已确认\] 旧条目\nm2: \[rule，未确认\] 另一条/);
   assert.doesNotMatch(m, /sk-abcdefghij/);
+});
+
+test("判关系写明先后：代码写出 N 比近邻晚/早多少天或小时，批量与复核都写，提示词说清互斥且 N 更晚判 supersedes", () => {
+  const p = (id: string, text: string, said_at: string) => ({ ...prop(id, text), said_at, ts: said_at }) as unknown as Proposition;
+  const n = p("n1", "新说法", "2026-12-03T12:00:00Z");
+  const old = p("o1", "旧说法", "2026-11-30T12:00:00Z");
+  const hours = p("o2", "几小时前", "2026-12-03T10:00:00Z");
+  const msgs = buildRelateMessages([{ prop: n, neighbors: [old, hours] }]);
+  assert.match(msgs[0].content!, /互斥/);
+  assert.match(msgs[0].content!, /N 更晚/);
+  assert.match(msgs[1].content!, /N 晚 3 天/);
+  assert.match(msgs[1].content!, /N 晚 2 小时/);
+  const recheck = buildRecheckMessages(n, old);
+  assert.match(recheck[0].content!, /N 更晚/);
+  assert.match(recheck[1].content!, /N 晚 3 天/);
 });
 
 test("§8.11.3 关系判定：body 与 alternatives 进输入，正文有实质差异不能判 duplicate", () => {

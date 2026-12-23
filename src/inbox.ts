@@ -6,15 +6,16 @@ import type { Store } from "./store.ts";
 import { ownClock, reviewList, type Clock } from "./expiry.ts";
 import { KIND_LABEL, short } from "./present.ts";
 import { isRegistryHome, loadRegistry, resolveProject } from "./registry.ts";
-import { staleWarning } from "./visibility.ts";
+import { modelDuplicatesOfConfirmed, staleWarning } from "./visibility.ts";
 import { knowledgeUpdates, type KnowledgeUpdate } from "./knowledge-read.ts";
+import { distinctSessionKeys, loadPropTelemetry, promotionPath } from "./lifecycle.ts";
 
 export const INBOX_DEFAULT_LIMIT = 10;
 export const BRIEF_INBOX_MAX_ITEMS = 5;
 export const BRIEF_INBOX_MAX_CHARS = 450;
 
-export type InboxKind = "stale" | "correction" | "synth" | "review" | "conflict" | "duplicate";
-export const INBOX_KINDS: readonly InboxKind[] = ["stale", "correction", "synth", "review", "conflict", "duplicate"];
+export type InboxKind = "stale" | "correction" | "synth" | "review" | "conflict" | "duplicate" | "rule";
+export const INBOX_KINDS: readonly InboxKind[] = ["stale", "correction", "synth", "review", "conflict", "duplicate", "rule"];
 
 export class BriefError extends Error {}
 export const InboxError = BriefError;
@@ -26,6 +27,7 @@ export interface InboxCounts {
   review: number;
   conflict: number;
   duplicate: number;
+  rule: number;
   total: number;
 }
 
@@ -49,6 +51,7 @@ export interface InboxItem {
   otherText?: string;
   confirmedAny?: boolean;
   conflictDays?: number;
+  citations?: number;
   ts: string;
 }
 
@@ -81,6 +84,7 @@ const KIND_ZH: Record<InboxKind, string> = {
   review: "复审",
   conflict: "冲突",
   duplicate: "疑似重复",
+  rule: "规则转正",
 };
 
 function oneLine(text: string, maxChars?: number): string {
@@ -110,6 +114,7 @@ function gatherInboxItems(
   const proj = store.project();
   const props = proj.props;
   const names = new Map(store.listProjects().map((p) => [p.id, p.name]));
+  const modelDuplicates = modelDuplicatesOfConfirmed(proj);
 
   const seenSingle = new Set<string>();
   const correctionIds = new Set<string>();
@@ -190,7 +195,7 @@ function gatherInboxItems(
     });
 
   // 4. review: 到期待复审（reviewList 已按 overdueDays 降序排好）
-  const reviewItems: InboxItem[] = reviewList(props.values(), store.usage(), now, clock)
+  const reviewItems: InboxItem[] = reviewList(props.values(), store.used(), now, clock)
     .filter((d) => !seenSingle.has(d.prop.id) && inScope(d.prop.project_id))
     .map((d) => {
       seenSingle.add(d.prop.id);
@@ -270,7 +275,32 @@ function gatherInboxItems(
   }
   duplicateItems.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
 
-  const items = [...staleItems, ...correctionItems, ...synthItems, ...reviewItems, ...conflictItems, ...duplicateItems];
+  // 7. rule: 够原来两种自动转正条件、但规则不自动转正（设计 2026-12-23 第 7 条），按引用次数排
+  const citations = new Map(
+    (store.workDb.prepare("SELECT prop_id, COUNT(*) AS n FROM inject_log WHERE failed=0 AND cited=1 GROUP BY prop_id").all() as { prop_id: string; n: number }[])
+      .map((r) => [r.prop_id, Number(r.n)]),
+  );
+  const telemetry = loadPropTelemetry(store, now);
+  const ruleItems: InboxItem[] = [...props.values()]
+    .filter((p) => p.state === "active" && p.kind === "rule" && !p.confirmed && !seenSingle.has(p.id) && inScope(p.project_id))
+    .filter((p) => promotionPath(p, distinctSessionKeys(p).length, telemetry.get(p.id), modelDuplicates) !== null)
+    .sort((a, b) => (citations.get(b.id) ?? 0) - (citations.get(a.id) ?? 0) || a.seq - b.seq)
+    .map((p) => {
+      seenSingle.add(p.id);
+      return {
+        kind: "rule" as const,
+        id: p.id,
+        shortId: short(p.id),
+        scope: scopeName(p.project_id, names),
+        propKind: p.kind,
+        text: oneLine(p.text),
+        action: `ab confirm ${short(p.id)} | ab archive ${short(p.id)}`,
+        citations: citations.get(p.id) ?? 0,
+        ts: p.ts,
+      };
+    });
+
+  const items = [...staleItems, ...correctionItems, ...synthItems, ...reviewItems, ...conflictItems, ...duplicateItems, ...ruleItems];
   const counts: InboxCounts = {
     stale: staleItems.length,
     correction: correctionItems.length,
@@ -278,6 +308,7 @@ function gatherInboxItems(
     review: reviewItems.length,
     conflict: conflictItems.length,
     duplicate: duplicateItems.length,
+    rule: ruleItems.length,
     total: items.length,
   };
   return { items, counts };
@@ -354,7 +385,7 @@ export function formatInboxText(data: InboxResult, opts: { kind?: InboxKind } = 
   const c = data.counts;
   const summary = opts.kind
     ? `${KIND_ZH[opts.kind]} ${data.totalFiltered} 条`
-    : `共 ${data.totalFiltered} 条：不符 ${c.stale}、纠正 ${c.correction}、收口提炼 ${c.synth}、复审 ${c.review}、冲突 ${c.conflict}、疑似重复 ${c.duplicate}`;
+    : `共 ${data.totalFiltered} 条：不符 ${c.stale}、纠正 ${c.correction}、收口提炼 ${c.synth}、复审 ${c.review}、冲突 ${c.conflict}、疑似重复 ${c.duplicate}、规则转正 ${c.rule}`;
   const lines: string[] = [`待确认清单（范围：${scopeStr}，${summary}）：`];
 
   for (const it of data.items) {
@@ -373,6 +404,9 @@ export function formatInboxText(data: InboxResult, opts: { kind?: InboxKind } = 
     } else if (it.kind === "duplicate") {
       const [id1, id2] = it.pairShortIds!;
       lines.push(`  [${id1}↔${id2}] [${KIND_ZH.duplicate}·含已确认] ${it.scope} ${KIND_LABEL[it.propKind]}: ${oneLine(it.text, 40)} ∥ ${it.otherScope} ${KIND_LABEL[it.otherPropKind!]}: ${oneLine(it.otherText!, 40)}`);
+      lines.push(`    处理: ${it.action}`);
+    } else if (it.kind === "rule") {
+      lines.push(`  [${it.shortId}] [${KIND_ZH.rule}·引用${it.citations ?? 0}次] ${it.scope} ${KIND_LABEL[it.propKind]}: ${oneLine(it.text, 80)}`);
       lines.push(`    处理: ${it.action}`);
     } else {
       const [id1, id2] = it.pairShortIds!;
@@ -393,6 +427,7 @@ function formatBriefLine(it: InboxItem, textCap: number): string {
   if (it.kind === "correction") return `  [${it.shortId}] 纠正→${it.targetShortId}·${it.scope}: ${oneLine(it.text, textCap)} → ${it.action}`;
   if (it.kind === "synth") return `  [${it.shortId}] 收口·${it.scope}: ${oneLine(it.text, textCap)} → ab confirm ${it.shortId}`;
   if (it.kind === "review") return `  [${it.shortId}] 复审${it.overdueDays}天·${it.scope}: ${oneLine(it.text, textCap)} → ab confirm ${it.shortId}`;
+  if (it.kind === "rule") return `  [${it.shortId}] 规则转正·${it.scope}: ${oneLine(it.text, textCap)} → ab confirm ${it.shortId}`;
   const [id1, id2] = it.pairShortIds!;
   const half = Math.max(8, Math.floor(textCap / 2));
   return `  [${id1}↔${id2}] 冲突${it.conflictDays}天·${it.scope}: ${oneLine(it.text, half)} ∥ ${oneLine(it.otherText!, half)} → ab get ${id1}`;
@@ -416,7 +451,7 @@ export function briefInboxBlock(
   const seen = new Set<string>();
   for (const it of items) {
     if (it.kind === "conflict" && !it.confirmedAny) continue;
-    if (it.kind === "duplicate") continue; // 疑似重复不进 brief 的高信号块，只在 ab inbox 里看
+    if (it.kind === "duplicate" || it.kind === "rule") continue; // 疑似重复和规则转正不进 brief 的高信号块（规则在 ab inbox 看）
     const key = it.kind === "conflict" ? `conflict:${it.pairIds!.join(":")}` : it.id;
     if (seen.has(key)) continue;
     seen.add(key);

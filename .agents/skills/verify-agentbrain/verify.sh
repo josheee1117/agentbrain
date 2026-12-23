@@ -612,6 +612,13 @@ db.close();
     step cli-anchors-tag-set anc_ab tag "$ANC_COR" --anchor src/锚点模块.ts
     printf 'export const ANC = 2;\n' > "$ANC_REPO/src/锚点模块.ts"
     git -C "$ANC_REPO" add . && git -C "$ANC_REPO" -c user.name=verify -c user.email=v@local commit -qm bump
+    # 前面 ab get 打开过的项目条目已经按用前核对排进 verify_queue（这是设计预期），清掉队列再让变更扫描自己入队，验证锚点命中
+    step cli-anchors-queue-clear node -e "
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync('$ANC_AB/store.db');
+db.exec('DELETE FROM verify_queue');
+db.close();
+"
     step cli-anchors-verify-changed anc_ab verify --changed ancrepo --json
     step cli-anchors-verify-changed-hit bash -c "grep -qF '\"priority\":\"anchor\"' '$EV/cli-anchors-verify-changed.log'"
 

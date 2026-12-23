@@ -168,7 +168,7 @@ function sedimentLines(store: Store, cfg: StatusContext["chatConfig"], now: Date
     `  今日用量: 调用 ${st.budget.calls}，token ${st.budget.tokens}（只记录，不设上限）`,
     `  近 7 天: 候选 ${r.candidates}，提议 ${r.proposals}，附加来源 ${r.attached}，待确认纠正 ${r.corrections}，关系未判定 ${r.unreconciled}，跨会话印证 ${r.corroborated}，同窗口合并 ${r.merged}；丢弃整条候选 ${fmtCounts(r.dropped)}、单条证据 ${fmtCounts(r.evidence_dropped)}；剥掉注入/ab 输出 ${r.stripped}；脱敏命中 ${fmtCounts(r.sanitizer)}`,
     `  自动沉淀条目: 共 ${auto.length}，未确认 ${auto.filter((p) => !p.confirmed && p.state === "active").length}，代码核验转正 ${props.filter((p) => p.confirmed_by === "code").length}，跨会话印证转正 ${props.filter((p) => p.confirmed_by === "corroboration").length}，实盘采纳转正 ${props.filter((p) => p.confirmed_by === "adoption").length}，与代码不符 ${props.filter((p) => p.stale && p.state === "active").length}，到期归档 ${auto.filter((p) => p.expired).length}`,
-    `  到期待复审: ${reviewList(props, store.usage(), now, sourceClock()).length}（ab review 查看，ab view 里标"到期待复审"；不会自动归档）`,
+    `  到期待复审: ${reviewList(props, store.used(), now, sourceClock()).length}（ab review 查看，ab view 里标"到期待复审"；不会自动归档）`,
     `  关系未判定积压（§9.4.4）: ${props.filter((p) => p.unreconciled && p.state === "active").length}`,
     `  抽取模型: ${chatLine(cfg)}；上次运行 ${st.lastRun ?? "从未"}，上次成功 ${st.lastSuccess ?? "从未"}；租约被接管 ${st.leaseTakeovers} 次`,
   ];
@@ -282,7 +282,7 @@ export function statusReport(store: Store, ctx: StatusContext): string {
       : ["失败窗口: 没有"];
     const conflicts = proj.conflict_pairs.length;
     const stale = all.filter(p => p.state === "active" && staleWarning(p)).length;
-    const due = reviewList(all, store.usage(), ctx.now, sourceClock()).length;
+    const due = reviewList(all, store.used(), ctx.now, sourceClock()).length;
     const titling = titleStats(proj.titling, ctx.now);
     const summary = summaryStatus(store, ctx.now);
     const todo = [
@@ -353,7 +353,7 @@ export const STATUS_LINE_FAILED_DAYS = 7;
 /** `ab status --line`：给宿主状态栏用的一行 JSON（§11.7）。只读、不连网、不调模型。 */
 export function statusLine(store: Store, now: Date, clock = sourceClock()): { review: number; work_failed: number } {
   const props = store.project().props.values();
-  const review = reviewList(props, store.usage(), now, clock).length;
+  const review = reviewList(props, store.used(), now, clock).length;
   const since = new Date(now.getTime() - STATUS_LINE_FAILED_DAYS * 86_400_000).toISOString();
   // superseded 是清理进度已越过的旧积压行，不是这次抽取失败，不能点亮“抽取失败”警告
   const row = store.workDb.prepare(`SELECT COUNT(*) AS n FROM capture_windows WHERE state='failed' AND (error_code IS NULL OR error_code NOT IN ${intake.NOT_A_FAILURE}) AND updated_at >= ?`).get(since) as { n: number };

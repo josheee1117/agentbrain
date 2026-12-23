@@ -813,7 +813,7 @@ test("recall：有用户原话依据的未确认规则/决定最多 1 条，排�
   assert.doesNotMatch(r.out, /推断的坑丙/);
 });
 
-test("ab review：列出到期未确认条目；--archive 只归档清单里的（可撤销），已确认/未到期的拒绝；brief 输出的条目记最近注入", async () => {
+test("ab review：列出到期未确认条目；--archive 只归档清单里的（可撤销），已确认/未到期的拒绝；brief 列出来不算用过", async () => {
   const own = join(dir, "review-store");
   const { Store } = await import("./store.ts");
   const s = new Store(join(own, "store.db"), join(own, "index.db"));
@@ -828,7 +828,7 @@ test("ab review：列出到期未确认条目；--archive 只归档清单里的�
   const list = ab(["review"], alpha, own);
   assert.equal(list.code, 0, list.err);
   assert.match(list.out, /到期待复审 1 条/);
-  assert.match(list.out, /早就过时的坑.*从未被注入/);
+  assert.match(list.out, /早就过时的坑.*从未用过/);
   assert.doesNotMatch(list.out, /用户确认过的老坑|刚记的坑/);
   const refuse = ab(["review", "--archive", keep.slice(0, 8), fresh.slice(0, 8)], alpha, own);
   assert.equal(refuse.code, 1);
@@ -842,10 +842,10 @@ test("ab review：列出到期未确认条目；--archive 只归档清单里的�
   assert.equal(ab(["archive", "--reactivate", old.slice(0, 8)], alpha, own).code, 0);
   ab(["brief"], alpha, own);
   const s2 = new Store(join(own, "store.db"), join(own, "index.db"));
-  const usage = s2.usage();
+  const used = s2.used();
   s2.close();
-  assert.equal(usage.get(keep)?.uses, 1);
-  assert.equal(usage.has(old), false);
+  assert.equal(used.has(keep), false, "brief 里列出来不算用过（ab review 到期复审口径）");
+  assert.equal(used.has(old), true, "ab get 打开过算用过");
 });
 
 // ---------- §11.6 显式关联 / 第 9–16 名 / why 不重复 / Pensieve 原文件（2026-10-19） ----------

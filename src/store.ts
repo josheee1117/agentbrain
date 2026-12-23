@@ -496,6 +496,23 @@ export class Store {
     return new Map(rows.map((r) => [r.prop_id, { last_used: r.last_used, uses: r.uses }]));
   }
 
+  /**
+   * “用过”的口径（设计 2026-12-23 第 8 条 / 单约束 4）：只算被打开（ab get 记 path='get'）或答复里引用了编号（cited=1）。
+   * 只在 search / brief / recall / prefs / summary 里列出来过不算；prop_usage 不再参与到期复审和过期归档。
+   */
+  used(): Map<string, { last_used: string; uses: number }> {
+    const rows = this.db
+      .prepare(
+        `SELECT prop_id,
+                MAX(CASE WHEN cited=1 THEN COALESCE(cited_at, ts) ELSE ts END) AS last_used,
+                COUNT(*) AS uses
+         FROM inject_log WHERE failed=0 AND (path='get' OR cited=1)
+         GROUP BY prop_id`,
+      )
+      .all() as { prop_id: string; last_used: string; uses: number }[];
+    return new Map(rows.map((r) => [r.prop_id, { last_used: r.last_used, uses: r.uses }]));
+  }
+
   get workDb(): DatabaseSync {
     return this.db;
   }

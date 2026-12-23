@@ -5,7 +5,8 @@
  * - 草稿 → 常驻/按需 自动转正：无争议未确认条目满足跨会话印证（≥2 独立会话）或实盘采纳（≥1 个会话引用，且引用或打开过的会话 ≥2）自动 confirm；
  * - 单会话代码核验（confirmed_by="code" 且 0 采纳、<2 会话）：落入按需档（on_demand=true），不挤占被动 brief；
  * - 常驻 → 按需 衰减降级：cite 开启时，按零采纳窗口将机器确认的条目标为按需。
- * - 草稿超期归档：未确认抽取草稿满 14 天，从未交付或采纳，且没有独立印证或代码证据。
+ * - 草稿超期归档：未确认抽取草稿满 30 天没用过（ab get 打开或答复引用），且没有代码证据、用户原话或替代过别人。
+ * - 规则不自动转正：够原来条件的规则由 ab inbox 列出，交用户确认。
  */
 import type { DatabaseSync } from "node:sqlite";
 import { ownClock } from "./expiry.ts";
@@ -23,7 +24,7 @@ export const DEMOTE_WINDOW_DAYS = 30;
 export const DEMOTE_MIN_BRIEF_INJECTIONS = 25;
 export const DEMOTE_IDLE_DAYS = 60;
 export const DEMOTE_IDLE_MIN_INJECTIONS = 5;
-export const UNUSED_EXTRACT_ARCHIVE_DAYS = 14;
+export const UNUSED_EXTRACT_ARCHIVE_DAYS = 30;
 
 export interface LifecycleActionItem {
   id: string;
@@ -45,7 +46,7 @@ export interface LifecycleReport {
   archivedDrafts: LifecycleActionItem[];
 }
 
-interface PropTelemetry {
+export interface PropTelemetry {
   adoptedSessions: number;
   citedSessions: number;
   adoptedEver: boolean;
@@ -89,7 +90,7 @@ export function distinctSessionKeys(p: Proposition): string[] {
   return independent;
 }
 
-function loadPropTelemetry(store: Store, now: Date): Map<string, PropTelemetry> {
+export function loadPropTelemetry(store: Store, now: Date): Map<string, PropTelemetry> {
   const out = new Map<string, PropTelemetry>();
   const since30 = new Date(now.getTime() - DEMOTE_WINDOW_DAYS * 86_400_000).toISOString();
   const since60 = new Date(now.getTime() - DEMOTE_IDLE_DAYS * 86_400_000).toISOString();
@@ -134,6 +135,34 @@ function loadPropTelemetry(store: Store, now: Date): Map<string, PropTelemetry> 
   return out;
 }
 
+/** 自动转正的共同前提：未确认、无争议、没有退场标记（够不够条件另看 promotionPath）。 */
+export function cleanForPromotion(p: Proposition, modelDuplicates: ReadonlySet<string>): boolean {
+  if (p.state !== "active" || p.confirmed) return false;
+  return (
+    !p.demoted &&
+    !p.stale &&
+    !p.unreconciled &&
+    p.conflicts.length === 0 &&
+    !p.supersedes &&
+    !p.superseded_draft &&
+    !modelDuplicates.has(p.id) &&
+    p.pending_corrections.length === 0
+  );
+}
+
+/** 原来两种自动转正路径（跨会话印证优先，其次多会话实盘采纳）的条件；规则不自动转正，够条件的列进 ab inbox。 */
+export function promotionPath(
+  p: Proposition,
+  independentSessions: number,
+  tel: PropTelemetry | undefined,
+  modelDuplicates: ReadonlySet<string>,
+): "corroboration" | "adoption" | null {
+  if (!cleanForPromotion(p, modelDuplicates)) return null;
+  if (independentSessions >= PROMOTE_MIN_SESSIONS) return "corroboration";
+  if (tel && tel.adoptedSessions >= PROMOTE_MIN_ADOPTIONS && tel.citedSessions >= PROMOTE_MIN_CITED_SESSIONS) return "adoption";
+  return null;
+}
+
 export function countActiveRedlines(props: Iterable<Proposition>): number {
   let n = 0;
   for (const p of props) {
@@ -152,7 +181,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
   const names = new Map(store.listProjects().map((p) => [p.id, p.name]));
   const scopeOf = (p: Proposition) => (p.project_id === null ? "全局" : (names.get(p.project_id) ?? "未知项目"));
   const telemetry = loadPropTelemetry(store, now);
-  const usage = store.usage();
+  const used = store.used();
   const cite = citeEnabled(store.workDb);
 
   const report: LifecycleReport = {
@@ -178,18 +207,10 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
     const ageDays = refMs > 0 ? Math.floor((now.getTime() - refMs) / 86_400_000) : 0;
 
     if (!p.confirmed) {
-      const cleanUnconfirmed =
-        !p.demoted &&
-        !p.stale &&
-        !p.unreconciled &&
-        p.conflicts.length === 0 &&
-        !p.supersedes &&
-        !p.superseded_draft &&
-        !modelDuplicates.has(p.id) &&
-        p.pending_corrections.length === 0;
-
-      // 1. 草稿 -> 常驻/按需 隐式自动转正（跨会话印证优先，其次多会话实盘采纳）
-      if (cleanUnconfirmed && sessions.length >= PROMOTE_MIN_SESSIONS) {
+      // 1. 草稿 -> 常驻/按需 隐式自动转正（跨会话印证优先，其次多会话实盘采纳）；规则不自动转正（设计 2026-12-23 第 7 条）
+      const path = promotionPath(p, sessions.length, tel, modelDuplicates);
+      if (path === "corroboration") {
+        if (p.kind === "rule") continue; // 够原条件的规则列进 ab inbox，交用户确认
         const body: ConfirmBody = { by: "corroboration", sessions };
         appends.push({ kind: "confirm", project_id: p.project_id, session_id: null, target_id: p.id, body });
         report.promotedCorroboration.push({
@@ -202,7 +223,8 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
         });
         continue;
       }
-      if (cleanUnconfirmed && tel && tel.adoptedSessions >= PROMOTE_MIN_ADOPTIONS && tel.citedSessions >= PROMOTE_MIN_CITED_SESSIONS) {
+      if (path === "adoption") {
+        if (p.kind === "rule") continue;
         const body: ConfirmBody = { by: "adoption" };
         appends.push({ kind: "confirm", project_id: p.project_id, session_id: null, target_id: p.id, body });
         report.promotedAdoption.push({
@@ -211,22 +233,26 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
           kind: p.kind,
           scope: scopeOf(p),
           text: oneLine(p.text),
-          detail: `${tel.citedSessions} 个会话引用，${tel.adoptedSessions} 个会话引用或查看`,
+          detail: `${tel!.citedSessions} 个会话引用，${tel!.adoptedSessions} 个会话引用或查看`,
         });
         continue;
       }
 
-      // 2. 草稿满 14 天仍无交付或采纳的抽取草稿归档。
-      const targetsConfirmed = !!(p.supersedes && props.get(p.supersedes)?.confirmed);
+      // 2. 长期没用满 30 天就过期归档（设计 2026-12-23 第 8 条）：只管后台抽取、没人确认、没有代码依据的条目；
+      // 带用户原话的、红线（循环头跳过）、替代过别人的草稿（supersedes）不归档。
+      const lastUsed = used.get(p.id)?.last_used;
+      const sinceMs = Math.max(refMs, lastUsed ? Date.parse(lastUsed) : 0);
+      const unusedDays = sinceMs > 0 ? Math.floor((now.getTime() - sinceMs) / 86_400_000) : 0;
+      const userQuote = p.basis === "user_directive" || p.basis === "user_confirmed" ||
+        p.evidence.some((e) => e.role === "user") || p.extra_sources.some((s) => s.evidence.some((e) => e.role === "user"));
       if (
         p.origin === "extract" &&
-        ageDays >= UNUSED_EXTRACT_ARCHIVE_DAYS &&
-        !tel && !usage.has(p.id) &&
-        sessions.length < PROMOTE_MIN_SESSIONS &&
+        unusedDays >= UNUSED_EXTRACT_ARCHIVE_DAYS &&
         !p.code_evidence &&
-        !targetsConfirmed
+        !p.supersedes &&
+        !userQuote
       ) {
-        const body: ArchiveBody = { reason: "expired", note: `满 ${UNUSED_EXTRACT_ARCHIVE_DAYS} 天零采纳的自动抽取草稿自动归档` };
+        const body: ArchiveBody = { reason: "expired", note: `满 ${UNUSED_EXTRACT_ARCHIVE_DAYS} 天没用过（ab get 打开或答复引用）的自动抽取草稿自动归档` };
         appends.push({ kind: "archive", project_id: p.project_id, session_id: null, target_id: p.id, body });
         report.archivedDrafts.push({
           id: p.id,
@@ -234,7 +260,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
           kind: p.kind,
           scope: scopeOf(p),
           text: oneLine(p.text),
-          detail: `静置 ${ageDays} 天，0 采纳`,
+          detail: `静置 ${unusedDays} 天没用过`,
         });
       }
       continue;
@@ -298,7 +324,7 @@ export function formatLifecycleReport(r: LifecycleReport): string {
     `  自动转正（实盘采纳）: ${r.promotedAdoption.length} 条`,
     `  代码核验归入按需档: ${r.warmTieredCode.length} 条`,
     `  常驻衰减降级为按需档: ${r.demotedToOnDemand.length} 条`,
-    `  超 ${UNUSED_EXTRACT_ARCHIVE_DAYS} 天零使用草稿归档: ${r.archivedDrafts.length} 条`,
+    `  超 ${UNUSED_EXTRACT_ARCHIVE_DAYS} 天没用过草稿归档: ${r.archivedDrafts.length} 条`,
   ];
 
   const section = (title: string, items: LifecycleActionItem[]) => {
