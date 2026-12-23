@@ -145,7 +145,7 @@ function commitBackfillSubject(store: WorkDeps["store"], fence: (tx: DatabaseSyn
   const { appends } = applyVerdicts(p, live.map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null })), model, {
     mode: "absorb-new",
     corroborate: () => null,
-  }, modelRelatedAmong(p, item.neighbors, store.project().relations), shownIds(item));
+  }, modelRelatedAmong(p, item.neighbors, store.project().relations), shownIds(item), store.project().relations);
   // 只记关系：并入、证据、转正、归档这些改状态的追加一律丢掉
   const relates = appends.filter((a) => a.kind === "relate").map((a) => ({ ...a, body: { ...(a.body as RelateBody), run } }));
   store.commit(relates, fence);

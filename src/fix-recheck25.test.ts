@@ -59,7 +59,7 @@ test("重要 1：T(代码确认)判为 C 的重复、X 判为 T 的重复，用�
   e.store.close();
 });
 
-test("重要 1：再加已确认 U 对 T 的模型替代建议：T 仍 active，建议只进待确认纠正", () => {
+test("重要 1：代码确认的 T 被模型建议替代：T 仍 active，不是用户确认的不进待确认纠正", () => {
   const e = env();
   const c = e.put("C", true);
   const t = e.put("T");
@@ -69,7 +69,7 @@ test("重要 1：再加已确认 U 对 T 的模型替代建议：T 仍 active，
   e.relate(u, t, "supersedes");
   e.put("C2", true, c);
   const P = e.store.project();
-  assert.deepEqual([P.props.get(t)!.state, P.props.get(t)!.confirmed_by, P.props.get(t)!.pending_corrections], ["active", "code", [u]]);
+  assert.deepEqual([P.props.get(t)!.state, P.props.get(t)!.confirmed_by, P.props.get(t)!.pending_corrections], ["active", "code", []]);
   e.store.close();
 });
 

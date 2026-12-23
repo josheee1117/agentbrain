@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Store, SCHEMA_VERSION } from "./store.ts";
+import { relateInput } from "./l2.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-cli-")));
 const home = join(dir, "store");
@@ -416,6 +417,89 @@ test("correct 未确认时旧条目仍在 brief，确认后旧条目消失且 se
   const again = run(["correct", oldId, "--text", "再改一次", "--summary", "二次"]);
   assert.notEqual(again.code, 0);
   assert.match(again.err, /只能纠正仍有效的记忆/);
+});
+
+test("ab correct：直接替代没确认过的旧条目、继承项目/适用情形/场景/主题，归档恢复；用户确认/代码核对/红线各对；标记改成有更新", () => {
+  const own = join(dir, "correct-inherit-home");
+  const s = new Store(join(own, "store.db"), join(own, "index.db"));
+  const pid = s.ensureProject("alpha");
+  const src0 = { host: null, session_id: null, transcript: null, anchor: null, summary: "fixture" };
+  const old = s.remember(pid, null, false, { kind: "pitfall", text: "旧坑：锁用全局一把", trigger: "当多线程写缓存时", scenes: ["code"], confirmed: false, origin: "extract", source: src0 });
+  s.commit([{ kind: "member", project_id: pid, session_id: null, target_id: old, body: { theme: "th123456", op: "join", title: "缓存锁", project_id: pid, reason: "fixture", model: "fixture", prompt_version: "fixture", input: relateInput(s.project().props.get(old)!) } }], () => {});
+  const userOld = s.remember(pid, null, false, { kind: "pitfall", text: "用户确认的旧坑", confirmed: true, source: src0 });
+  const codeOld = s.remember(pid, null, false, { kind: "pitfall", text: "代码核对过的旧坑", confirmed: false, origin: "extract", source: src0 });
+  s.lifecycle("confirm", codeOld, null, { by: "code" });
+  const redOld = s.remember(pid, null, false, { kind: "rule", text: "红线旧规则", confirmed: true, source: src0 });
+  s.lifecycle("tag", redOld, null, { redline: true });
+  const draftOld = s.remember(pid, null, false, { kind: "pitfall", text: "被模型判成有更新的旧草稿", confirmed: false, origin: "extract", source: src0 });
+  const draftNew = s.remember(pid, null, false, { kind: "pitfall", text: "模型判出的新草稿", confirmed: false, origin: "extract", source: src0 });
+  s.commit([{ kind: "relate", project_id: pid, session_id: null, target_id: draftNew, body: { outcome: "supersedes", target: draftOld, reason: "模型建议", model: "fixture" } }], () => {});
+  s.close();
+
+  const ok = (args: string[]) => { const r = ab(args, alpha, own); assert.equal(r.code, 0, r.err); return r.out; };
+  const idOf = (out: string) => /\[([0-9a-f]{8})\]/.exec(out)![1];
+  const byPrefix = (props: Map<string, { id: string }>, prefix: string) => {
+    const hit = [...props.values()].find((p) => p.id.startsWith(prefix));
+    assert.ok(hit, `找不到 ${prefix}`);
+    return hit as any;
+  };
+
+  // 打开没人确认的坑
+  const opened = ok(["get", old.slice(0, 8)]);
+  assert.match(opened, /旧坑：锁用全局一把/);
+  // ab correct 直接生效（不等新条目被确认）
+  const corrOut = ok(["correct", old.slice(0, 8), "--text", "新坑：锁按账户分", "--summary", "纠正锁"]);
+  const neu = idOf(corrOut);
+  const s2 = new Store(join(own, "store.db"), join(own, "index.db"));
+  try {
+    const props = s2.project().props;
+    assert.equal(props.get(old)!.state, "superseded");
+    const np = byPrefix(props, neu);
+    assert.equal(np.project_id, pid, "继承项目");
+    assert.equal(np.trigger, "当多线程写缓存时", "继承适用情形");
+    assert.deepEqual(np.scenes, ["code"], "继承场景");
+    assert.deepEqual(np.themes, ["th123456"], "继承主题");
+  } finally { s2.close(); }
+  assert.doesNotMatch(ok(["search", "锁用全局一把"]), /锁用全局一把/);
+  assert.match(ok(["search", "锁按账户分"]), /锁按账户分/);
+  ok(["archive", neu]);
+  const s3 = new Store(join(own, "store.db"), join(own, "index.db"));
+  try { assert.equal(s3.project().props.get(old)!.state, "active", "归档更正后旧条目恢复"); } finally { s3.close(); }
+
+  // 用户确认过的旧条目：照旧等用户确认新条目
+  const uNew = idOf(ok(["correct", userOld.slice(0, 8), "--text", "用户旧坑的更正", "--summary", "纠正"]));
+  let chk = new Store(join(own, "store.db"), join(own, "index.db"));
+  assert.deepEqual([chk.project().props.get(userOld)!.state, chk.project().props.get(userOld)!.pending_corrections.map((x) => x.slice(0, 8))], ["active", [uNew]]);
+  chk.close();
+  ok(["confirm", uNew]);
+  chk = new Store(join(own, "store.db"), join(own, "index.db"));
+  assert.equal(chk.project().props.get(userOld)!.state, "superseded");
+  chk.close();
+
+  // 代码核对过的旧条目也不是用户确认的：直接替代
+  const cNew = idOf(ok(["correct", codeOld.slice(0, 8), "--text", "代码旧坑的更正", "--summary", "纠正"]));
+  chk = new Store(join(own, "store.db"), join(own, "index.db"));
+  assert.equal(chk.project().props.get(codeOld)!.state, "superseded");
+  chk.close();
+  ok(["archive", cNew]);
+  chk = new Store(join(own, "store.db"), join(own, "index.db"));
+  assert.equal(chk.project().props.get(codeOld)!.state, "active");
+  chk.close();
+
+  // 红线旧条目不自动停用
+  const rNew = idOf(ok(["correct", redOld.slice(0, 8), "--text", "红线旧规则的更正", "--summary", "纠正"]));
+  chk = new Store(join(own, "store.db"), join(own, "index.db"));
+  assert.deepEqual([chk.project().props.get(redOld)!.state, chk.project().props.get(redOld)!.pending_corrections.map((x) => x.slice(0, 8))], ["active", [rNew]]);
+  chk.close();
+  ok(["confirm", rNew]);
+  chk = new Store(join(own, "store.db"), join(own, "index.db"));
+  assert.equal(chk.project().props.get(redOld)!.state, "superseded");
+  chk.close();
+
+  // 模型判出来的替代：标记文字改成有更新，新条目打开显示更新了谁
+  assert.match(ok(["get", draftOld.slice(0, 8)]), new RegExp(`有更新，以 \\[${draftNew.slice(0, 8)}\\] 为准`));
+  assert.match(ok(["search", "被模型判成有更新的旧草稿"]), new RegExp(`\\[有更新，以 ${draftNew.slice(0, 8)} 为准\\]`));
+  assert.match(ok(["get", draftNew.slice(0, 8)]), /更新了 \[[0-9a-f]{8}\]：被模型判成有更新的旧草稿/);
 });
 
 test("--from-worker 格式错误报错；找不到的子会话仍记下且来源指向 pi", () => {

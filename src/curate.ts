@@ -6,7 +6,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chatClient } from "./llm.ts";
 import { cliChat, spawnRunner, type Runner } from "./clireviewer.ts";
-import type { Proposition } from "./l2.ts";
+import type { Proposition, Relation } from "./l2.ts";
 import { readKey } from "./embed.ts";
 import { expandSource } from "./source.ts";
 import { sanitize } from "./sanitize.ts";
@@ -152,6 +152,8 @@ export function applyActions(store: Store, run: string, actions: Action[], props
       x.events.push(store.lifecycle("archive", p.id, null, { reason: "curate", run, into: created, note: `${run}: 改写为 ${created}` }));
       onProgress(applied);
     } else if (a.op === "merge") {
+      const rel = store.project().relations.find((r) => r.ids.includes(p.id) && r.ids.includes(a.into));
+      if (rel?.outcome === "supersedes" || p.supersedes === a.into) continue; // 这一对最新判定是替代，拒绝合并
       done({ op: a.op, id: p.id, events: [store.lifecycle("archive", p.id, null, { reason: "duplicate", run, into: a.into, note: `${run}: 并入` })] });
     }
   }
@@ -239,6 +241,6 @@ export function reviewedIds(reports: RunReport[]): Set<string> {
   return new Set(reports.flatMap((r) => [...r.results.map((x) => x.id), ...r.applied.flatMap((a) => (a.created ? [a.created] : []))]));
 }
 
-export function planAll(results: CurateResult[], props: Map<string, Proposition>): Action[] {
-  return results.map((r) => planAction(props.get(r.id)!, r, props));
+export function planAll(results: CurateResult[], props: Map<string, Proposition>, relations: readonly Relation[] = []): Action[] {
+  return results.map((r) => planAction(props.get(r.id)!, r, props, relations));
 }

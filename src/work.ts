@@ -1573,7 +1573,7 @@ function commitBatch(deps: WorkDeps, report: WorkReport, holder: string, batch: 
     const { appends, applied } = applyVerdicts(p, live.map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null })), model, {
       mode: "absorb-new",
       corroborate: (np, t, basis) => corroborationConfirm(t, { source: np.source, basis, evidence: np.evidence }),
-    }, modelRelatedAmong(p, batch[k].neighbors, deps.store.project().relations), shownIds(batch[k]));
+    }, modelRelatedAmong(p, batch[k].neighbors, deps.store.project().relations), shownIds(batch[k]), deps.store.project().relations);
     deps.store.commit(appends, (tx) => holdsLease(tx, holder, deps.now()));
     judged++;
     for (const a of applied) {

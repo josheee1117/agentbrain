@@ -95,6 +95,19 @@ test("user-confirmed-wins（pensieve）：已有条是用户确认的 → 导入
   }
 });
 
+test("合并方向：这一对最新判定是 supersedes 时，duplicate 的合并拒绝并说明", () => {
+  const p = full("new", { supersedes: "old" }), t = full("old");
+  const rel = { ids: ["new", "old"] as [string, string], from: "new", to: "old", outcome: "supersedes" as const, source: "relate" as const, event_id: "e1", session_id: null, seq: 1, ts: "2026-12-01T00:00:00Z" };
+  const never: MergePolicy = { mode: "absorb-new", corroborate: () => { throw new Error("不该合并"); } };
+  const r = applyVerdict(p, t, { outcome: "duplicate", target: t, reason: "同一件事" }, "m", never, [], [rel]);
+  assert.deepEqual(shape(r), [["relate", "new", "old"]]);
+  assert.equal(r.merge, null);
+  assert.match((r.appends[0].body as any).reason, /替代/);
+  const r2 = applyVerdict(p, t, { outcome: "duplicate", target: t, reason: "同一件事" }, "m", { mode: "user-confirmed-wins" }, [], [rel]);
+  assert.deepEqual(shape(r2), [["relate", "new", "old"]]);
+  assert.equal(r2.merge, null);
+});
+
 test("非 duplicate：两种策略都只写一条 relate，不并、不转正", () => {
   const p = full("n"), t = full("o");
   for (const outcome of ["refines", "conflicts", "unrelated", "unsure"] as const) {

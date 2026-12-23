@@ -284,6 +284,51 @@ test("fold：未确认的纠正挂在目标的 pending_corrections 上，确认�
   s.close();
 });
 
+test("fold：ab correct 的未确认更正直接替代不是用户确认的旧条目，归档后恢复；用户确认过的照旧等用户", () => {
+  const s = mem();
+  const pid = s.ensureProject("p");
+  const oldDraft = s.remember(pid, "s1", false, { kind: "pitfall", text: "旧坑", origin: "extract", confirmed: false, source: src() });
+  const corr = s.remember(pid, "s1", false, { kind: "pitfall", text: "新坑", confirmed: false, supersedes: oldDraft, source: src() });
+  assert.deepEqual([s.project().props.get(oldDraft)!.state, s.project().props.get(oldDraft)!.superseded_by], ["superseded", corr]);
+  s.lifecycle("archive", corr, "s1");
+  assert.equal(s.project().props.get(oldDraft)!.state, "active");
+
+  const oldCode = s.remember(pid, "s1", false, { kind: "pitfall", text: "代码转正的旧坑", confirmed: false, source: src() });
+  s.lifecycle("confirm", oldCode, null, { by: "code" });
+  s.remember(pid, "s1", false, { kind: "pitfall", text: "改后的坑", confirmed: false, supersedes: oldCode, source: src() });
+  assert.equal(s.project().props.get(oldCode)!.state, "superseded", "代码核验过的旧条目也不是用户确认的");
+
+  const oldUser = s.remember(pid, "s1", false, { kind: "pitfall", text: "用户确认的旧坑", confirmed: true, source: src() });
+  const corr2 = s.remember(pid, "s1", false, { kind: "pitfall", text: "待用户确认的更正", confirmed: false, supersedes: oldUser, source: src() });
+  assert.deepEqual([s.project().props.get(oldUser)!.state, s.project().props.get(oldUser)!.pending_corrections], ["active", [corr2]]);
+  s.close();
+});
+
+test("fold：模型判出来的替代不改旧条目状态，没确认过的旧条目不进待确认纠正，用户确认过的照旧要问", () => {
+  const s = mem();
+  const pid = s.ensureProject("p");
+  const relate = (from: string, to: string) =>
+    s.commit([{ kind: "relate", project_id: pid, session_id: null, target_id: from, body: { outcome: "supersedes", target: to, reason: "模型建议", model: "fixture" } }], () => {});
+  const oldDraft = s.remember(pid, "s1", false, { kind: "pitfall", text: "旧草稿", origin: "extract", confirmed: false, source: src() });
+  const newDraft = s.remember(pid, "s1", false, { kind: "pitfall", text: "新草稿", origin: "extract", confirmed: false, source: src() });
+  relate(newDraft, oldDraft);
+  let target = s.project().props.get(oldDraft)!;
+  assert.deepEqual([target.state, target.superseded_draft, target.pending_corrections], ["active", newDraft, []]);
+
+  const oldManual = s.remember(pid, "s", false, { kind: "pitfall", text: "手记旧坑", confirmed: false, source: src() });
+  const newManual = s.remember(pid, "s", false, { kind: "pitfall", text: "手记新坑", confirmed: false, source: src() });
+  relate(newManual, oldManual);
+  target = s.project().props.get(oldManual)!;
+  assert.deepEqual([target.state, target.pending_corrections], ["active", []]);
+
+  const oldUser = s.remember(pid, "s", false, { kind: "pitfall", text: "用户确认旧坑", confirmed: true, source: src() });
+  const newSuggestion = s.remember(pid, "s", false, { kind: "pitfall", text: "模型建议替代", confirmed: false, source: src() });
+  relate(newSuggestion, oldUser);
+  target = s.project().props.get(oldUser)!;
+  assert.deepEqual([target.state, target.pending_corrections], ["active", [newSuggestion]]);
+  s.close();
+});
+
 test("fold 处理 project_id 为 null", () => {
   const s = mem();
   const id = s.remember(null, "s1", false, { kind: "note", text: "全局事实", confirmed: true, source: src() });

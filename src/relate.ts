@@ -243,11 +243,19 @@ function archivedBy(p: Proposition, target: Proposition, policy: MergePolicy): P
   return target.confirmed && target.confirmed_by === "user" ? p : target;
 }
 
+/** 这一对最新判定是 supersedes 时返回它：合并会把新的并进它替代的旧条目，要拒绝。 */
+function pairSuperceded(a: string, b: string, relations: readonly Relation[] | undefined): Relation | null {
+  if (!relations) return null;
+  const hit = relations.find((r) => r.ids.includes(a) && r.ids.includes(b));
+  return hit?.outcome === "supersedes" ? hit : null;
+}
+
 /**
  * 把一条判定变成要写进 L1 的追加（纯函数，不读不写库）。
  * 前置条件由调用方检查：p 和 target 都还在、都 active，以及各自的跳过规则。
+ * relations：这一对的最新关系，最新判定是 supersedes 时不合并（设计 2026-12-23 第 6 条）。
  */
-export function applyVerdict(p: Proposition, target: Proposition | null, verdict: RelateVerdict, batchModel: string, policy: MergePolicy, shown: readonly string[] = []): AppliedVerdict {
+export function applyVerdict(p: Proposition, target: Proposition | null, verdict: RelateVerdict, batchModel: string, policy: MergePolicy, shown: readonly string[] = [], relations?: readonly Relation[]): AppliedVerdict {
   // 走过单对复核的结论记复核实际用的模型和提示词版本（备用渠道时模型和批量的不同）；没复核的照旧记批量的
   const model = verdict.model ?? batchModel;
   const version = verdict.prompt_version ?? RELATE_PROMPT_VERSION;
@@ -256,6 +264,16 @@ export function applyVerdict(p: Proposition, target: Proposition | null, verdict
   // 只有 absorb-new（work 自动判定）受限；user-confirmed-wins 是用户主动导入，导入条本身就是用户确认的
   if (policy.mode === "absorb-new" && target && verdict.outcome === "duplicate" && (p.confirmed || target.confirmed)) {
     const rel: RelateBody = { outcome: "duplicate", target: target.id, reason: verdict.reason, model, prompt_version: version, input: relateInput(p), ...recheckMark(verdict), ...shownMark(shown) };
+    return { appends: [{ kind: "relate", project_id: p.project_id, session_id: null, target_id: p.id, body: rel }], merge: null, corroborated: false, outcome: "duplicate" };
+  }
+  // 这一对最新判定是 supersedes：新的已经替代旧的，再按 duplicate 把任一端并进另一端就是方向反了，只记关系并说明
+  const supPair = target && verdict.outcome === "duplicate" ? pairSuperceded(p.id, target.id, relations) : null;
+  const supField = target && verdict.outcome === "duplicate" && !supPair && (p.supersedes === target.id || target.supersedes === p.id);
+  if (supPair || supField) {
+    const why = (supPair
+      ? `这一对最新判定是替代（${supPair.from.slice(0, 8)} 替代 ${supPair.to.slice(0, 8)}），不合并: ${verdict.reason}`
+      : `这一对最新判定是替代，不合并把新的并进它替代的旧条目: ${verdict.reason}`).slice(0, MAX_REASON_CHARS);
+    const rel: RelateBody = { outcome: "duplicate", target: target!.id, reason: why, model, prompt_version: version, input: relateInput(p), ...recheckMark(verdict), ...shownMark(shown) };
     return { appends: [{ kind: "relate", project_id: p.project_id, session_id: null, target_id: p.id, body: rel }], merge: null, corroborated: false, outcome: "duplicate" };
   }
   // duplicate 但会被归档的那条带详情、且两边详情不一样：并进去会丢掉一份正文或否掉的方案（§8.11.3），
@@ -318,8 +336,8 @@ export function modelRelatedAmong(p: Proposition, neighbors: readonly Propositio
  * 整题只有一个没有目标的 unrelated 时，对 `previouslyRelated`（本题展示过、已有模型关系的目标）逐对再写一条 unrelated，把旧关系清掉；
  * 整题 unsure 不清。
  */
-export function applyVerdicts(p: Proposition, verdicts: RelateVerdict[], model: string, policy: MergePolicy, previouslyRelated: readonly Proposition[] = [], shown: readonly string[] = []): AppliedVerdicts {
-  const raw = verdicts.map((v) => applyVerdict(p, v.target, v, model, policy, shown));
+export function applyVerdicts(p: Proposition, verdicts: RelateVerdict[], model: string, policy: MergePolicy, previouslyRelated: readonly Proposition[] = [], shown: readonly string[] = [], relations?: readonly Relation[]): AppliedVerdicts {
+  const raw = verdicts.map((v) => applyVerdict(p, v.target, v, model, policy, shown, relations));
   const mergeAt = raw.findIndex((a) => a.merge !== null);
   const applied = raw.map((a, i) => (a.merge !== null && i !== mergeAt ? { ...a, appends: a.appends.slice(0, 1), merge: null, corroborated: false } : a));
   // unsure 排在确定关系前面：fold 里"有未解的 unsure 就不因同题的确定关系解除 unreconciled"按事件顺序判断

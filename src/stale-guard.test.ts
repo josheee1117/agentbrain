@@ -138,7 +138,7 @@ for (const mode of ["rule", "archived", "supersedes", "unreconciled", "demoted"]
       assert.equal(p.confirmed_by, null);
       assert.equal(p.stale, null);
       assert.deepEqual(p.code_evidence, mode === "demoted" ? null : { head, refs: [] });
-      if (mode === "supersedes") assert.equal(s.project().props.get(old)!.superseded_draft, id);
+      if (mode === "supersedes") assert.equal(s.project().props.get(old)!.state, "superseded", "ab correct 直接替代没确认过的旧条目");
     } finally { s.close(); }
   });
 }
@@ -155,7 +155,7 @@ for (const queued of [false, true]) {
       const pid = s.ensureProject("alpha");
       const old = s.remember(pid, null, false, { kind: queued ? "decision" : "pitfall", text: "旧草稿", origin: "extract", confirmed: false, source });
       if (queued) verify(s, old, "verified");
-      const next = s.remember(pid, null, false, { kind: "pitfall", text: "待确认纠正", supersedes: old, confirmed: false, source });
+      const next = s.remember(pid, null, false, { kind: "pitfall", text: "待确认纠正", origin: "extract", supersedes: old, confirmed: false, source });
       const active = s.remember(pid, null, false, { kind: "note", text: "缓存限制是 42", confirmed: false, source });
       if (queued) s.queueReverify([old], new Date());
       const before = intake.lastVerify(s.workDb, old);
@@ -196,11 +196,11 @@ test("extract 草稿退场、最新竞争者、归档恢复及确认恢复", asy
   try {
     const pid = s.ensureProject("alpha");
     const old = s.remember(pid, null, false, { kind: "pitfall", text: "缓存守卫旧草稿", origin: "extract", confirmed: false, source, said_at: "2020-01-01" });
-    const next = s.remember(pid, null, false, { kind: "pitfall", text: "缓存守卫新草稿", supersedes: old, confirmed: false, source });
-    const latest = s.remember(pid, null, false, { kind: "pitfall", text: "缓存守卫最终草稿", supersedes: old, confirmed: false, source });
+    const next = s.remember(pid, null, false, { kind: "pitfall", text: "缓存守卫新草稿", origin: "extract", supersedes: old, confirmed: false, source });
+    const latest = s.remember(pid, null, false, { kind: "pitfall", text: "缓存守卫最终草稿", origin: "extract", supersedes: old, confirmed: false, source });
     const p = s.project().props.get(old)!;
     assert.equal(p.superseded_draft, latest);
-    assert.deepEqual(p.pending_corrections, [next, latest]);
+    assert.deepEqual(p.pending_corrections, [], "旧条目没经用户确认，不进待确认纠正");
     assert.equal(recallable(p, false, new Set()), false);
     assert.ok(searchable(p));
     assert.ok(s.search("旧草稿", { projects: "all", includeGlobal: true, limit: 8 }).some(h => h.id === old));
@@ -225,15 +225,15 @@ test("三段替代链按最终状态退场：非活跃草稿退出竞争，归�
     try {
       const pid = s.ensureProject("alpha");
       const old = s.remember(pid, null, false, { kind: "pitfall", text: "旧草稿", origin: "extract", confirmed: false, source, said_at: "2020-01-01" });
-      const fallback = withFallback ? s.remember(pid, null, false, { kind: "pitfall", text: "仍活跃的替代草稿", confirmed: false, supersedes: old, source }) : null;
-      const latest = s.remember(pid, null, false, { kind: "pitfall", text: "最新替代草稿", confirmed: false, supersedes: old, source });
+      const fallback = withFallback ? s.remember(pid, null, false, { kind: "pitfall", text: "仍活跃的替代草稿", origin: "extract", confirmed: false, supersedes: old, source }) : null;
+      const latest = s.remember(pid, null, false, { kind: "pitfall", text: "最新替代草稿", origin: "extract", confirmed: false, supersedes: old, source });
       assert.equal(s.project().props.get(old)!.superseded_draft, latest);
       const final = s.remember(pid, null, false, { kind: "pitfall", text: "用户确认的最终条目", confirmed: true, supersedes: latest, source });
       const p = s.project().props.get(old)!;
       assert.equal(s.project().props.get(latest)!.state, "superseded");
       assert.equal(p.state, "active");
       assert.equal(p.superseded_draft, fallback, "非 active 的草稿不能继续占退场标记");
-      assert.deepEqual(p.pending_corrections, fallback ? [fallback, latest] : [latest], "既有待确认纠正逻辑不变");
+      assert.deepEqual(p.pending_corrections, [], "旧条目没经用户确认，不进待确认纠正");
       assert.equal(reviewList(s.project().props.values(), s.usage(), new Date()).some(d => d.prop.id === old), !withFallback);
       assert.match(brief(s, alpha, undefined, false), /另有 1 条/);
       s.lifecycle("archive", final, null);

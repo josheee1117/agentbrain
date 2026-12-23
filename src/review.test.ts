@@ -471,6 +471,19 @@ test("§8.11 planAction：带 body 或 alternatives 的条目跳过改写，写�
 
 // ---------- round4 条目 4：带详情的条目也不自动合并 ----------
 
+test("合并方向：这一对最新判定是 supersedes 时，curate 的合并拒绝并说明", () => {
+  const s = new Store(":memory:", ":memory:");
+  const old = s.remember(null, "s", false, { kind: "rule", text: "旧做法", confirmed: false, source: src });
+  const neu = s.remember(null, "s", false, { kind: "rule", text: "新做法", confirmed: false, source: src });
+  const props = s.project().props;
+  const res = { id: neu, votes: [], decision: { route: "unanimous" as const, final: { verdict: "merge" as const, class: "A" as const, text: "合并", scenario: "当x时", guidance: false, reason: "", into: old } } };
+  const rel = { ids: [old, neu].sort() as [string, string], from: neu, to: old, outcome: "supersedes" as const, source: "relate" as const, event_id: "e1", session_id: null, seq: 1, ts: "2026-12-01T00:00:00Z" };
+  const plan = planAll([res], props, [rel]);
+  assert.deepEqual(plan.map((a) => a.op), ["skip"]);
+  assert.match((plan[0] as { why: string }).why, /替代/);
+  s.close();
+});
+
 test("round4 条目 4：候选带正文或否掉的方案时，自动 merge 和 rewrite 一样 skip 并写进报告理由", () => {
   const s = new Store(":memory:", ":memory:");
   const bodyOnly = s.remember(null, "s", false, { kind: "decision", text: "带正文的决定", confirmed: false, source: src, body: "详情" });

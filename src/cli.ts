@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { Store, tighten, type Embedder, type SearchHit } from "./store.ts";
 import { backup, backupDue, inspectDb, listBackups, purge, purgePlan, renderPurge, restore } from "./admin.ts";
 import { createInterface } from "node:readline/promises";
-import { checkAnchors, parseAnchor, type Alternative, type Host, type Projection, type PropKind, type Proposition, type Scene, type SourcePointer, type TagBody, type Theme, SCENES } from "./l2.ts";
+import { checkAnchors, parseAnchor, relateInput, type Alternative, type Host, type Projection, type PropKind, type Proposition, type Scene, type SourcePointer, type TagBody, type Theme, SCENES } from "./l2.ts";
 import { embed, loadEmbedConfig, readKey } from "./embed.ts";
 import { expandImport, expandSource, latestAnchor } from "./source.ts";
 import { firstLine, type Link, LINK_LABEL, linkIndex, stateMark as linkState } from "./links.ts";
@@ -140,7 +140,7 @@ function marks(p: Proposition): string {
     unresolvedMark(p),
     p.unreconciled ? "[关系未判定]" : "",
     p.stale ? "[与代码不符]" : "",
-    p.superseded_draft ? `[已被草稿 ${short(p.superseded_draft)} 替代]` : "",
+    p.superseded_draft ? `[有更新，以 ${short(p.superseded_draft)} 为准]` : "",
   ].join("");
 }
 
@@ -1012,11 +1012,13 @@ function propWarningLines(store: Store, p: Proposition): string[] {
   const proj = store.project();
   const all = proj.props;
   const supersededBy = p.superseded_by ? all.get(p.superseded_by) : undefined;
+  const updated = p.supersedes_by_relate && p.supersedes ? all.get(p.supersedes) : undefined;
   return [
     p.expired ? `到期未确认，已归档（撤销用 ab archive --reactivate ${short(p.id)}）` : "",
+    updated ? `更新了 [${short(updated.id)}]：${firstLine(updated.text, 60)}` : "",
     p.stale ? `与代码不符（HEAD ${p.stale.head.slice(0, 10)}）: ${p.stale.refs.map(codeRef).join("；")}（待用户核实：ab verify ${short(p.id)} 重核，ab confirm ${short(p.id)} 保留）` : "",
     p.state === "superseded" ? `已被替代${supersededBy ? `: [${short(supersededBy.id)}] ${supersededBy.text}` : ""}（要恢复旧条目用 ab archive --reactivate ${short(p.id)}）` : "",
-    p.superseded_draft ? `[已被草稿 ${short(p.superseded_draft)} 替代] 不再召回或计入待确认。归档新草稿用 ab archive ${short(p.superseded_draft)}，保留其中一条用 ab confirm <id>。` : "",
+    p.superseded_draft ? `有更新，以 [${short(p.superseded_draft)}] 为准（旧条目里还成立的内容自己补进新条目）` : "",
     p.merged_into ? `已判定为重复并归档（撤销用 ab archive --reactivate ${short(p.id)}）` : "",
     ...p.conflicts.map((id) => {
       const c = all.get(id)!;
@@ -1266,15 +1268,35 @@ async function cmdCorrect(argv: string[]): Promise<void> {
       for_workers: old.for_workers || undefined,
       confirmed: values.confirmed === true,
       supersedes: old.id,
+      trigger: old.trigger,
       scenes: old.scenes.length ? old.scenes : undefined,
       on_demand: old.on_demand || undefined,
       ...(anchors?.length ? { anchors, ...(anchorHead ? { anchor_head: anchorHead } : {}) } : {}),
       source,
     });
+    // 新条目沿用旧条目的主题：成员跟着条目走，不改关系不改状态（旧条目被替代后主题成员只剩新条目）
+    const inheritInput = relateInput({ kind: old.kind, text: values.text, why: values.why, trigger: old.trigger ?? undefined, body: detail.body ?? null, alternatives: detail.alternatives ?? [] });
+    const apps = old.themes.map((theme) => ({
+      kind: "member" as const,
+      project_id: old.project_id,
+      session_id: null,
+      target_id: id,
+      body: {
+        theme,
+        op: "join" as const,
+        project_id: old.project_id,
+        reason: `ab correct 继承旧条目主题 ${short(old.id)}`,
+        model: "user",
+        prompt_version: "user",
+        input: inheritInput,
+        peer: true as const,
+      },
+    }));
+    if (apps.length) store.commit(apps, () => {});
     let out = `已纠正 [${short(id)}] 替代 [${short(old.id)}]: ${values.text}`;
     if (missingWorker) out += "\n未找到子代理会话记录";
     else if (source.transcript === null) out += "\n未找到会话记录，这条记忆没有可展开的来源。";
-    if (!values.confirmed) out += `\n未确认：不进 brief，也不替代旧条目，用户认可后 ab confirm ${short(id)}`;
+    if (!values.confirmed) out += `\n未确认：不进 brief，用户认可后 ab confirm ${short(id)}`;
     const reason = await updateVectors(store);
     if (reason) out += `\n向量未更新：${reason}`;
     console.log(out);
@@ -2849,8 +2871,9 @@ const USAGE = `用法:
               [--why <理由>] [--confirmed] [--body-file <文件>] [--alternative "<方案>::<原因>"]…
               [--from-worker <claude|codex|pi|opencode|agy>:<session_id>]
               [--anchor <相对路径|项目:相对路径>… | --anchor none]
-                                    追加一条替代旧记忆的纠正；未确认前不盖掉旧条目
-                                    不继承旧条目的正文和否掉的方案，要沿用就显式重给；不传 --anchor 默认继承，--anchor none 清空
+                                    追加一条替代旧记忆的纠正：旧条目不是用户确认的、不是红线就直接变已被替代（不等新条目被确认），
+                                    用户确认过的照旧等用户确认；写全：旧条目里还成立的也写进去
+                                    继承旧条目的项目、适用情形、场景和主题；不继承正文和否掉的方案，要沿用就显式重给；不传 --anchor 默认继承，--anchor none 清空
   ab recall [--hook] [文本…]            按文本检索相关记忆，或用 --hook 在会话首轮注入偏好
                                     --hook 从 stdin 读 JSON；第 2 轮起仅在条件命中时注入记忆线索
   ab search <关键词…> [--kind <种类>] [--project <项目名> | --all] [--archived]
@@ -3010,7 +3033,7 @@ async function cmdCurate(argv: string[]): Promise<void> {
     }
     // 审稿要几分钟：期间用户可能确认/归档了某条。按此刻的库重新规划，planAction 会跳过已归档或已确认的
     const fresh = store.project().props;
-    const actions = planAll(results, fresh);
+    const actions = planAll(results, fresh, store.project().relations);
     const report: RunReport = {
       run,
       at: new Date().toISOString(),

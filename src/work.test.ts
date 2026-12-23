@@ -873,9 +873,11 @@ test("待确认的纠正不走印证转正；即便被非用户途径转正也�
   });
   const r = await runWork(e.deps(chat), { sweep: false, dryRun: false });
   assert.deepEqual([r.relate.duplicate, r.relate.corroborated], [1, 0], "两个会话两句不同原话，但目标是待确认纠正，不转正");
-  e.store.lifecycle("confirm", corr, null, { by: "corroboration", sessions: ["a", "b"] });
   let P = e.store.project().props;
-  assert.deepEqual([P.get(old)!.state, P.get(old)!.pending_corrections], ["active", [corr]]);
+  assert.equal(P.get(old)!.superseded_draft, corr, "未确认的替代稿在旧条目上挂有更新标记");
+  e.store.lifecycle("confirm", corr, null, { by: "corroboration", sessions: ["a", "b"] });
+  P = e.store.project().props;
+  assert.deepEqual([P.get(old)!.state, P.get(old)!.pending_corrections], ["active", []], "非用户途径转正不替代旧条目，也不是用户确认的不进待确认纠正");
   e.store.lifecycle("confirm", corr, null, {});
   P = e.store.project().props;
   assert.equal(P.get(old)!.state, "superseded", "用户确认后纠正才生效");

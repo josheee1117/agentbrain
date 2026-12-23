@@ -352,7 +352,7 @@ async function relateImports(deps: ImportDeps, ids: string[], report: ImportRepo
       if (!p || p.state !== "active") return;
       const live = vs.filter((v) => !v.target || props.get(v.target.id)?.state === "active").map((v) => ({ ...v, target: v.target ? props.get(v.target.id)! : null }));
       if (!live.length) return;
-      const { appends, applied } = applyVerdicts(p, live, deps.chat!.model, { mode: "user-confirmed-wins" }, [], shownIds(b));
+      const { appends, applied } = applyVerdicts(p, live, deps.chat!.model, { mode: "user-confirmed-wins" }, [], shownIds(b), deps.store.project().relations);
       applied.forEach((a, i) => {
         const t = live[i].target;
         if (a.merge === "new-into-target") report.relate.mergedIntoExisting++;

@@ -261,7 +261,10 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
         assert.notEqual((await run("tag", decId)).status, 0);
         assert.notEqual((await run("tag", gId, "--anchor", "裸路径.ts")).status, 0);
 
-        // 5. 跨仓 verify --changed --run：repo2 改动 共享.ts，跨仓条目（decId + gId）命中 anchor 并消费，决定不自动转正
+        // 5. 跨仓 verify --changed --run：repo2 改动 共享.ts，跨仓有效条目 gId 命中 anchor 并消费，决定不自动转正；
+        // 被 correct 直接替代的 decId / corId1 不再进扫描
+        assert.equal(prop(decId).state, "superseded");
+        assert.equal(prop(corId1).state, "superseded");
         writeFileSync(join(repo2, "共享.ts"), "export const SHARED = 42;\n");
         git2("add", "."); git2("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "repo2 update");
         const r2New = git2("rev-parse", "HEAD").trim();
@@ -269,15 +272,13 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
         const dryScan = JSON.parse(await ok("verify", "--changed", "repo2", "--dry-run", "--json"));
         assert.equal(dryScan.head, r2New);
         assert.deepEqual(dryScan.items.map((i: { id: string; priority: string }) => [i.id, i.priority]), [
-          [prop(decId).id, "anchor"],
           [prop(gId).id, "anchor"],
-          [prop(corId1).id, "anchor"],
         ]);
         const runScan = JSON.parse(await ok("verify", "--changed", "repo2", "--run", "--json"));
-        assert.equal(runScan.enqueued, 3);
-        assert.equal(runScan.run.verified, 3);
+        assert.equal(runScan.enqueued, 1);
+        assert.equal(runScan.run.verified, 1);
         assert.equal(intake.queuedReverify(store.workDb).size, 0);
-        for (const id of [decId, gId, corId1]) {
+        for (const id of [gId]) {
           assert.equal(prop(id).confirmed, false);
           assert.equal(prop(id).confirmed_by, null);
           assert.equal(prop(id).code_evidence?.head, r2New);
@@ -444,21 +445,22 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
         assert.equal(intake.lastVerify(store.workDb, prop(id).id), undefined);
       });
     }
-    await t.test("ab verify 拒绝被未确认纠正替代的旧草稿", async () => {
+    await t.test("ab correct 直接替代没确认过的旧条目；ab verify 拒绝已被替代的旧条目", async () => {
       const pid = store.ensureProject("testrepo");
       const old = store.remember(pid, null, false, { kind: "pitfall", text: "不可复活的旧草稿", origin: "extract", confirmed: false, source: { host: null, session_id: null, transcript: null, anchor: null, summary: "回归" } });
       const newer = /已纠正 \[([0-9a-f]{8})\]/.exec(await ok("correct", old.slice(0, 8), "--text", "未确认的替代草稿", "--summary", "回归"))?.[1];
       assert.ok(newer);
       assert.equal(prop(newer).project_id, pid);
       assert.equal(prop(newer).confirmed, false);
-      assert.equal(prop(old).superseded_draft, prop(newer).id);
+      assert.equal(prop(old).state, "superseded");
+      assert.equal(prop(old).superseded_by, prop(newer).id);
       const before = requests.length;
       const r = await run("verify", old.slice(0, 8));
       assert.notEqual(r.status, 0);
-      assert.ok(r.err.includes(`已被草稿 ${newer} 替代的旧草稿不走代码核验；先归档替代草稿或核验新草稿`));
+      assert.match(r.err, /只能核验仍有效的记忆.*superseded/);
       assert.equal(requests.length, before);
       assert.equal(prop(old).confirmed, false);
-      assert.equal(prop(old).superseded_draft, prop(newer).id);
+      assert.equal(prop(old).state, "superseded");
       assert.equal(intake.lastVerify(store.workDb, old), undefined);
       assert.doesNotMatch(await ok("brief"), /不可复活的旧草稿/);
     });
@@ -477,7 +479,7 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
         assert.match(out, /不自动转正/);
         assert.equal(prop(id).code_evidence?.head ?? null, mode === "demoted" ? null : target);
         assert.equal(intake.lastVerify(store.workDb, prop(id).id)?.outcome, "verified");
-        if (mode === "supersedes") assert.equal(prop(old).superseded_draft, prop(id).id);
+        if (mode === "supersedes") assert.equal(prop(old).state, "superseded", "ab correct 直接替代没确认过的旧条目");
       });
     }
     const errorsId = await remember("decision", "核验失败场景");
@@ -596,23 +598,19 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
     assert.match((await run("verify", id)).err, /模型.*不可用|模型.*配置/);
     const old = store.remember(prop(id).project_id, null, false, { kind: "pitfall", text: "自动旧草稿", origin: "extract", confirmed: false, source: { host: null, session_id: null, transcript: null, anchor: null, summary: "回归" } });
     const newer = /已纠正 \[([0-9a-f]{8})\]/.exec(await ok("correct", old.slice(0, 8), "--text", "新草稿", "--summary", "回归"))?.[1]; assert.ok(newer);
-    assert.equal(prop(old).superseded_draft, prop(newer).id);
-    assert.match(await ok("search", "自动旧草稿"), /已被草稿/);
-    assert.match(await ok("get", old.slice(0, 8)), /已被草稿.*替代/);
-    assert.match(await ok("get", old.slice(0, 8)), /ab archive.*ab confirm/);
+    assert.equal(prop(old).state, "superseded");
+    assert.match(await ok("search", "自动旧草稿", "--archived"), /已被替代/);
+    assert.match(await ok("get", old.slice(0, 8)), /已被替代.*新草稿/);
+    assert.match(await ok("get", old.slice(0, 8)), /ab archive --reactivate/);
     const pendingBefore = await ok("brief"); assert.doesNotMatch(pendingBefore, /自动旧草稿/);
     await ok("recall", "自动旧草稿"); await ok("status");
     await ok("archive", newer);
-    assert.equal(prop(old).superseded_draft, null);
-    assert.doesNotMatch(await ok("get", old.slice(0, 8)), /已被草稿/);
+    assert.equal(prop(old).state, "active");
+    assert.doesNotMatch(await ok("get", old.slice(0, 8)), /已被替代/);
     await ok("archive", newer, "--reactivate");
-    assert.equal(prop(old).superseded_draft, prop(newer).id);
-    await ok("correct", newer, "--text", "用户确认的最终草稿", "--summary", "三段替代链", "--confirmed");
-    assert.equal(prop(newer).state, "superseded");
-    assert.equal(prop(old).superseded_draft, null, "非 active 替代草稿不能继续隐藏旧条目");
-    assert.deepEqual(prop(old).pending_corrections, [prop(newer).id]);
-    assert.doesNotMatch(await ok("get", old.slice(0, 8)), /已被草稿/);
-    assert.match(await ok("search", "自动旧草稿"), /自动旧草稿/);
+    assert.equal(prop(old).state, "superseded");
+    assert.match(await ok("search", "新草稿"), /新草稿/);
+    assert.doesNotMatch(await ok("search", "自动旧草稿"), /自动旧草稿/);
     assert.equal(git("rev-parse", "HEAD").trim(), current); assert.equal(git("status", "--porcelain=v1"), dirty);
     assert.equal(readFileSync(join(repo, "中文.ts"), "utf8"), "const CACHE_LIMIT = 999;\n");
     }

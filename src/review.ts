@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Chat, ChatConfig } from "./llm.ts";
 import { parseJsonLoose } from "./llm.ts";
-import type { PropKind, Proposition } from "./l2.ts";
+import type { PropKind, Proposition, Relation } from "./l2.ts";
 import { GOOD_MEMORY_STANDARD } from "./standard.ts";
 import { CLI_HOSTS, type CliHost } from "./clireviewer.ts";
 import { sanitize } from "./sanitize.ts";
@@ -501,8 +501,11 @@ export type Action =
   | { op: "discard"; id: string; reason: string }
   | { op: "skip"; id: string; why: string };
 
-/** 把结论变成动作。只对未确认的有效条目生效；用户确认过的条目一律 skip（只进复核清单）。 */
-export function planAction(p: Proposition, res: CurateResult, liveProps: Map<string, Proposition>): Action {
+/**
+ * 把结论变成动作。只对未确认的有效条目生效；用户确认过的条目一律 skip（只进复核清单）。
+ * relations：这一对最新判定是 supersedes 时，合并会把新的并进它替代的旧条目，拒绝（设计 2026-12-23 第 6 条）。
+ */
+export function planAction(p: Proposition, res: CurateResult, liveProps: Map<string, Proposition>, relations: readonly Relation[] = []): Action {
   if (p.confirmed_by === "user") return { op: "skip", id: p.id, why: "用户确认过的条目不动，进复核清单" };
   if (p.state !== "active" || p.confirmed) return { op: "skip", id: p.id, why: p.confirmed ? `已确认（${p.confirmed_by}）` : `不是有效条目（${p.state}）` };
   const d = res.decision;
@@ -518,6 +521,9 @@ export function planAction(p: Proposition, res: CurateResult, liveProps: Map<str
   if (f.verdict === "rewrite") return { op: "rewrite", id: p.id, text: f.text!, scenario: f.scenario!, guidance: f.guidance };
   const target = liveProps.get(f.into!);
   if (!target || target.state !== "active") return { op: "skip", id: p.id, why: "并入目标不存在或不在正式库" };
+  const sup = relations.find((r) => r.ids.includes(p.id) && r.ids.includes(target.id));
+  if (sup?.outcome === "supersedes" || p.supersedes === target.id || target.supersedes === p.id)
+    return { op: "skip", id: p.id, why: "这一对最新判定是替代，不把新的并进它替代的旧条目；新的替代旧的，要删旧条用 ab archive 处理" };
   // 不改目标正文：候选并入目标（归档、可恢复）；合并后的原则文字进报告，目标是用户确认的则进复核清单
   return { op: "merge", id: p.id, into: target.id, text: f.text!, review: target.confirmed_by === "user" };
 }

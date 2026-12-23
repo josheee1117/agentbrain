@@ -156,7 +156,7 @@ test("重要 2：C(用户确认) ← T(代码确认，判为 C 的重复) ← X(
   e.store.close();
 });
 
-test("重要 2：用户确认的 U 判为替代 T，T 是有争议的代码确认：撤回后 U 替代 T，不留待确认纠正", () => {
+test("重要 2：用户确认的 U 判为替代 T，T 是有争议的代码确认：撤回后模型判的替代不停用 T、也不是用户确认的不进待确认纠正", () => {
   const e = env();
   const c = e.put("C", true);
   const t = e.put("T");
@@ -165,7 +165,7 @@ test("重要 2：用户确认的 U 判为替代 T，T 是有争议的代码确�
   e.relate(t, c, "duplicate");
   e.relate(u, t, "supersedes");
   const P = e.store.project();
-  assert.deepEqual([P.props.get(t)!.confirmed, P.props.get(t)!.state, P.props.get(t)!.pending_corrections], [false, "superseded", []]);
+  assert.deepEqual([P.props.get(t)!.confirmed, P.props.get(t)!.state, P.props.get(t)!.pending_corrections], [false, "active", []]);
   e.store.close();
 });
 

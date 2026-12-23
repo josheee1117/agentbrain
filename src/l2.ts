@@ -874,6 +874,21 @@ function isDirty(t: Theme, props: ReadonlyMap<string, Proposition>, duplicates: 
   return groups.length !== k.groups.length || groups.some((g, i) => g !== k.groups[i]);
 }
 
+/** 用户确认过的纠正（ab correct --confirmed、导入）：旧条目照旧等用户，不用看确认来源。 */
+function userConfirmedCorrection(p: Proposition): boolean {
+  return p.confirmed && p.confirmed_by === "user";
+}
+
+/** ab correct 写下的更正直接替代旧条目的条件（设计 2026-12-23 第 3 条）：旧条目不是用户确认的、也不是红线。 */
+function directlySuperseded(p: Proposition, target: Proposition): boolean {
+  return p.origin === "manual" && !p.supersedes_by_relate && target.confirmed_by !== "user" && !target.redline;
+}
+
+/** 旧条目要不要为一条替代建议问用户：只有用户本人确认过的才问（代码核验、印证、采纳都不算）。 */
+function anAskableTarget(target: Proposition): boolean {
+  return target.confirmed && target.confirmed_by === "user";
+}
+
 /** 一对关系有了确定的裁决：原先在 `other` 一端挂着这一对的 unsure 解开；那是它最后一条未解关系，就解除它的"关系未判定"。 */
 function releaseOtherEnd(openUnsure: Map<string, Set<string>>, props: ReadonlyMap<string, Proposition>, other: string, decidedFrom: string): void {
   const open = openUnsure.get(other);
@@ -1161,46 +1176,57 @@ export function fold(rows: EventRow[]): Projection {
     .sort((a, b) => (a.ids[0] === b.ids[0] ? (a.ids[1] < b.ids[1] ? -1 : 1) : a.ids[0] < b.ids[0] ? -1 : 1));
   // 有争议的代码确认在 supersedes 推导之前撤回：下面的待确认纠正、草稿退场都读撤回后的 confirmed。
   // 代码核验刚转正的条目作主语时按未确认算，有争议就撤回转正（核验事实 code_evidence 照常留着）。
-  // 已被用户显式纠正替代的目标马上就会失效，不能再拿它们当"已确认的重复目标"去撤回别人的代码确认。
-  const correctedByUser = new Set<string>();
+  // 这次折叠里马上会被显式纠正替代的目标不能再当"已确认的重复目标"去撤回别人的代码确认。
+  const retiring = new Set<string>();
   for (const p of props.values()) {
-    if (p.state === "active" && p.supersedes && !p.supersedes_by_relate && p.confirmed && p.confirmed_by === "user") correctedByUser.add(p.supersedes);
+    if (p.state !== "active" || !p.supersedes || p.supersedes_by_relate) continue;
+    const t = props.get(p.supersedes);
+    if (t && (userConfirmedCorrection(p) || directlySuperseded(p, t))) retiring.add(t.id);
   }
-  for (const id of modelDuplicateIds(props, relations, new Set(codeConfirmed.keys()), correctedByUser)) {
+  for (const id of modelDuplicateIds(props, relations, new Set(codeConfirmed.keys()), retiring)) {
     const p = props.get(id)!;
     if (p.confirmed_by !== "code" || !codeConfirmed.has(id)) continue;
     p.confirmed = false;
     p.confirmed_by = null;
     p.confirmed_event = null;
   }
-  // 同一题建议替代多个目标：p.supersedes 只能存一个，其余的从 pairs 逐对推导，每个目标都进待确认纠正（只是建议，不改目标状态）
+  // 同一题建议替代多个目标：p.supersedes 只能存一个，其余的从 pairs 逐对推导。
+  // 模型判出来的替代只是建议、不改旧条目状态：只有用户本人确认过的目标挂待确认纠正，没确认过的不打扰用户。
   for (const rel of pairs.values()) {
     if (rel.outcome !== "supersedes" || rel.source !== "relate") continue;
     const from = props.get(rel.from);
     const to = props.get(rel.to);
-    if (!from || !to || from.state !== "active" || from.supersedes === rel.to || to.pending_corrections.includes(from.id)) continue;
+    if (!from || !to || from.state !== "active" || from.supersedes === rel.to || !anAskableTarget(to) || to.pending_corrections.includes(from.id)) continue;
     to.pending_corrections.push(from.id);
   }
-  // 未确认的纠正不改旧条目：agent 的推断不能盖掉已确认的结论。
-  // 纠正只有用户确认才生效（§8.4"待确认的纠正不走自动转正"）；被印证或代码核验转正的纠正仍只是待确认。
+  // 替代生效的口径（设计 2026-12-23 第 3 条）：
+  // - ab correct 写下的更正（origin manual、不是模型第 2 层判的）：旧条目不是用户确认的、不是红线，就直接变 superseded，不等新条目被确认；
+  // - 用户本人确认过的旧条目照旧等用户确认（§8.4"待确认的纠正不走自动转正"）；
+  // - 模型建议的替代（supersedes_by_relate）永远不改旧条目状态，只给用户本人确认过的目标挂待确认纠正；
+  // - 旧条目不是用户本人确认的，就不进待确认纠正（ab inbox 和 ab status 不再打扰用户）。
   for (const p of props.values()) {
     if (!p.supersedes || p.state !== "active") continue;
     const target = props.get(p.supersedes);
-    // 模型建议的替代永远不改已确认的目标，即使本条是用户确认的；只进待确认纠正
-    if (p.supersedes_by_relate && target?.confirmed) {
-      target.pending_corrections.push(p.id);
+    if (p.supersedes_by_relate) {
+      if (target && anAskableTarget(target)) target.pending_corrections.push(p.id);
       continue;
     }
-    if (!p.confirmed || p.confirmed_by !== "user") {
-      target?.pending_corrections.push(p.id);
+    if (userConfirmedCorrection(p)) {
+      if (!target) {
+        if (!purgedIds.has(p.supersedes)) orphans++;
+        continue;
+      }
+      target.state = "superseded";
+      target.superseded_by = p.id;
       continue;
     }
-    if (!target) {
-      if (!purgedIds.has(p.supersedes)) orphans++;
+    if (!target) continue;
+    if (directlySuperseded(p, target)) {
+      target.state = "superseded";
+      target.superseded_by = p.id;
       continue;
     }
-    target.state = "superseded";
-    target.superseded_by = p.id;
+    if (anAskableTarget(target)) target.pending_corrections.push(p.id);
   }
   // 争议标记用最终的状态和确认再算一遍，和 visibility.modelDuplicatesOfConfirmed 同口径
   for (const id of modelDuplicateIds(props, relations)) props.get(id)!.disputed_by_duplicate = true;

@@ -107,9 +107,9 @@ test("用户标了共存再确认纠正条，旧条留着；创建时写下的�
   mkdirSync(abHome, { recursive: true });
   const s = new Store(join(abHome, "store.db"), join(abHome, "index.db"));
   const pid = s.ensureProject("alpha");
-  const plan = s.remember(pid, "s", false, { kind: "decision", text: "规则文件按分层加单一来源重构", confirmed: false, source: src });
+  const plan = s.remember(pid, "s", false, { kind: "decision", text: "规则文件按分层加单一来源重构", confirmed: true, source: src });
   const mech = s.remember(pid, "s", false, { kind: "decision", text: "共用规则由托管块写进各客户端文件", confirmed: false, supersedes: plan, source: src });
-  const hourly = s.remember(pid, "s", false, { kind: "decision", text: "补漏任务每小时扫描", confirmed: false, source: src });
+  const hourly = s.remember(pid, "s", false, { kind: "decision", text: "补漏任务每小时扫描", confirmed: true, source: src });
   const fourHourly = s.remember(pid, "s", false, { kind: "decision", text: "补漏任务每 4 小时扫描", confirmed: false, supersedes: hourly, source: src });
   s.close();
 
