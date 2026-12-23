@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Store, SCHEMA_VERSION } from "./store.ts";
 import { relateInput } from "./l2.ts";
+import * as intake from "./intake.ts";
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), "ab-cli-")));
 const home = join(dir, "store");
@@ -500,6 +501,49 @@ test("ab correct：直接替代没确认过的旧条目、继承项目/适用情
   assert.match(ok(["get", draftOld.slice(0, 8)]), new RegExp(`有更新，以 \\[${draftNew.slice(0, 8)}\\] 为准`));
   assert.match(ok(["search", "被模型判成有更新的旧草稿"]), new RegExp(`\\[有更新，以 ${draftNew.slice(0, 8)} 为准\\]`));
   assert.match(ok(["get", draftNew.slice(0, 8)]), /更新了 \[[0-9a-f]{8}\]：被模型判成有更新的旧草稿/);
+});
+
+test("ab get 用前先核对代码：引用还在/已变/没核对过/代码之外/全局/规则/没有本地仓库，入队只在该入时入", () => {
+  const own = join(dir, "get-precheck-home");
+  mkdirSync(alpha, { recursive: true });
+  writeFileSync(join(alpha, "ok.ts"), "const OK = 1;\n");
+  writeFileSync(join(alpha, "b.ts"), "const B = 1;\n");
+  const s = new Store(join(own, "store.db"), join(own, "index.db"));
+  const pid = s.ensureProject("alpha");
+  const noRepoPid = s.ensureProject("norepo");
+  const src0 = { host: null, session_id: null, transcript: null, anchor: null, summary: "fixture" };
+  const pOk = s.remember(pid, null, false, { kind: "pitfall", text: "引用还在的坑", origin: "extract", confirmed: false, source: src0 });
+  s.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: pOk, body: { outcome: "verified", head: "h1", refs: [{ path: "ok.ts", line_start: 1, line_end: 1, quote: "OK = 1" }], model: "fixture" } }], () => {});
+  const pChanged = s.remember(pid, null, false, { kind: "pitfall", text: "引用已变的坑", origin: "extract", confirmed: false, source: src0 });
+  s.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: pChanged, body: { outcome: "verified", head: "h1", refs: [{ path: "b.ts", line_start: 1, line_end: 1, quote: "B = 1" }], model: "fixture" } }], () => {});
+  const pNever = s.remember(pid, null, false, { kind: "pitfall", text: "从没核对过的坑", origin: "extract", confirmed: false, source: src0 });
+  const pOutside = s.remember(pid, null, false, { kind: "pitfall", text: "代码之外的坑", origin: "extract", confirmed: false, source: src0 });
+  intake.recordVerify(s.workDb, pOutside, "h1", "not_verifiable", new Date());
+  const pGlobal = s.remember(null, null, false, { kind: "pitfall", text: "全局的坑", origin: "extract", confirmed: false, source: src0 });
+  const pRule = s.remember(pid, null, false, { kind: "rule", text: "项目规则", confirmed: true, source: src0 });
+  const pNoRepo = s.remember(noRepoPid, null, false, { kind: "pitfall", text: "没有本地仓库的坑", origin: "extract", confirmed: false, source: src0 });
+  s.close();
+  writeFileSync(join(alpha, "b.ts"), "const B = 2;\n");
+
+  const out = (id: string) => { const r = ab(["get", id.slice(0, 8)], alpha, own); assert.equal(r.code, 0, r.err); return r.out; };
+  const okOut = out(pOk);
+  assert.match(okOut, /用前先核对代码：ok\.ts:1（还在）；对不上就改：ab correct [0-9a-f]{8} --text <新内容> --summary <…>（写全：旧条目里还成立的也写进去）\n$/);
+  const changedOut = out(pChanged);
+  assert.match(changedOut, /用前先核对代码：b\.ts:1（已变）；对不上就改：ab correct/);
+  const neverOut = out(pNever);
+  assert.match(neverOut, /还没和代码核对过，用前先读代码；对不上就改：ab correct [0-9a-f]{8} --text <新内容> --summary <…>（写全：旧条目里还成立的也写进去）\n$/);
+  assert.doesNotMatch(out(pOutside), /用前先核对代码|还没和代码核对过/);
+  assert.doesNotMatch(out(pGlobal), /用前先核对代码|还没和代码核对过/);
+  assert.doesNotMatch(out(pRule), /用前先核对代码|还没和代码核对过/);
+  assert.match(out(pNoRepo), /还没和代码核对过，用前先读代码/);
+
+  const readQueue = () => {
+    const st = new Store(join(own, "store.db"), join(own, "index.db"));
+    try { return [...intake.queuedReverify(st.workDb)].sort(); } finally { st.close(); }
+  };
+  assert.deepEqual(readQueue(), [pChanged, pNever].sort(), "只有引用已变和从没核对过的入队");
+  out(pNever); out(pChanged); out(pOk);
+  assert.deepEqual(readQueue(), [pChanged, pNever].sort(), "重复打开不重复入队");
 });
 
 test("--from-worker 格式错误报错；找不到的子会话仍记下且来源指向 pi", () => {
@@ -2316,9 +2360,12 @@ test("ab get 条目默认精简到原句/适用情形/详情/可信状态和六�
   assert.doesNotMatch(g.out, /^否掉的方案:/m);
   assert.doesNotMatch(g.out, /旧方案/);
   assert.doesNotMatch(g.out, /^原话:/m, "原话放进 --expand");
-  const last = g.out.trimEnd().split("\n").at(-1)!;
-  assert.match(last, /--expand/, "末尾一行写明 --expand 能看到什么");
-  for (const piece of ["来由", "否掉的方案", "原话", "关联", "近邻", "当时对话"]) assert.ok(last.includes(piece), `末尾要写 ${piece}：${last}`);
+  const linesOut = g.out.trimEnd().split("\n");
+  const more = linesOut.find((l) => l.startsWith("更多用 ab get"))!;
+  assert.ok(more, "有一行写明 --expand 能看到什么");
+  assert.match(more, /--expand/);
+  for (const piece of ["来由", "否掉的方案", "原话", "关联", "近邻", "当时对话"]) assert.ok(more.includes(piece), `要写 ${piece}：${more}`);
+  assert.match(linesOut.at(-1)!, /^还没和代码核对过，用前先读代码；对不上就改：ab correct/, "末尾一行用前先核对代码");
   const exp = run(["get", id8(rich), "--expand"]);
   assert.equal(exp.code, 0, exp.err);
   for (const piece of ["为什么在这里", "旧方案", "不合适", "这是原话", "详情条目", "正文详情", "确认: 用户确认"]) assert.ok(exp.out.includes(piece), `--expand 不能少内容: ${piece}\n${exp.out}`);

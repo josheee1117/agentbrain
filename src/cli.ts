@@ -15,6 +15,7 @@ import { checkAnchors, parseAnchor, relateInput, type Alternative, type Host, ty
 import { embed, loadEmbedConfig, readKey } from "./embed.ts";
 import { expandImport, expandSource, latestAnchor } from "./source.ts";
 import { firstLine, type Link, LINK_LABEL, linkIndex, stateMark as linkState } from "./links.ts";
+import { CITE_CHECK_BUDGET_MS, citationStates } from "./citecheck.ts";
 import { ancestors, detectHost, locateTranscript, pickHost } from "./host.ts";
 import type { Detection } from "./host.ts";
 import { isRegistryHome, loadRegistry, registryDir, resolveProject, type RegistryEntry } from "./registry.ts";
@@ -1099,8 +1100,44 @@ function propDiscussionLines(p: Proposition, quotes: string[]): string[] {
   return ["", "--- Pensieve 原文件 ---", `原文件不可用：${r.reason}`];
 }
 
-/** 输出一个条目：默认给编号行、原句、适用情形、详情、可信状态和警示；其余放 --expand。 */
-function showProp(store: Store, p: Proposition, expand: boolean): void {
+/**
+ * ab get 的「用前先核对代码」行（设计 2026-12-23 第 1 条）：只对有项目的坑/事实/决定、有效（active）的条目，不调模型。
+ * 有代码依据就逐条标还在/已变（沿用 citationsStale 的时间预算，超时就只列位置）；没有就提示先读代码。
+ * 引用已变或从没核对过，排进现有 verify_queue（同一条不重复放；没有本地仓库的项目不入队）。
+ */
+function precheckLine(store: Store, p: Proposition, registry: RegistryEntry[]): string {
+  if (p.state !== "active" || p.project_id === null || p.kind === "rule") return "";
+  const last = intake.lastVerify(store.workDb, p.id);
+  if (last?.outcome === "not_verifiable" || last?.outcome.startsWith("not_verifiable:")) return "";
+  const name = store.listProjects().find((x) => x.id === p.project_id)?.name;
+  const root = name ? (registry.find((e) => e.name === name)?.path ?? null) : null;
+  let hasRepo = false;
+  if (root) { try { realpathSync(root); hasRepo = true; } catch { hasRepo = false; } }
+  const correct = `ab correct ${short(p.id)} --text <新内容> --summary <…>（写全：旧条目里还成立的也写进去）`;
+  const refs = p.code_evidence?.refs ?? [];
+  let shouldQueue = false;
+  let line: string;
+  if (refs.length) {
+    const states = hasRepo
+      ? citationStates(root!, refs, performance.now() + CITE_CHECK_BUDGET_MS)
+      : refs.map(() => "unchecked" as const);
+    shouldQueue = states.includes("changed");
+    const where = (r: (typeof refs)[number]) => "path" in r ? `${r.path}:${r.line_start}${r.line_end !== r.line_start ? `-${r.line_end}` : ""}` : `commit ${r.commit.slice(0, 10)}`;
+    const shown = refs.map((r, i) => states[i] === "present" ? `${where(r)}（还在）` : states[i] === "changed" ? `${where(r)}（已变）` : where(r)).join("、");
+    line = `用前先核对代码：${shown}；对不上就改：${correct}`;
+  } else {
+    line = `还没和代码核对过，用前先读代码；对不上就改：${correct}`;
+    // 从没核对过：没有核对记录，或上次只拿到证据不足/出错，没下结论
+    shouldQueue = !last || last.outcome.startsWith("inconclusive") || last.outcome.startsWith("error:");
+  }
+  if (hasRepo && shouldQueue) {
+    try { store.queueReverify([p.id], new Date()); } catch { /* 库忙或只读时跳过 */ }
+  }
+  return line;
+}
+
+/** 输出一个条目：默认给编号行、原句、适用情形、详情、可信状态和警示；末尾一行用前先核对代码；其余放 --expand。 */
+function showProp(store: Store, p: Proposition, expand: boolean, registry: RegistryEntry[] = []): void {
   const names = namesOf(store);
   const stateMark = p.state === "archived" ? "（已归档）" : p.state === "superseded" ? "（已被替代）" : "";
   const header = `[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${stateMark}${p.confirmed ? "" : p.origin === "extract" ? " 未确认（自动沉淀）" : p.origin === "auto" ? " 未确认（收口提炼）" : " 未确认（agent 自记）"}${unresolvedMark(p)}${p.unreconciled ? " 关系未判定" : ""}: ${p.text}`;
@@ -1113,8 +1150,10 @@ function showProp(store: Store, p: Proposition, expand: boolean): void {
     confirmedLine(p),
     ...propWarningLines(store, p),
   ].filter(Boolean);
+  const precheck = precheckLine(store, p, registry);
   if (!expand) {
     linesOut.push(`更多用 ab get ${short(p.id)} --expand 看：来由、否掉的方案、原话、关联、近邻、当时对话`);
+    if (precheck) linesOut.push(precheck);
     console.log(linesOut.join("\n"));
     return;
   }
@@ -1122,6 +1161,7 @@ function showProp(store: Store, p: Proposition, expand: boolean): void {
   linesOut.push(...propExpandDetailLines(store, p, names, propAltLines(p), quotes));
   linesOut.push(...propRelationLines(store, p, names));
   linesOut.push(...propDiscussionLines(p, quotes));
+  if (precheck) linesOut.push(precheck);
   console.log(linesOut.join("\n"));
 }
 
@@ -1139,14 +1179,14 @@ function resolveGetTarget(proj: Projection, prefix: string): GetTarget | string 
   return hits.length === 0 ? `找不到记忆: ${prefix}` : `前缀不唯一，匹配了 ${hits.length} 条: ${prefix}`;
 }
 
-function printGetTarget(store: Store, proj: Projection, target: GetTarget, expand: boolean, logged: { get: string[]; summary: string[] }): void {
+function printGetTarget(store: Store, proj: Projection, target: GetTarget, expand: boolean, logged: { get: string[]; summary: string[] }, registry: RegistryEntry[] = []): void {
   const add = (id: string): void => { if (!logged.get.includes(id)) logged.get.push(id); };
   if (target.kind === "theme") {
     const shown = showTheme(store, proj, target.theme, expand);
     for (const id of shown.originalIds) add(id);
     logged.summary.push(...shown.summaryIds);
   } else {
-    showProp(store, target.prop, expand);
+    showProp(store, target.prop, expand, registry);
     add(target.prop.id);
   }
 }
@@ -1178,6 +1218,7 @@ function cmdGet(argv: string[]): void {
   const seen = new Set<string>();
   try {
     const proj = store.project();
+    const registry = loadRegistry();
     for (const prefix of positionals) {
       const target = resolveGetTarget(proj, prefix);
       if (typeof target === "string") {
@@ -1191,7 +1232,7 @@ function cmdGet(argv: string[]): void {
       if (seen.has(id)) continue;
       seen.add(id);
       separate();
-      printGetTarget(store, proj, target, values.expand === true, logged);
+      printGetTarget(store, proj, target, values.expand === true, logged, registry);
     }
     logGetDeliveries(store, logged);
   } finally {
