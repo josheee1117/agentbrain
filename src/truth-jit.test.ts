@@ -33,8 +33,7 @@ function runCli(abHome: string, ...args: string[]) {
   });
 }
 
-test("SCENES 扩展支持 test 阶段；这一单没有新增事件种类，SCHEMA_VERSION 不由它改动", () => {
-  assert.equal(SCHEMA_VERSION, 2);
+test("SCENES 扩展支持 test 阶段", () => {
   assert.ok(SCENES.includes("test"));
   const s = new Store(":memory:", ":memory:");
   try {

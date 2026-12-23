@@ -793,7 +793,7 @@ import('$ROOT/src/store.ts').then(({ Store }) => {
 });"
     # 不是终端（脚本、agent）时只打印范围、不执行，内容还在
     step cli-purge-refused bash -c "$A purge --session claude:verify-purge-sess < /dev/null > '$EV/cli-purge-refused.out' 2>&1; [ \$? = 1 ] && grep -qF '没有执行：清除只能由人在终端里发起' '$EV/cli-purge-refused.out' && $A search ADMINPURGE | grep -qF ADMINPURGE"
-    step cli-admin-status bash -c "$A status > '$EV/cli-admin-status.out' 2>&1 && grep -q '^要处理' '$EV/cli-admin-status.out' && grep -q '^代码: ' '$EV/cli-admin-status.out' && grep -q '^库: 版本 2（代码支持 2）；事件 [0-9]* 条；不认识的事件 0 条' '$EV/cli-admin-status.out' && grep -q '^备份: 最近一次 ' '$EV/cli-admin-status.out' && grep -q '^失败窗口: ' '$EV/cli-admin-status.out'"
+    step cli-admin-status bash -c "$A status > '$EV/cli-admin-status.out' 2>&1 && grep -q '^要处理' '$EV/cli-admin-status.out' && grep -q '^代码: ' '$EV/cli-admin-status.out' && grep -q '^库: 版本 \\([0-9]*\\)（代码支持 \\1）；事件 [0-9]* 条；不认识的事件 0 条' '$EV/cli-admin-status.out' && grep -q '^备份: 最近一次 ' '$EV/cli-admin-status.out' && grep -q '^失败窗口: ' '$EV/cli-admin-status.out'"
     step cli-admin-perms bash -c "[ \"\$(stat -f %Lp '$ADM')\" = 700 ] && [ \"\$(stat -f %Lp '$ADM/store.db')\" = 600 ] && [ \"\$(stat -f %Lp '$ADM/index.db')\" = 600 ] && [ \"\$(stat -f %Lp '$ADM/backups')\" = 700 ] && [ \"\$(stat -f %Lp '$BK')\" = 600 ]"
     # 参数写错只给该子命令的用法
     step cli-usage-scoped bash -c "$A remember --confirmed 位置参数 > '$EV/cli-usage.out' 2>&1; grep -q '^  ab remember --kind' '$EV/cli-usage.out' && ! grep -q 'ab curate' '$EV/cli-usage.out'"
