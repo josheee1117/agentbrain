@@ -412,7 +412,7 @@ test("ab verify --changed 只入队：提示下一次巡检开始处理，不登
   const secs = (Date.now() - t0) / 1000;
   assert.equal(sweep.code, 0, sweep.err);
   console.log(`# sweep 耗时 ${secs.toFixed(1)}s`);
-  assert.match(sweep.out, /代码核验: 转正 0，与代码不符 [12]/, "巡检打出代码核验行（顺带核了另一条首次未确认条目）");
+  assert.match(sweep.out, /代码核验: 转正 0，还成立 0，与代码不符 [12]/, "巡检打出代码核验行（顺带核了另一条首次未确认条目）");
   const verify = c.peek((s) => (s.workDb.prepare("SELECT seq FROM events WHERE kind='verify' AND target_id=? ORDER BY seq DESC").get(a) as { seq: number }).seq);
   const derives = c.peek((s) => s.workDb.prepare("SELECT seq FROM events WHERE kind='derive' ORDER BY seq").all() as { seq: number }[]);
   assert.equal(derives.length, 2, "同一次巡检里主题重算出新版");

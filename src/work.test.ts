@@ -1246,6 +1246,19 @@ test("代码核验 not_verifiable 记在 work store，不写 L1；待确认的�
   assert.equal(e.store.workDb.prepare("SELECT count(*) AS n FROM events WHERE kind='verify'").get()!.n, 0);
 });
 
+test("代码核验 holds：清掉与代码不符、记下代码位置、不转正", async () => {
+  const e = env();
+  const id = unconfirmed(e, "向量门槛 VEC_MIN_SIM 是 0.45");
+  const r = await runWork(e.deps(verifierChat({ verdict: "holds", evidence: [{ path: "store.ts", line_start: 1, line_end: 1, quote: "VEC_MIN_SIM = 0.45" }] })), { sweep: true, dryRun: false });
+  assert.equal(r.verify.holds, 1);
+  const p = e.store.project().props.get(id)!;
+  assert.equal(p.stale, null);
+  assert.equal(p.confirmed, false);
+  assert.equal(p.confirmed_by, null);
+  assert.deepEqual(p.code_evidence?.refs, [{ path: "store.ts", line_start: 1, line_end: 1, quote: "VEC_MIN_SIM = 0.45" }]);
+  assert.equal(intake.lastVerify(e.store.workDb, id)?.outcome, "holds");
+});
+
 test("§12.6.12 无法核验只核一次；证据不足要等提交变了且过了退避才重核；没核过的排前面", async () => {
   assert.equal(skipVerify(undefined, "h1", new Date()), false);
   assert.equal(skipVerify({ head: "h1", outcome: "error:network", at: new Date().toISOString() }, "h2", new Date()), false, "出错照旧重试");

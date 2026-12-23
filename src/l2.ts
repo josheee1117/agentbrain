@@ -185,7 +185,7 @@ export interface EvidenceBody extends ModelProvenance {
 
 /** verify 事件：ab work 按仓库真实代码核验一条未确认记忆的结果。只有带可核对代码证据的结论才写 L1。 */
 export interface VerifyBody extends ModelProvenance {
-  outcome: "verified" | "contradicted";
+  outcome: "verified" | "holds" | "contradicted";
   head: string;
   refs: CodeRef[];
   model: string;
@@ -1101,10 +1101,11 @@ export function fold(rows: EventRow[]): Projection {
     }
     if (r.kind === "verify") {
       const b = JSON.parse(r.body) as VerifyBody;
-      if (b.outcome === "verified") {
+      if (b.outcome === "verified" || b.outcome === "holds") {
         target.stale = null;
         if (target.demoted) continue;
         target.code_evidence = { head: b.head, refs: b.refs };
+        if (b.outcome === "holds") continue; // 核心还成立但细节变了/代码已照它修好：只清标记记位置，不转正
         if ((target.kind !== "pitfall" && target.kind !== "note") || target.state !== "active" || target.supersedes || target.unreconciled) continue;
         if (!target.confirmed) {
           target.confirmed_by = "code";

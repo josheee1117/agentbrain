@@ -532,6 +532,40 @@ for (const suite of ["ab-1", "ab-2", "ab-3", "ab-4"]) test(`${suite} 真实 CLI�
         }
       } finally { verdict = "verified"; }
     });
+    await t.test("ab verify --stale [--limit N]：显式重核带与代码不符标记的条目", async () => {
+      const one = await remember("pitfall", "带标记的坑一", false);
+      const two = await remember("pitfall", "带标记的坑二", false);
+      stale(one); stale(two);
+      for (const bad of [
+        ["verify", "--stale", "--changed", "testrepo"],
+        ["verify", "--stale", one, "--json"],
+        ["verify", "--stale", "--limit", "0"],
+        ["verify", "--stale", "--limit", "abc"],
+      ]) {
+        const r = await run(...bad);
+        assert.notEqual(r.status, 0, bad.join(" "));
+      }
+      verdict = "holds"; quote = "CACHE_LIMIT = 999"; evidencePath = "中文.ts";
+      try {
+        const before = requests.length;
+        const out = await ok("verify", "--stale", "--limit", "1");
+        assert.match(out, /核验 \[[0-9a-f]{8}\] holds/);
+        assert.ok(requests.length > before, "当场调用模型重核");
+        const done = prop(one).stale === null ? one : two;
+        const left = done === one ? two : one;
+        assert.equal(prop(done).stale, null);
+        assert.equal(prop(done).confirmed, false);
+        assert.equal(prop(done).code_evidence?.head, current);
+        assert.equal(intake.lastVerify(store.workDb, prop(done).id)?.outcome, "holds");
+        assert.ok(prop(left).stale, "limit 之外的还带着标记");
+        const out2 = await ok("verify", "--stale");
+        assert.match(out2, /核验 \[[0-9a-f]{8}\] holds/);
+        assert.equal(prop(left).stale, null);
+        assert.match(await ok("verify", "--stale"), /没有带与代码不符标记的条目/);
+      } finally {
+        verdict = "verified"; quote = "CACHE_LIMIT = 42"; evidencePath = "中文.ts";
+      }
+    });
     const matrix: { id: string; trust: string | null }[] = [];
     for (const trust of ["user", "corroboration", "code", null]) {
       const id = await remember("rule", `缓存守卫规则${trust ?? "未确认"}`, trust === "user", true);

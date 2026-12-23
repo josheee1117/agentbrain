@@ -29,7 +29,7 @@ after(() => {
 });
 const source: RememberBody["source"] = { host: null, session_id: null, transcript: null, anchor: null, summary: "回归" };
 const head = "abcdef0123456789abcdef0123456789abcdef01";
-const verify = (s: Store, id: string, outcome: "verified" | "contradicted") => s.commit([{ kind: "verify", project_id: s.project().props.get(id)!.project_id, session_id: null, target_id: id, body: { outcome, head, refs: [], model: "fixture" } }], () => {});
+const verify = (s: Store, id: string, outcome: "verified" | "holds" | "contradicted") => s.commit([{ kind: "verify", project_id: s.project().props.get(id)!.project_id, session_id: null, target_id: id, body: { outcome, head, refs: [], model: "fixture" } }], () => {});
 
 for (const trust of ["user", "corroboration", "code", null] satisfies (ConfirmedBy | null)[]) {
   test(`stale ${trust ?? "未确认"}：brief、scene、recall、guidance、status 与注入日志`, async () => {
@@ -117,6 +117,22 @@ test("决定核出 verified 只存代码证据并清 stale；坑与事实仍自�
       assert.equal(p.confirmed, kind !== "decision");
       assert.equal(p.confirmed_by, kind === "decision" ? null : "code");
     }
+  } finally { s.close(); }
+});
+
+test("holds：清掉与代码不符、记下代码位置、不转正", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    const pid = s.ensureProject("alpha");
+    const id = s.remember(pid, null, false, { kind: "pitfall", text: "代码已经照这条修好", origin: "extract", confirmed: false, source });
+    verify(s, id, "contradicted");
+    assert.ok(s.project().props.get(id)!.stale);
+    s.commit([{ kind: "verify", project_id: pid, session_id: null, target_id: id, body: { outcome: "holds", head, refs: [], model: "fixture" } }], () => {});
+    const p = s.project().props.get(id)!;
+    assert.equal(p.stale, null);
+    assert.deepEqual(p.code_evidence, { head, refs: [] });
+    assert.equal(p.confirmed, false);
+    assert.equal(p.confirmed_by, null);
   } finally { s.close(); }
 });
 

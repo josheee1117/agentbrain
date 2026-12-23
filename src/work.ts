@@ -126,7 +126,7 @@ export interface WorkReport {
   /** 本次 sweep 因补登记上限留到下次的会话数。 */
   backlogLeft: number;
   receipt: intake.Receipt;
-  verify: { verified: number; contradicted: number; not_verifiable: number; inconclusive: number; errors: number };
+  verify: { verified: number; holds: number; contradicted: number; not_verifiable: number; inconclusive: number; errors: number };
   relate: Record<RelateOutcome | "corroborated" | "errors", number>;
   /** 关系 duplicate / supersedes 的单对复核：复核次数、维持批量结论、改判（含复核失败降为 unsure）。 */
   recheck: RecheckStats;
@@ -1916,7 +1916,7 @@ async function verifyCandidates(deps: VerifyDeps, report: Pick<WorkReport, "veri
     }
     intake.spend(db, deps.now(), result.rounds, result.tokens);
     report.verify[result.verdict]++;
-    const appends = result.verdict === "verified" || result.verdict === "contradicted"
+    const appends = result.verdict === "verified" || result.verdict === "holds" || result.verdict === "contradicted"
       ? [{ kind: "verify" as const, project_id: p.project_id, session_id: null, target_id: p.id, body: { outcome: result.verdict, head, refs: result.refs, model: usedModel, prompt_version: VERIFY_PROMPT_VERSION } satisfies VerifyBody }]
       : [];
     const verdict = result;
@@ -1938,7 +1938,7 @@ export async function verifyQueuedForProject(deps: VerifyDeps, entry: RegistryEn
     p => (p.project_id === pid || p.anchors.some(a => parseAnchor(a).repo === entry.name)) && queued.has(p.id),
   );
   for (const p of todo) if (!queueEligible(p)) intake.dequeueReverify(deps.store.workDb, p.id);
-  const report = { verify: { verified: 0, contradicted: 0, not_verifiable: 0, inconclusive: 0, errors: 0 }, problems: [] as string[] };
+  const report = { verify: { verified: 0, holds: 0, contradicted: 0, not_verifiable: 0, inconclusive: 0, errors: 0 }, problems: [] as string[] };
   const tools = new GitRefRepoTools(entry.path, head);
   await verifyCandidates(deps, report, holder, todo.filter(queueEligible).sort((a, b) => a.seq - b.seq), () => tools, { limit: MAX_MANUAL_VERIFY_PER_RUN });
   return { ...report.verify, problems: report.problems };
@@ -2188,7 +2188,7 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
     windows: { done: 0, deferred: 0, failed: 0, skipped: 0 },
     backlogLeft: 0,
     receipt: intake.emptyReceipt(),
-    verify: { verified: 0, contradicted: 0, not_verifiable: 0, inconclusive: 0, errors: 0 },
+    verify: { verified: 0, holds: 0, contradicted: 0, not_verifiable: 0, inconclusive: 0, errors: 0 },
     relate: { duplicate: 0, refines: 0, supersedes: 0, conflicts: 0, unrelated: 0, unsure: 0, corroborated: 0, errors: 0 },
     recheck: emptyRecheckStats(),
     theme: { judged: 0, created: 0, joined: 0, left: 0, errors: 0 },

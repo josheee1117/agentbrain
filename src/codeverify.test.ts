@@ -140,6 +140,13 @@ test("verified：模型调工具后引用对得上的代码 → 结论成立，�
   assert.match(chat.seen[1].at(-1)!.content!, /src\/store\.ts:2:const VEC_MIN_SIM = 0\.45;/);
 });
 
+test("holds：核心还成立也带证据并逐字核对；编造证据照旧作废", async () => {
+  const ok = await verifyProposition(scripted([() => final({ verdict: "holds", evidence: [{ path: "src/store.ts", line_start: 2, line_end: 2, quote: "VEC_MIN_SIM = 0.45" }] })]), tools, prop);
+  assert.deepEqual(ok, { verdict: "holds", refs: [{ path: "src/store.ts", line_start: 2, line_end: 2, quote: "VEC_MIN_SIM = 0.45" }], calls: 0, rounds: 1, tokens: 10 });
+  const fake = await verifyProposition(scripted([() => final({ verdict: "holds", evidence: [{ path: "src/store.ts", line_start: 3, line_end: 3, quote: "不存在" }] })]), tools, prop);
+  assert.equal(fake.verdict, "inconclusive");
+});
+
 test("contradicted 带 commit 证据也成立；编造一条证据整个结论作废", async () => {
   const contra = await verifyProposition(scripted([() => final({ verdict: "contradicted", evidence: [{ commit: head, quote: "调到 0.45" }] })]), tools, prop);
   assert.equal(contra.verdict, "contradicted");

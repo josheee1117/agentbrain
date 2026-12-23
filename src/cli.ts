@@ -1340,11 +1340,21 @@ function cmdConfirm(argv: string[]): void {
   }
 }
 
-type VerifyFlags = { ref?: string; changed?: boolean; run?: boolean; "dry-run"?: boolean; json?: boolean };
+type VerifyFlags = { ref?: string; changed?: boolean; run?: boolean; "dry-run"?: boolean; json?: boolean; stale?: boolean; limit?: string };
 
-/** 只做参数校验与分派：--changed 扫描入队（可当场核验）和按 id 单条核验是两条独立子命令。 */
+/** 只做参数校验与分派：--changed 扫描入队（可当场核验）、--stale 重核带标记条目和按 id 单条核验是三条独立子命令。 */
 async function cmdVerify(argv: string[]): Promise<void> {
-  const { values, positionals } = parseArgs({ args: argv, options: { ref: { type: "string" }, changed: { type: "boolean" }, run: { type: "boolean" }, "dry-run": { type: "boolean" }, json: { type: "boolean" } }, strict: true, allowPositionals: true });
+  const { values, positionals } = parseArgs({ args: argv, options: { ref: { type: "string" }, changed: { type: "boolean" }, run: { type: "boolean" }, "dry-run": { type: "boolean" }, json: { type: "boolean" }, stale: { type: "boolean" }, limit: { type: "string" } }, strict: true, allowPositionals: true });
+  if (values.stale) {
+    if (values.changed || values.ref !== undefined || values.run || values["dry-run"] || values.json || positionals.length > 0) die("用法: ab verify --stale [--limit N]");
+    if (values.limit !== undefined && !/^[1-9]\d*$/.test(values.limit)) die("--limit 必须是正整数");
+    const store = open();
+    try {
+      await runVerifyStale(store, values.limit === undefined ? undefined : Number.parseInt(values.limit, 10));
+    } finally { store.close(); }
+    return;
+  }
+  if (values.limit !== undefined) die("--limit 只能配合 --stale 使用");
   if (!values.changed && (values.run || values["dry-run"] || values.json)) die("--run、--dry-run、--json 只能配合 --changed 使用");
   if (values.run && values["dry-run"]) die("--run 与 --dry-run 不能同时使用");
   if (positionals.length !== 1) die(values.changed ? "用法: ab verify --changed <项目> [--ref <git-ref>] [--run | --dry-run] [--json]" : "用法: ab verify <id 前缀> [--ref <git-ref>]");
@@ -1427,13 +1437,28 @@ async function runVerifyChanged(store: Store, project: string, values: VerifyFla
   else kickIfPending(store);
 }
 
+/** 核验模型客户端：读 <home>/extract.json 和钥匙串，返回 chat 与最近一次回话的模型名。 */
+function verifyChatClient(): { chat: Chat; model: () => string } {
+  const cfg = loadChatConfig(home());
+  if ("error" in cfg) die(`核验模型配置不可用：${cfg.error}`);
+  const base = chatChain(cfg, readKey, (c, k) => chatClient(c, k, undefined));
+  if ("error" in base) die(`核验模型不可用：${base.message}`);
+  let model = base.model;
+  const chat: Chat = async (messages, opts) => {
+    const r = await base.chat(messages, opts);
+    if (r.model) model = r.model;
+    return r;
+  };
+  return { chat, model: () => model };
+}
+
 /** ab verify <id>：当场核验一条，写下 verify 事件后唤醒重算。 */
 async function runVerifySingle(store: Store, prefix: string, values: VerifyFlags): Promise<void> {
   const p = findByPrefix(store, prefix);
   if (p.project_id === null) die("全局记忆不能按项目代码核验");
   if (p.state !== "active") die(`只能核验仍有效的记忆，这条是 ${p.state}: ${short(p.id)}`);
   if (p.kind === "rule") die("规则不走代码核验");
-  if (p.superseded_draft) die(`已被草稿 ${short(p.superseded_draft)} 替代的旧草稿不走代码核验；先归档替代草稿或核验新草稿`);
+  if (p.superseded_draft) die(`有更新，以 [${short(p.superseded_draft)}] 为准的旧条目不自动核验；先归档新条目或核验新条目`);
   const name = store.listProjects().find(project => project.id === p.project_id)?.name;
   const root = name ? loadRegistry().find(entry => entry.name === name)?.path ?? null : null;
   if (!root) die("找不到该记忆的本地项目仓库");
@@ -1446,28 +1471,65 @@ async function runVerifySingle(store: Store, prefix: string, values: VerifyFlags
   }
   const head = tools.head();
   if (!head) die("项目仓库无法解析 HEAD");
-  const cfg = loadChatConfig(home());
-  if ("error" in cfg) die(`核验模型配置不可用：${cfg.error}`);
-  const base = chatChain(cfg, readKey, (c, k) => chatClient(c, k, undefined));
-  if ("error" in base) die(`核验模型不可用：${base.message}`);
-  let model = base.model;
-  const chat: Chat = async (messages, opts) => {
-    const r = await base.chat(messages, opts);
-    if (r.model) model = r.model;
-    return r;
-  };
+  const { chat, model } = verifyChatClient();
   let result;
   try {
     result = await verifyProposition(chat, tools, p);
   } catch (e) {
     die(`核验失败：${e instanceof Error ? e.message : String(e)}`);
   }
-  if (commitSingleVerify(store, p, head, result, model)) kickAfterWrite(store);
+  if (commitSingleVerify(store, p, head, result, model())) kickAfterWrite(store);
 }
 
-/** 单条核验结果同事务写：verify 事件（转正 / 与代码不符才写）、尝试记录、出队；打印结论。返回有没有写事件。 */
+/** ab verify --stale [--limit N]：一条显式命令重核带"与代码不符"标记的条目（不自动开跑，当场调用模型）。 */
+async function runVerifyStale(store: Store, limit: number | undefined): Promise<void> {
+  const all = [...store.project().props.values()]
+    .filter((p) => p.state === "active" && p.stale !== null && p.project_id !== null && p.kind !== "rule")
+    .sort((a, b) => a.seq - b.seq);
+  if (!all.length) {
+    console.log("没有带与代码不符标记的条目。");
+    return;
+  }
+  const targets = limit === undefined ? all : all.slice(0, limit);
+  const registry = loadRegistry();
+  const names = namesOf(store);
+  const { chat, model } = verifyChatClient();
+  let wrote = 0;
+  let skipped = 0;
+  let failed = 0;
+  for (const p of targets) {
+    const name = p.project_id === null ? undefined : names.get(p.project_id);
+    const root = name ? registry.find((e) => e.name === name)?.path ?? null : null;
+    if (!root) { console.log(`跳过 [${short(p.id)}]：找不到该记忆的本地项目仓库`); skipped++; continue; }
+    let tools: RepoTools;
+    try {
+      realpathSync(root);
+      tools = new RepoTools(root);
+    } catch {
+      console.log(`跳过 [${short(p.id)}]：本地项目仓库不可用（${root}）`);
+      skipped++;
+      continue;
+    }
+    const head = tools.head();
+    if (!head) { console.log(`跳过 [${short(p.id)}]：项目仓库无法解析 HEAD`); skipped++; continue; }
+    let result;
+    try {
+      result = await verifyProposition(chat, tools, p);
+    } catch (e) {
+      console.log(`核验 [${short(p.id)}] 失败：${(e instanceof Error ? e.message : String(e)).split("\n")[0]}`);
+      failed++;
+      continue;
+    }
+    if (commitSingleVerify(store, p, head, result, model())) wrote++;
+  }
+  const left = all.length - targets.length;
+  console.log(`带标记 ${all.length} 条，这次处理 ${targets.length} 条：写核验事件 ${wrote} 条，跳过 ${skipped} 条，失败 ${failed} 条${left > 0 ? `，还剩 ${left} 条（用 --limit 继续）` : ""}`);
+  if (wrote > 0) kickAfterWrite(store);
+}
+
+/** 单条核验结果同事务写：verify 事件（转正 / holds / 与代码不符才写）、尝试记录、出队；打印结论。返回有没有写事件。 */
 function commitSingleVerify(store: Store, p: Proposition, head: string, result: Awaited<ReturnType<typeof verifyProposition>>, model: string): boolean {
-  const appends = result.verdict === "verified" || result.verdict === "contradicted"
+  const appends = result.verdict === "verified" || result.verdict === "holds" || result.verdict === "contradicted"
     ? [{ kind: "verify" as const, project_id: p.project_id, session_id: null, target_id: p.id, body: { outcome: result.verdict, head, refs: result.refs, model, prompt_version: VERIFY_PROMPT_VERSION } }]
     : [];
   store.commit(appends, tx => {
@@ -1475,7 +1537,7 @@ function commitSingleVerify(store: Store, p: Proposition, head: string, result: 
     intake.dequeueReverify(tx, p.id);
   });
   const after = store.project().props.get(p.id)!;
-  console.log(`核验 [${short(p.id)}] ${result.verdict} @${head.slice(0, 7)}${!p.confirmed && !after.confirmed && result.verdict === "verified" ? "，不自动转正" : ""}`);
+  console.log(`核验 [${short(p.id)}] ${result.verdict} @${head.slice(0, 7)}${!p.confirmed && !after.confirmed && (result.verdict === "verified" || result.verdict === "holds") ? "，不自动转正" : ""}`);
   return appends.length > 0;
 }
 
@@ -2610,7 +2672,7 @@ async function cmdWork(argv: string[]): Promise<void> {
         Object.values(r.theme).some(Boolean) ? `主题归属: 判过 ${r.theme.judged} 条，新建主题 ${r.theme.created} 个，加入 ${r.theme.joined} 次，退出 ${r.theme.left} 次，出错 ${r.theme.errors}` : "",
         Object.values(r.knowledge).some(Boolean) ? `知识版本: 新版 ${r.knowledge.derived} 个主题，只核对 ${r.knowledge.checked} 个，校验没过 ${r.knowledge.rejected} 个${r.knowledge.retitled || r.knowledge.titleFailed || r.knowledge.stale ? `；换标题 ${r.knowledge.retitled} 次，标题模型失败 ${r.knowledge.titleFailed} 次，调用期间成员变了丢弃 ${r.knowledge.stale} 次` : ""}` : "",
         r.drain ? `排空: ${r.drain.rounds} 轮，${{ empty: "没有待判了", capped: "撞上墙钟上限，标记留着等下次", errors: "判定出错，标记留着等下次" }[r.drain.outcome]}` : "",
-        (values.sweep || Object.values(r.verify).some(Boolean)) ? `代码核验: 转正 ${r.verify.verified}，与代码不符 ${r.verify.contradicted}，代码无法核验 ${r.verify.not_verifiable}，证据不足 ${r.verify.inconclusive}，出错 ${r.verify.errors}` : "",
+        (values.sweep || Object.values(r.verify).some(Boolean)) ? `代码核验: 转正 ${r.verify.verified}，还成立 ${r.verify.holds}，与代码不符 ${r.verify.contradicted}，代码无法核验 ${r.verify.not_verifiable}，证据不足 ${r.verify.inconclusive}，出错 ${r.verify.errors}` : "",
         r.lifecycle
           ? `生命周期: 印证转正 ${r.lifecycle.promotedCorroboration.length}，采纳转正 ${r.lifecycle.promotedAdoption.length}，核验入温层 ${r.lifecycle.warmTieredCode.length}，衰减转按需 ${r.lifecycle.demotedToOnDemand.length}，超14天草稿归档 ${r.lifecycle.archivedDrafts.length}`
           : "",
@@ -2891,6 +2953,7 @@ const USAGE = `用法:
                                     （Pensieve 导入条打开原 md 文件）
   ab verify --changed <项目> [--ref <git-ref>] [--run] [--dry-run] [--json]
                                     只读主干扫描变更，默认最多入队 20 条；--run 持租约同步核 3 条，--dry-run 不写入
+  ab verify --stale [--limit N]     显式重核带"与代码不符"标记的条目（不自动开跑）；核出 holds 清掉标记不转正
   ab verify <id 前缀> [--ref <git-ref>]
                                     强制单条代码重核；--ref 只读目标提交，不切分支或改工作区；决定不自动转正
   ab synthesize <项目> --spec <文件>... [--diff-base <ref>] [--dry-run] [--json]
