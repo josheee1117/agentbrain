@@ -5,7 +5,7 @@
  * - 草稿 → 常驻/按需 自动转正：无争议未确认条目满足跨会话印证（≥2 独立会话）或实盘采纳（≥1 个会话引用，且引用或打开过的会话 ≥2）自动 confirm；
  * - 单会话代码核验（confirmed_by="code" 且 0 采纳、<2 会话）：落入按需档（on_demand=true），不挤占被动 brief；
  * - 常驻 → 按需 衰减降级：cite 开启时，按零采纳窗口将机器确认的条目标为按需。
- * - 草稿超期归档：未确认抽取草稿满 30 天没用过（ab get 打开或答复引用），且没有代码证据、用户原话或替代过别人。
+ * - 草稿超期归档：从未使用且无争议的草稿满 14 天归档，其他草稿按 30 天。用户确认、代码证据、用户原话和替代过别人的条目不归档。
  * - 规则不自动转正：够原来条件的规则由 ab inbox 列出，交用户确认。
  */
 import type { DatabaseSync } from "node:sqlite";
@@ -24,7 +24,8 @@ export const DEMOTE_WINDOW_DAYS = 30;
 export const DEMOTE_MIN_BRIEF_INJECTIONS = 25;
 export const DEMOTE_IDLE_DAYS = 60;
 export const DEMOTE_IDLE_MIN_INJECTIONS = 5;
-export const UNUSED_EXTRACT_ARCHIVE_DAYS = 30;
+export const NEVER_USED_ARCHIVE_DAYS = 14;
+export const USED_ARCHIVE_DAYS = 30;
 
 export interface LifecycleActionItem {
   id: string;
@@ -238,21 +239,21 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
         continue;
       }
 
-      // 2. 长期没用满 30 天就过期归档（设计 2026-12-23 第 8 条）：只管后台抽取、没人确认、没有代码依据的条目；
-      // 带用户原话的、红线（循环头跳过）、替代过别人的草稿（supersedes）不归档。
       const lastUsed = used.get(p.id)?.last_used;
+      const needsReview = p.conflicts.length > 0 || p.pending_corrections.length > 0 || p.superseded_draft !== null;
+      const archiveDays = lastUsed || needsReview ? USED_ARCHIVE_DAYS : NEVER_USED_ARCHIVE_DAYS;
       const sinceMs = Math.max(refMs, lastUsed ? Date.parse(lastUsed) : 0);
       const unusedDays = sinceMs > 0 ? Math.floor((now.getTime() - sinceMs) / 86_400_000) : 0;
       const userQuote = p.basis === "user_directive" || p.basis === "user_confirmed" ||
         p.evidence.some((e) => e.role === "user") || p.extra_sources.some((s) => s.evidence.some((e) => e.role === "user"));
       if (
         p.origin === "extract" &&
-        unusedDays >= UNUSED_EXTRACT_ARCHIVE_DAYS &&
+        unusedDays >= archiveDays &&
         !p.code_evidence &&
         !p.supersedes &&
         !userQuote
       ) {
-        const body: ArchiveBody = { reason: "expired", note: `满 ${UNUSED_EXTRACT_ARCHIVE_DAYS} 天没用过（ab get 打开或答复引用）的自动抽取草稿自动归档` };
+        const body: ArchiveBody = { reason: "expired", note: `连续满 ${archiveDays} 天未使用的自动抽取草稿归档` };
         appends.push({ kind: "archive", project_id: p.project_id, session_id: null, target_id: p.id, body });
         report.archivedDrafts.push({
           id: p.id,
@@ -260,7 +261,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
           kind: p.kind,
           scope: scopeOf(p),
           text: oneLine(p.text),
-          detail: `静置 ${unusedDays} 天没用过`,
+          detail: `静置 ${unusedDays} 天，达到 ${archiveDays} 天归档门槛`,
         });
       }
       continue;
@@ -324,7 +325,7 @@ export function formatLifecycleReport(r: LifecycleReport): string {
     `  自动转正（实盘采纳）: ${r.promotedAdoption.length} 条`,
     `  代码核验归入按需档: ${r.warmTieredCode.length} 条`,
     `  常驻衰减降级为按需档: ${r.demotedToOnDemand.length} 条`,
-    `  超 ${UNUSED_EXTRACT_ARCHIVE_DAYS} 天没用过草稿归档: ${r.archivedDrafts.length} 条`,
+    `  草稿到期归档（从未用过 ${NEVER_USED_ARCHIVE_DAYS} 天，用过或有争议 ${USED_ARCHIVE_DAYS} 天）: ${r.archivedDrafts.length} 条`,
   ];
 
   const section = (title: string, items: LifecycleActionItem[]) => {

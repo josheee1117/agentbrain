@@ -14,7 +14,7 @@ const HEADING = "## 记忆（agentbrain）";
 const BASE = [
   "- 记忆在本机 agentbrain 库（`~/.agentbrain/`）。按范围分全局和项目（项目即 pm 的 `repos/<项目>.md`），按种类分规则、决定、坑、事实；干活偏好只在会话首轮注入一次，不再每轮常驻重复。",
   "- 怎么用：开工先跑 `ab brief`（子代理跑 `ab brief --worker --scene <design|code|test|review>`）；后续轮次钩子默认静默，仅命中窄域高区分词时提示短 ID 线索；要查用 `ab search <关键词>`、`ab get <id>`。与现场证据冲突时信现场。",
-  "- 干活时不写记忆：后台会从会话里自动抽取，经跨会话印证或实盘采纳自动转正（规则要你点头）；超 30 天没用过的抽取草稿自动归档。只有用户明确要你记某件事时，才用 `ab remember --confirmed`（参数见 `ab --help`）。",
+  "- 干活时不写记忆：后台会从会话里自动抽取，经跨会话印证或实盘采纳自动转正（规则要你点头）；从没用过且无争议的抽取草稿满 14 天自动归档，用过或有争议的按 30 天。只有用户明确要你记某件事时，才用 `ab remember --confirmed`（参数见 `ab --help`）。",
 ];
 
 const LEGACY_BASE = [

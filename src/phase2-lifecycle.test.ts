@@ -718,7 +718,7 @@ test("规则不自动转正：原来自动转正两种条件都不转，够条�
   }
 });
 
-test("长期没用满 30 天就过期：只管后台抽取、没确认、没代码依据的；带用户原话、红线、替代过别人的不归档", () => {
+test("抽取草稿按 14 天或 30 天未使用归档：只管后台抽取、没确认、没代码依据的；带用户原话、红线、替代过别人的不归档", () => {
   const s = new Store(":memory:", ":memory:");
   try {
     const pid = s.ensureProject("alpha");
@@ -728,7 +728,7 @@ test("长期没用满 30 天就过期：只管后台抽取、没确认、没代�
     const draft = (text: string, extra: Partial<RememberBody> = {}) => s.remember(pid, "s1", false, { kind: "note", text, confirmed: false, origin: "extract", said_at: ago(40), source: SRC, ...extra });
     const ins = s.workDb.prepare("INSERT INTO inject_log(ts,host,session_id,prop_id,path,cited,cited_at,failed) VALUES(?,?,?,?,?,?,?,0)");
     const old = draft("满 30 天没用的抽取草稿");
-    const recent = draft("29 天内记下的抽取草稿", { said_at: ago(29) });
+    const recent = draft("未满 14 天的抽取草稿", { said_at: ago(13) });
     const usedGet = draft("10 天前被 get 打开过");
     ins.run(ago(10), "pi", "s1", usedGet, "get", 0, null);
     const usedCite = draft("20 天前被答复引用过");

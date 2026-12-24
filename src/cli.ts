@@ -41,7 +41,7 @@ import { applyNotes, type NoteAction } from "./notes.ts";
 import { citeEnabled, setCite, logInjections, logQuery, recordRecall, refreshCitations, withCiteInstruction, CITE_INSTRUCTION, type Ctx as TelemetryCtx } from "./telemetry.ts";
 import { brief, BriefError, buildSceneTriggerLine, isUserRule, unlistedProjectsLine } from "./brief.ts";
 import { collectInbox, collectNoiseRules, formatInboxText, formatNoiseText, INBOX_DEFAULT_LIMIT, INBOX_KINDS, type InboxKind } from "./inbox.ts";
-import { countActiveRedlines, formatLifecycleReport, REDLINE_MAX, runLifecyclePass, UNUSED_EXTRACT_ARCHIVE_DAYS } from "./lifecycle.ts";
+import { countActiveRedlines, formatLifecycleReport, REDLINE_MAX, runLifecyclePass, NEVER_USED_ARCHIVE_DAYS, USED_ARCHIVE_DAYS } from "./lifecycle.ts";
 import { conditionalTriggerHint, guidanceBlock, recall } from "./recall.ts";
 import { MainSaid, userQuoteHashes, workerQuoteAudit } from "./audit.ts";
 import { sha256 } from "./extract.ts";
@@ -2795,7 +2795,7 @@ async function cmdWork(argv: string[]): Promise<void> {
         r.drain ? `排空: ${r.drain.rounds} 轮，${{ empty: "没有待判了", capped: "撞上墙钟上限，标记留着等下次", errors: "判定出错，标记留着等下次" }[r.drain.outcome]}` : "",
         (values.sweep || Object.values(r.verify).some(Boolean)) ? `代码核验: 转正 ${r.verify.verified}，还成立 ${r.verify.holds}，与代码不符 ${r.verify.contradicted}，代码无法核验 ${r.verify.not_verifiable}，证据不足 ${r.verify.inconclusive}，出错 ${r.verify.errors}` : "",
         r.lifecycle
-          ? `生命周期: 印证转正 ${r.lifecycle.promotedCorroboration.length}，采纳转正 ${r.lifecycle.promotedAdoption.length}，核验入温层 ${r.lifecycle.warmTieredCode.length}，衰减转按需 ${r.lifecycle.demotedToOnDemand.length}，超${UNUSED_EXTRACT_ARCHIVE_DAYS}天没用过草稿归档 ${r.lifecycle.archivedDrafts.length}`
+          ? `生命周期: 印证转正 ${r.lifecycle.promotedCorroboration.length}，采纳转正 ${r.lifecycle.promotedAdoption.length}，核验入温层 ${r.lifecycle.warmTieredCode.length}，衰减转按需 ${r.lifecycle.demotedToOnDemand.length}，草稿归档（从未用过 ${NEVER_USED_ARCHIVE_DAYS} 天，用过或有争议 ${USED_ARCHIVE_DAYS} 天） ${r.lifecycle.archivedDrafts.length}`
           : "",
         r.topic && r.topic.windows.length
           ? `话题沉淀: 运行 ${r.topic.run}，话题窗口 ${r.topic.windows.length}，写入正式库 ${r.topic.windows.reduce((n, w) => n + w.created.length, 0)} 条（未确认），并入建议 ${r.topic.windows.reduce((n, w) => n + w.merges.length, 0)} 条（只进报告）；报告 ${join(topicReportDir(home()), `${r.topic.run}.json`)}；整次撤销 ab work --undo ${r.topic.run}`
@@ -3082,7 +3082,7 @@ const USAGE = `用法:
   ab archive <id 前缀> [--reactivate]
   ab tag <id 前缀> [--scene <design,code,test,review|none>] [--anchor <路径>… | --anchor none] [--on-demand | --no-on-demand] [--redline | --no-redline]
                                     改元数据标记（至少传一项）：--scene 打场景标签；--anchor 挂/清代码锚点；--on-demand 退出被动 brief；--redline 设为永久安全红线（红线档，上限 15 条）
-  ab lifecycle [--dry-run] [--json]   执行四档注入档位流转（红线/常驻/按需/草稿：印证/采纳自动转正（规则不自动转正，列进 ab inbox）、零引用衰减转按需、30天没用过抽取草稿归档）
+  ab lifecycle [--dry-run] [--json]   执行四档注入档位流转（红线/常驻/按需/草稿：印证/采纳自动转正（规则不自动转正，列进 ab inbox）、零引用衰减转按需、未用且无争议满 ${NEVER_USED_ARCHIVE_DAYS} 天归档，用过或有争议满 ${USED_ARCHIVE_DAYS} 天归档）
   ab relate <id1> <id2> (--coexist | --refines) [--reason <说明>]
                                     显式解除误报冲突：--coexist 标记互补共存，--refines 标记 id1 补充细化 id2
   ab relate --backfill [--project <名>] [--limit N] [--concurrency 1-8] [--dry-run] [--json]
