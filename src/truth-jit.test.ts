@@ -49,7 +49,7 @@ test("SCENES 扩展支持 test 阶段", () => {
     assert.match(out, /scene="test"/);
     assert.match(out, /场景规则与坑（测试）：/);
     assert.match(out, new RegExp(id.slice(0, 8)));
-    assert.match(out, /按需触发器：本地起实例防串流/);
+    assert.doesNotMatch(out, /按需触发器/, "没有按需条目就不出这一行");
   } finally {
     s.close();
   }
@@ -195,7 +195,7 @@ test("Progressive Disclosure：--on-demand 移出被动 brief，用户确认规�
     .filter((l) => l.startsWith("- ["));
   assert.equal(sceneLines.length, 12);
   assert.doesNotMatch(briefOut.stdout, /条放不下/);
-  assert.match(briefOut.stdout, /按需触发器：跨层DTO/);
+  assert.doesNotMatch(briefOut.stdout, /跨层DTO/, "不再带写死的线索");
 
   const searchOut = runCli(abHome, "search", "MySQL 767");
   assert.equal(searchOut.status, 0, searchOut.stderr);

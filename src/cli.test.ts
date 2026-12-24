@@ -2054,6 +2054,22 @@ test("search --scene 顺序全局→当前项目→其他项目，只列用户�
   assert.equal((byKind.out.match(/^\[[0-9a-f]{8}\]/gm) ?? []).length, 6);
 });
 
+test("search --scene：本项目规则超过 1000 字时放不下的进触发器行，--kind rule 仍全列", () => {
+  const own = join(dir, "scene-project-cap");
+  const ids = [0, 1, 2].map((i) => {
+    const r = ab(["remember", "--confirmed", "--kind", "rule", "--text", `超长项目规则 ${i}：${"细".repeat(450)}`, "--summary", "场景", "--scene", "code"], alpha, own);
+    assert.equal(r.code, 0, r.err);
+    return /\[([0-9a-f]{8})\]/.exec(r.out)![1];
+  });
+  const list = ab(["search", "--scene", "code"], alpha, own);
+  assert.equal(list.code, 0, list.err);
+  const rows = (out: string): string[] => [...out.matchAll(/^\[([0-9a-f]{8})\]/gm)].map((m) => m[1]);
+  assert.deepEqual(rows(list.out), [ids[2], ids[1]]);
+  assert.match(list.out, new RegExp(`按需触发器（命中场景先 ab get <id>）：\\[${ids[0]}\\] 超长项目规则 0`));
+  const all = ab(["search", "--scene", "code", "--kind", "rule"], alpha, own);
+  assert.deepEqual(rows(all.out).sort(), [...ids].sort());
+});
+
 test("brief --scene 的交付记录（prop_usage / inject_log）与场景段实际输出的 id 完全一致", () => {
   const own = join(dir, "scene-delivery");
   const ids = ["场景交付规则甲", "场景交付规则乙", "场景交付规则丙"].map((text) => {
