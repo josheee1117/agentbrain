@@ -159,7 +159,7 @@ test("重要 2：只改标题不出现在收件箱的知识更新里；要点有
 test("阻断 2：新标题是读着旧标题写的，清除旧标题来源会话后，新标题一起被抹、回落到建主题标题", async () => {
   const e = env();
   const a = e.put("a", "sess-A"), b = e.put("b", "sess-B"), c = e.put("c", "sess-C");
-  e.theme("th000001", null, a, b, c);
+  e.theme("th000001", null, a, b, c, e.put("d", "sess-D"));
   e.settle();
   e.publish("th000001");
   await e.retitle(fakeTitler().titler); // E1：新·主题 th000001，依赖 A、B、C
@@ -247,7 +247,9 @@ test("重要 3：模型成功但标题和现标题相同，也写带 title_by �
 test("记账：--retitle 和排空的标题调用都记进当日用量（只记录）", async () => {
   const e = env();
   e.theme("th000001", null, e.put("a"), e.put("b"));
-  e.theme("th000002", null, e.put("c"), e.put("d"));
+  const confirmed = e.put("e");
+  e.store.lifecycle("confirm", confirmed, null);
+  e.theme("th000002", null, e.put("c"), e.put("d"), confirmed);
   e.settle();
   e.publish("th000001");
   const t = fakeTitler();

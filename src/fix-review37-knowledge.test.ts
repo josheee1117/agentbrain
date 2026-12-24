@@ -142,8 +142,8 @@ test("重要 2：ab knowledge --build 第二个主题提交前失租：已提交
 
 test("重要 2：后台排空的知识版本每个主题提交前后续租：第一个提交后失租，第二个主题不再写", async () => {
   const e = env();
-  e.theme("th000001", e.put("甲"));
-  e.theme("th000002", e.put("乙"));
+  e.theme("th000001", e.put("甲"), e.put("甲续"));
+  e.theme("th000002", e.put("乙"), e.put("乙续"));
   ensureRelateWatermark(e.store);
   e.takeoverAfterCommit(1);
   const report = await runWorkDrain(e.deps(), { sweep: false, dryRun: false, drainOnly: true });
@@ -154,8 +154,8 @@ test("重要 2：后台排空的知识版本每个主题提交前后续租：第
 
 test("重要 2：租约一直在时批量构建照常写完所有主题", () => {
   const e = env();
-  e.theme("th000001", e.put("甲"));
-  e.theme("th000002", e.put("乙"));
+  e.theme("th000001", e.put("甲"), e.put("甲续"));
+  e.theme("th000002", e.put("乙"), e.put("乙续"));
   const report = runKnowledgeBuild(e.deps(), { dryRun: false, home: e.dir });
   assert.deepEqual([report.versions, report.errors, existsSync(report.file!)], [2, 0, true]);
   e.store.close();
@@ -206,7 +206,7 @@ test("重要 3：成员之间的冲突要么同在一个要点的引用里，要
 
 test("重要 4：runKnowledgeBuild 是同步函数，只要 store、now、afterRelease", () => {
   const e = env();
-  e.theme("th000001", e.put("甲"));
+  e.theme("th000001", e.put("甲"), e.put("甲续"));
   let released = 0;
   const report = runKnowledgeBuild({ store: e.store, now: () => new Date(e.clock.t), afterRelease: () => released++ }, { dryRun: false, home: e.dir });
   assert.ok(!(report instanceof Promise));
@@ -255,9 +255,9 @@ test("重要 4：真实 CLI ab knowledge --build 不查钥匙串、不读模型�
 
 test("次要：ab revert --list 对知识（derive）运行报涉及多少主题，不是 0 条目；别的运行仍报条目", () => {
   const e = env();
-  e.theme("th000001", e.put("甲"));
-  e.theme("th000002", e.put("乙"));
-  e.theme("th000003", e.put("丙"));
+  e.theme("th000001", e.put("甲"), e.put("甲续"));
+  e.theme("th000002", e.put("乙"), e.put("乙续"));
+  e.theme("th000003", e.put("丙"), e.put("丙续"));
   const report = runKnowledgeBuild(e.deps(), { dryRun: false, home: e.dir });
   const summary = listRuns(e.store).find((r) => r.run === report.run)!;
   assert.equal(summary.entries, 3);

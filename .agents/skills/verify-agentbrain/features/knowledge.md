@@ -10,7 +10,8 @@
 ## 行为
 
 - 配置 `<AB_HOME>/knowledge.json`（baseUrl、model、keyService、可选 extraBody、timeoutMs 默认 300000、concurrency 默认 8）。**文件不存在 = 不改标题**，排空行为和没有这个功能时完全一样。提示词是 C1 评测过的整理（tidy）那一份（`src/consolidate.ts`，`src/consolidate.test.ts` 固定 sha256），只取 `title`，`split` 忽略。
-- 排空（`ab work --drain`）里的知识步骤：一个脏主题算出来要出**新版**才调一次标题模型，只写核对事件的不调；模型调用在写事务外，写前重新算草稿，basis 和 groups 和快照不一致就丢弃（主题保持脏，下一轮再来）；模型失败或解析不过照常写原句新版、标题沿用、计一次标题失败（不进 problems）；剩余时间不够跑完一次调用（< timeoutMs）就不发起、也不写这个主题（保持脏）。
+- `ab work --drain` 和 `ab work --sweep` 整理可见的脏主题。两条成员的主题只写原句，沿用现标题。至少三条成员且需要出新版才调标题模型，不在核对事件里调。模型请求在事务外并行，提交仍按主题顺序。写入前核对依据快照，变更的主题留待下次。剩余时间少于 `timeoutMs` 就不发新的模型请求。
+- 搜索、开工摘要、看板、状态和待生成列表隐藏少于两条现行成员的主题。同范围成员完全相同时只显示 id 最小的主题。仅被包含的主题不隐藏。隐藏不写库，成员仍可单独查看，主题 id 仍可用 `ab get` 打开。 整理或批量构建提交时会再次检查可见性。入队后变成隐藏的主题不写新版本。
 - `ab knowledge --retitle [--project <名>] [--limit N] [--concurrency N] [--dry-run] [--json]`：对已有知识的主题（不脏的也做）并发调模型（默认 8），每个结果回来就逐主题短事务提交（验租、写前复核成员 fp），写只改标题的核对事件（`points: null`、`of`、basis / groups 照当前版，`title` 换新，带运行 id `retitle-…`）；模型成功但标题没变也写（带 `title_by`，重跑据此跳过）；模型失败写 `title_failed` 事件（不带标题，重跑重试，`ab status` 的失败数算进去），报告落 `<AB_HOME>/runs/<run>.json`，`ab revert <run>` 整次撤销。重跑跳过已经用同一模型和提示词改过的主题；单次失败重试 1 次后记失败；失租停止派发，在飞的结果丢弃；有失败或丢弃（成员变了）时退出码非 0。排空和 `--retitle` 的标题调用都记进当日用量（只记录）。
 - `ab knowledge revert`：上一版有标题就一起钉回，没有就不带（标题回到更早版本的或建主题时的）。
 - 清除反查：derive 事件被抹成骨架时 `title`、`title_by` 一并删掉，标题回落到更早的未清除来源或建主题标题。标题模型读着现标题写新标题，所以新事件的 `sessions` 并入现标题来源事件的 `sessions`，后代标题也能被清除追到；`retitle-*` 运行报告里受影响主题的 `old`、`title`、`reason` 和问题行一并抹掉。

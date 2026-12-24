@@ -1797,7 +1797,7 @@ async function knowledgePass(deps: WorkDeps, report: WorkReport, holder: string,
     return null;
   }, ({ id, title, summary }) => {
     const published = publishKnowledge(deps.store, id, {
-      fence: (tx) => holdsLease(tx, holder, deps.now()), title, summary, titleMinMembers: titler ? SUMMARY_MIN_MEMBERS : undefined,
+      fence: (tx) => holdsLease(tx, holder, deps.now()), title, summary, titleMinMembers: titler ? SUMMARY_MIN_MEMBERS : undefined, visibleOnly: true,
     });
     if (recordKnowledgeResult(report, id, published, title)) result.errored = true;
   });

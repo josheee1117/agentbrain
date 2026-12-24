@@ -479,8 +479,11 @@ test("ab knowledge --build：--limit 只处理前 N 个，--project 只限本项
     e.member(x, id, "join", { title: id, project_id: project });
   };
   mk("th000001", "a", e.pid);
+  mk("th000001", "a2", e.pid);
   mk("th000002", "b", e.pid);
+  mk("th000002", "b2", e.pid);
   mk("th000003", "c", other);
+  mk("th000003", "c2", other);
   const home = join(e.dir, "home");
   const r = await runKnowledgeBuild(e.deps(fakeChat()), { dryRun: false, home, project: "alpha", limit: 1 });
   assert.deepEqual([r.pending, r.selected, r.versions], [2, 1, 1]);

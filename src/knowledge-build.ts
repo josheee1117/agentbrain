@@ -100,7 +100,7 @@ function buildThemes(deps: Pick<WorkDeps, "store" | "now">, holder: string, opts
   try {
     for (const { id: themeId, title } of chosen) {
       holdsLease(store.workDb, holder, deps.now());
-      const result = publishKnowledge(store, themeId, { fence: (tx) => holdsLease(tx, holder, deps.now()), run });
+      const result = publishKnowledge(store, themeId, { fence: (tx) => holdsLease(tx, holder, deps.now()), run, visibleOnly: true });
       if (result.outcome !== "clean") recordResult(report, themeId, title, result);
       holdsLease(store.workDb, holder, deps.now());
     }

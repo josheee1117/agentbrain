@@ -125,9 +125,9 @@ test("brief --scene code：只出场景含 code 或全阶段的要点", () => {
   const code = k.put("坑甲 开发要点", { scenes: ["code"] });
   const design = k.put("坑乙 设计要点", { scenes: ["design"] });
   const all = k.put("坑丙 全阶段要点");
-  k.theme("th000001", "开发", code);
-  k.theme("th000002", "设计", design);
-  k.theme("th000003", "通用", all);
+  k.theme("th000001", "开发", code, k.put("开发第二条", { scenes: ["code"] }));
+  k.theme("th000002", "设计", design, k.put("设计第二条", { scenes: ["design"] }));
+  k.theme("th000003", "通用", all, k.put("通用第二条"));
   k.publishAll();
   const out = brief(store, alpha, undefined, false, [], ["code"]);
   assert.match(out, /- \[[0-9a-f]{8}\] 坑甲 开发要点/);
@@ -262,7 +262,7 @@ test("ab search：先列主题（每条一行：id、标题、要点数，标脏
   const d = k.put("邮箱的另一个主题成员");
   k.theme("th000001", "取用户邮箱的字段", a, b);
   k.theme("th000002", "旧邮箱口径", gone);
-  k.theme("th000003", "邮箱第三主题", d);
+  k.theme("th000003", "邮箱第三主题", d, k.put("邮箱第三主题的第二成员"));
   k.publishAll();
   s.lifecycle("archive", gone, null);
   s.lifecycle("tag", d, null, { on_demand: true }); // th000003 标脏
@@ -272,7 +272,7 @@ test("ab search：先列主题（每条一行：id、标题、要点数，标脏
   const rows = r.out.split("\n");
   assert.match(r.out, /^主题和最贴的一条（总结是模型写的，方括号里是依据，拿不准就 ab get 打开；ab get <主题 id> 看更多）:$/m, r.out);
   assert.match(lineOf(r.out, "[th000001]")!, /^\[th000001\] 取用户邮箱的字段（2 条）$/);
-  assert.match(lineOf(r.out, "[th000003]")!, /^\[th000003\] 邮箱第三主题（1 条，更新中）$/);
+  assert.match(lineOf(r.out, "[th000003]")!, /^\[th000003\] 邮箱第三主题（2 条，更新中）$/);
   assert.equal(r.out.includes("th000002"), false, "成员全失效的主题不出现");
   assert.match(r.out, /^  - .*\[[0-9a-f]{8}.*（原句）$/m, "没有总结时列成员原句并标原句");
   assert.match(r.out, /ab get <主题 id>/);

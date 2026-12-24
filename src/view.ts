@@ -6,6 +6,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Store } from "./store.ts";
 import type { Projection, Proposition } from "./l2.ts";
+import { visibleThemes } from "./knowledge.ts";
 import { cosine } from "./embed.ts";
 import { reviewList, sourceClock, validDays } from "./expiry.ts";
 import { modelDuplicatesOfConfirmed, recallable, searchable, staleBlocked, trustOf } from "./visibility.ts";
@@ -365,7 +366,7 @@ export function buildMap(projection: Projection, names: Map<string, string>, ses
     }
     return { auto: auto.size, delivered: delivered.size, cited: cited.size, last_cited: last };
   };
-  for (const t of projection.themes.values()) {
+  for (const t of visibleThemes(projection)) {
     const members = t.members.filter((m) => tiers.has(m));
     if (!members.length) continue;
     for (const m of members) nodeIdsOf.set(m, [...(nodeIdsOf.get(m) ?? []), t.id]);
@@ -555,7 +556,7 @@ export function buildViewData(store: Store, now: Date = new Date(), env: { home?
   }
   const { usage: inj, sessions: injSessions } = usageOf(store.workDb, now);
   const themesOf = new Map<string, string[]>();
-  for (const t of projection.themes.values()) for (const m of t.members) themesOf.set(m, [...(themesOf.get(m) ?? []), t.id]);
+  for (const t of visibleThemes(projection)) for (const m of t.members) themesOf.set(m, [...(themesOf.get(m) ?? []), t.id]);
   let entries: ViewEntry[] = [...props.values()].sort((a, b) => b.seq - a.seq).map((p) => {
     const links: ViewEntry["links"] = [];
     const add = (type: ViewEntry["links"][number]["type"], id: string | null | undefined) => {

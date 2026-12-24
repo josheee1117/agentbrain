@@ -1,5 +1,6 @@
 /** ab brief（设计 §7.1）：开工时注入的全局规则 + 当前项目的坑与规则。只拼文本，不写 stdout、不退出进程。 */
 import type { Store } from "./store.ts";
+import { visibleThemes } from "./knowledge.ts";
 import { SCENES, type KnowledgePoint, type PropKind, type Projection, type Proposition, type Scene, type Theme } from "./l2.ts";
 import { isRegistryHome, loadRegistry, resolveProject } from "./registry.ts";
 import { active, disputed, short, stalePrefix, TRUST_LABEL } from "./present.ts";
@@ -114,7 +115,7 @@ function eligiblePoints(proj: Projection, sectionOf: ReadonlyMap<string, number>
   const pointsFor: PointRow[][] = Array.from({ length: sectionCount }, () => []);
   const covered = new Set<string>();
   const seen = new Set<string>();
-  for (const theme of proj.themes.values()) {
+  for (const theme of visibleThemes(proj)) {
     for (const point of theme.knowledge?.points ?? []) {
       if (!point.cites.length || !point.cites.every((id) => sectionOf.has(id))) continue;
       for (const id of point.cites) covered.add(id);

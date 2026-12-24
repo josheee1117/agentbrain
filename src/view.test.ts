@@ -233,6 +233,7 @@ test("记忆详情数据带来源原话（含追加后的引文），旧记录�
     evidence: [{ anchor: "u3", role: "user", quote_sha256: sha(quote), quote, said_at: "2026-11-01T01:02:03.000Z" }], source: src });
   const hashOnly = s.remember(pid, "s1", false, { kind: "note", text: "旧记录", confirmed: false, origin: "extract", evidence: [{ anchor: "a9", role: "assistant", quote_sha256: "e".repeat(64) }], source: src });
   join(withQuote, "th000001", "端口");
+  join(hashOnly, "th000001");
   const v = buildViewData(s);
   const get = (id: string) => v.entries.find((e) => e.id === id)!;
   assert.equal(get(withQuote).evidence[0].quote, quote);

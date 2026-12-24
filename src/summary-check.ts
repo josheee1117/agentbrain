@@ -8,6 +8,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Proposition, Theme } from "./l2.ts";
 import type { Result } from "./consolidate.ts";
 import { failureDetail, parseJsonLoose, type Chat } from "./llm.ts";
+import { visibleThemes } from "./knowledge.ts";
 import { renderThemeView } from "./knowledge-read.ts";
 import { summarizableMembers, SUMMARY_MIN_MEMBERS, type SummaryMember } from "./summary.ts";
 import type { Store } from "./store.ts";
@@ -324,13 +325,14 @@ function summaryCheckTotals(db: DatabaseSync, themes: Iterable<Theme>): Pick<Sum
 /** ab status 的「主题总结」行：应有/已有、近 30 天给出后打开与引用比例、抽查四种结果和说错的主题。 */
 export function summaryStatus(store: Store, now: Date): SummaryStatus {
   const proj = store.project();
-  const eligible = [...proj.themes.values()].filter(
-    (t) => t.members.length > 0 && summarizableMembers(t.members.map((id) => proj.props.get(id)!)).length >= SUMMARY_MIN_MEMBERS,
+  const themes = visibleThemes(proj);
+  const eligible = themes.filter(
+    (t) => summarizableMembers(t.members.map((id) => proj.props.get(id)!)).length >= SUMMARY_MIN_MEMBERS,
   );
   return {
     should: eligible.length,
     have: eligible.filter((t) => t.knowledge?.summary).length,
     ...deliveryRatios(store.workDb, now),
-    ...summaryCheckTotals(store.workDb, proj.themes.values()),
+    ...summaryCheckTotals(store.workDb, themes),
   };
 }

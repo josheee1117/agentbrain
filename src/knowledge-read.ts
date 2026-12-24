@@ -3,6 +3,7 @@
  * brief 的逐要点资格在 brief.ts（要用同一份条目资格判断）。
  */
 import type { KnowledgePoint, Projection, Proposition, Theme } from "./l2.ts";
+import { visibleThemes } from "./knowledge.ts";
 import { KIND_LABEL, short } from "./present.ts";
 import { summaryView, THEME_OPEN_LINES, type SummaryViewItem } from "./summary.ts";
 import { trustOf } from "./visibility.ts";
@@ -19,9 +20,6 @@ export const SEARCH_THEME_HEADER = "主题和最贴的一条（总结是模型�
 
 type InScope = (projectId: string | null) => boolean;
 
-/** 主题是否还算数：成员都失效（归档、退出、被清除）的主题不出现。 */
-const live = (t: Theme): boolean => t.members.length > 0;
-
 /** 命中条目所在的主题：按命中里排名最靠前的成员排序，同排名按 id；范围外的、成员全失效的不列。 */
 export function themesOfHits(proj: Projection, hitIds: readonly string[], inScope: InScope, max = SEARCH_MAX_THEMES): Theme[] {
   const best = new Map<string, number>();
@@ -31,9 +29,9 @@ export function themesOfHits(proj: Projection, hitIds: readonly string[], inScop
       if (prev === undefined || rank < prev) best.set(themeId, rank);
     }
   });
-  return [...best.entries()]
-    .map(([id, rank]) => ({ theme: proj.themes.get(id)!, rank }))
-    .filter(({ theme }) => theme && live(theme) && inScope(theme.project_id))
+  return visibleThemes(proj)
+    .filter((theme) => best.has(theme.id) && inScope(theme.project_id))
+    .map((theme) => ({ theme, rank: best.get(theme.id)! }))
     .sort((a, b) => a.rank - b.rank || (a.theme.id < b.theme.id ? -1 : 1))
     .slice(0, max)
     .map((x) => x.theme);
@@ -140,8 +138,8 @@ const pointKey = (p: KnowledgePoint): string => `${p.cites.join(",")}|${p.text}|
 /** 最近 days 天出了新版的主题：和上一版比增删了几个要点。只通知，不审批。 */
 export function knowledgeUpdates(proj: Projection, now: Date, inScope: InScope, days = KNOWLEDGE_UPDATE_DAYS, max = KNOWLEDGE_UPDATE_MAX_ITEMS): KnowledgeUpdate[] {
   const since = now.getTime() - days * 86_400_000;
-  return [...proj.themes.values()]
-    .filter((t) => live(t) && inScope(t.project_id) && t.knowledge && t.knowledge.points.length > 0 && Date.parse(t.knowledge.ts) >= since)
+  return visibleThemes(proj)
+    .filter((t) => inScope(t.project_id) && t.knowledge && t.knowledge.points.length > 0 && Date.parse(t.knowledge.ts) >= since)
     .map((t): KnowledgeUpdate => {
       const k = t.knowledge!;
       const before = new Set((t.previous?.points ?? []).map(pointKey));

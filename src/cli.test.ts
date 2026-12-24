@@ -2401,12 +2401,14 @@ test("ab search 默认页：主题最多 8 个、每主题 1 句最贴的总结�
   // 没有总结的主题：打印原句
   const plain = put("无总结主题词");
   join_(plain, "th000002", "原句主题");
+  join_(put("无总结主题的另一成员"), "th000002");
   publishKnowledge(s, "th000002", { fence: () => {} });
   // 10 个主题抢 8 个位置
   for (let i = 0; i < 10; i++) {
     const id = `th00010${i}`;
     const e = put(`多主题搜索词 第${i}号`);
     join_(e, id, `多主题${i}`);
+    join_(put(`补充成员 第${i}号`), id);
     publishKnowledge(s, id, { fence: () => {} });
   }
   // 没归主题的 6 条
@@ -2594,7 +2596,7 @@ test("ab get th… 默认最多 5 句，用户确认原句不截，--expand 给�
   for (let i = 1; i <= 7; i++) assert.match(seven.stdout, new RegExp(`七句用户确认主题原句${i}`));
   assert.match(run(["get", "th000004", "--expand"]).stdout, /成员原句（7 条）:/);
 
-  const search = run(["search", "一句主题原句1"]);
+  const search = run(["search", "五句主题原句1"]);
   assert.equal(search.status, 0, search.stderr);
   assert.match(search.stdout, /看更多/);
   assert.doesNotMatch(search.stdout, /看全部/);
@@ -2709,6 +2711,7 @@ test("ab search 默认页主题句子超过 100 字只截正文加省略号；�
   const c1 = put(`ORIG101 ${"三".repeat(93)}`);
   stale(c1);
   join_(c1, "th000003", "原句主题");
+  join_(put("丙二"), "th000003");
   publishKnowledge(s, "th000003", { fence: () => {} });
   const basis1 = s.project().themes.get("th000001")!.knowledge!.basis;
   publishSummary(s, "th000001", { lines: [{ text: "一".repeat(100), cites: [a1] }], by: { model: "fixture", prompt_version: "p" } }, { fence: () => {}, run: "summarize-20261223000000-aaaa", basis: basis1 });

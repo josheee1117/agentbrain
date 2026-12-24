@@ -27,7 +27,7 @@ import { formatSceneBackfill, runSceneBackfill } from "./scene-backfill.ts";
 import { formatThemeBackfill, planThemeBackfill, runThemeBackfill } from "./theme-backfill.ts";
 import { formatKnowledgeBuild, formatRetitle, formatSummarize, planKnowledgeBuild, runKnowledgeBuild, runKnowledgeRetitle, runKnowledgeSummarize } from "./knowledge-build.ts";
 import { createTitler, loadKnowledgeConfig } from "./retitle.ts";
-import { pinPreviousKnowledge } from "./knowledge.ts";
+import { pinPreviousKnowledge, visibleThemes } from "./knowledge.ts";
 import { formatKnowledgeUpdates, renderSummaryItem, renderThemeView, SEARCH_THEME_CHARS, SEARCH_THEME_HEADER, SEARCH_THEME_LINES, SEARCH_UNTHEMED_MAX, themeLine as themeRow, themesOfHits } from "./knowledge-read.ts";
 import { summaryView } from "./summary.ts";
 import { formatSummaryChecks, runSummaryChecks, SUMMARY_CHECK_SAMPLE, wrongSummaryProps } from "./summary-check.ts";
@@ -904,7 +904,8 @@ function printCompactSearch(scope: SearchScope, projection: Projection, hits: re
       }
     }
   }
-  const unthemed = hits.filter((h) => (props.get(h.id)?.themes.length ?? 0) === 0).slice(0, SEARCH_UNTHEMED_MAX);
+  const visibleIds = new Set(visibleThemes(projection).filter((t) => inScope(t.project_id)).map((t) => t.id));
+  const unthemed = hits.filter((h) => !props.get(h.id)?.themes.some((id) => visibleIds.has(id))).slice(0, SEARCH_UNTHEMED_MAX);
   if (unthemed.length) {
     console.log("没归主题的:");
     for (const h of unthemed) {
@@ -990,8 +991,8 @@ async function searchByQuery(scope: SearchScope, query: string, values: { kind?:
 /** ab get <条目> 多的一行：本条当前所属的主题（B1）。 */
 function themeLine(store: Store, p: Proposition): string {
   if (!p.themes.length) return "";
-  const themes = store.project().themes;
-  return `所属主题: ${p.themes.map((id) => `[${id}] ${themes.get(id)!.title}`).join("；")}（ab get <主题 id> 看全部成员）`;
+  const themes = visibleThemes(store.project()).filter((t) => p.themes.includes(t.id)).sort((a, b) => a.id.localeCompare(b.id));
+  return themes.length ? `所属主题: ${themes.map((t) => `[${t.id}] ${t.title}`).join("；")}（ab get <主题 id> 看全部成员）` : "";
 }
 
 const SCENE_ZH: Record<string, string> = { design: "设计", code: "开发", test: "测试", review: "review" };

@@ -217,13 +217,15 @@ export function titleWork(proj: Projection, themeId: string): { title: string; m
  * 带 `title`（标题模型的结果，调用在事务之外）时，事务里重新算一遍草稿，basis 和 groups 和 `snapshot` 一致才写，
  * 不一致返回 outcome "stale"、什么都不写（主题保持脏，下一轮再来）。
  */
-export function publishKnowledge(store: Store, themeId: string, opts: { fence: (tx: DatabaseSync) => void; run?: string; title?: { change: TitleChange; snapshot: DraftSnapshot }; summary?: { change: SummaryChange; snapshot: DraftSnapshot }; titleMinMembers?: number }): KnowledgeResult {
+export function publishKnowledge(store: Store, themeId: string, opts: { fence: (tx: DatabaseSync) => void; run?: string; title?: { change: TitleChange; snapshot: DraftSnapshot }; summary?: { change: SummaryChange; snapshot: DraftSnapshot }; titleMinMembers?: number; visibleOnly?: boolean }): KnowledgeResult {
   let result: KnowledgeResult = { outcome: "clean", points: 0, missing: [] };
   const snapshots = [opts.title?.snapshot, opts.summary?.snapshot].filter((s): s is DraftSnapshot => s !== undefined);
   store.commitFrom((proj) => {
+    const theme = proj.themes.get(themeId);
+    if (opts.visibleOnly && (!theme || !isVisibleTheme(proj, theme))) return [];
     const planned = planOne(proj, themeId, opts.run, opts.title?.change, snapshots, opts.summary?.change);
     if (!opts.title && opts.titleMinMembers !== undefined && planned.result.outcome === "version" &&
-        (proj.themes.get(themeId)?.members.length ?? 0) >= opts.titleMinMembers) {
+        (theme?.members.length ?? 0) >= opts.titleMinMembers) {
       result = { outcome: "stale", points: 0, missing: [] };
       return [];
     }
@@ -334,9 +336,25 @@ export function pinPreviousKnowledge(store: Store, themeId: string, opts: { fenc
 
 // ---------- 待重算 ----------
 
-/** 全部脏主题，按 id 排序；`projectId` 只限本项目的主题（全局主题只在不限项目时出现）。 */
+/** 保留至少两个现行成员的主题。同范围成员完全相同时，保留 id 最小的主题。 */
+function isVisibleTheme(proj: Projection, theme: Theme): boolean {
+  if (theme.members.length < 2) return false;
+  // 成员列表已排序。成员完全相同的主题一定也收录第一个成员。
+  const peers = proj.props.get(theme.members[0])?.themes ?? [];
+  return !peers.some((id) => {
+    if (id >= theme.id) return false;
+    const other = proj.themes.get(id);
+    return other && other.project_id === theme.project_id && sameList(other.members, theme.members);
+  });
+}
+
+export function visibleThemes(proj: Projection): Theme[] {
+  return [...proj.themes.values()].filter((theme) => isVisibleTheme(proj, theme));
+}
+
+/** 可见的脏主题，按 id 排序；`projectId` 只限本项目的主题（全局主题只在不限项目时出现）。 */
 export function knowledgeTodo(proj: Projection, projectId?: string): Theme[] {
-  return [...proj.themes.values()]
+  return visibleThemes(proj)
     .filter((t) => t.dirty && (projectId === undefined || t.project_id === projectId))
     .sort((a, b) => (a.id < b.id ? -1 : 1));
 }
