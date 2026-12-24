@@ -39,7 +39,7 @@ import * as intake from "./intake.ts";
 import { buildViewData, renderHtml } from "./view.ts";
 import { applyNotes, type NoteAction } from "./notes.ts";
 import { citeEnabled, setCite, logInjections, logQuery, recordRecall, refreshCitations, withCiteInstruction, CITE_INSTRUCTION, type Ctx as TelemetryCtx } from "./telemetry.ts";
-import { brief, BriefError, buildSceneTriggerLine, isUserRule, unlistedProjectsLine } from "./brief.ts";
+import { brief, BriefError, buildSceneTriggerLine, overflowStageRules, isUserRule, unlistedProjectsLine } from "./brief.ts";
 import { collectInbox, collectNoiseRules, formatInboxText, formatNoiseText, INBOX_DEFAULT_LIMIT, INBOX_KINDS, type InboxKind } from "./inbox.ts";
 import { countActiveRedlines, formatLifecycleReport, REDLINE_MAX, runLifecyclePass, UNUSED_EXTRACT_ARCHIVE_DAYS } from "./lifecycle.ts";
 import { conditionalTriggerHint, guidanceBlock, recall } from "./recall.ts";
@@ -826,7 +826,7 @@ function printThemeBlock(rows: { theme: Theme; points?: number }[]): void {
   console.log(SEARCH_THEME_HINT);
 }
 
-/** --scene：不带 --kind 只列用户确认的规则原句（按需只进触发器），其余种类报条数；--kind 照旧全列该种类。 */
+/** --scene：不带 --kind 只列用户确认的规则原句（按需的、超出项目预算的只进触发器），其余种类报条数；--kind 照旧全列该种类。 */
 function searchByScene(scope: SearchScope, scenes: Scene[], onlyKind: PropKind | undefined): void {
   const { store } = scope;
   const names = namesOf(store);
@@ -842,11 +842,13 @@ function searchByScene(scope: SearchScope, scenes: Scene[], onlyKind: PropKind |
   const rowLine = (p: Proposition) =>
     `[${short(p.id)}] ${SCOPE_LABEL(p, names)} ${KIND_LABEL[p.kind]}${marks(p)}${linkState(p)}${disputed(p)}: ${oneLine(p.text)}${linkCount(links, p.id)}`;
   const listed = (p: Proposition): boolean => (onlyKind ? p.kind === onlyKind : isUserRule(p) && !p.on_demand);
-  const rows = all.filter(listed);
+  const candidates = all.filter(listed);
+  const overflow = onlyKind ? [] : overflowStageRules(candidates);
+  const rows = candidates.filter((p) => !overflow.includes(p));
   for (const p of rows) console.log(rowLine(p));
   if (onlyKind) {
     if (!rows.length) console.log(`没有该场景的${KIND_LABEL[onlyKind]}。`);
-  } else printSceneSummary(all, rows, scenes);
+  } else printSceneSummary(all, rows, overflow, scenes);
   if (rows.length) console.log(SEARCH_EXPAND_HINT);
   if (scope.sceneGlobalOnly) {
     const hint = unlistedProjectsLine(every.filter(isUserRule), store.listProjects(), "加 --project <项目> 看");
@@ -861,7 +863,7 @@ function searchByScene(scope: SearchScope, scenes: Scene[], onlyKind: PropKind |
 }
 
 /** 不带 --kind 时其余种类报条数，并按需触发器一行；一条都没列也没剩时报一句。 */
-function printSceneSummary(all: Proposition[], rows: Proposition[], scenes: Scene[]): void {
+function printSceneSummary(all: Proposition[], rows: Proposition[], overflow: Proposition[], scenes: Scene[]): void {
   const printed = new Set(rows.map((p) => p.id));
   const rest = all.filter((p) => !printed.has(p.id));
   if (rest.length) {
@@ -870,7 +872,8 @@ function printSceneSummary(all: Proposition[], rows: Proposition[], scenes: Scen
       .map(([label, n]) => `${label} ${n} 条`);
     console.log(`其余 ${rest.length} 条：${counts.join("、")}；用 --kind <${KINDS.join("|")}> 或关键词查。`);
   } else if (!rows.length) console.log("没有该场景的条目。");
-  if (rows.length || rest.length) console.log(buildSceneTriggerLine(all.filter((p) => p.on_demand), scenes));
+  const trigger = buildSceneTriggerLine([...all.filter((p) => p.on_demand), ...overflow], scenes);
+  if (trigger) console.log(trigger);
 }
 
 /** 默认页：最多 8 个主题各一句最贴的总结/原句，没归主题的最多 4 条原句。返回要记账的原句和总结依据条目。 */
@@ -3032,8 +3035,8 @@ function cmdStatus(argv: string[] = []): void {
 const USAGE = `用法:
   ab brief [项目名] [--worker] [--scene design,code,test,review]
                                     开工先跑：全局规则 + 当前项目的坑与规则；--worker 给被派活的子代理
-                                    --scene 另加载该场景的规则与坑（设计/开发/测试/review，可逗号多选）：先全列用户确认的规则原句
-                                    （不受 8 条上限，场景段硬上限 7000 字），再用原 8 条 / 3000 字补其余条目；不给只多一行索引
+                                    --scene 另加载该场景的规则与坑（设计/开发/测试/review，可逗号多选）：先列用户确认的规则原句
+                                    （全局的全列，每个项目最多 1000 字，放不下的留一行线索；场景段硬上限 7000 字），再用原 8 条 / 3000 字补其余条目；不给只多一行索引
   ab inbox [项目名] [--all] [--noise] [--kind stale|correction|synth|review|conflict|duplicate|rule] [--limit <n>] [--json]
                                     只读列出高信号待用户拍板清单（不符/纠正/收口提炼/复审/冲突/规则转正，规则转正按引用次数排）；--noise 扫描高注入低引用规则；不写库
   ab remember --kind <rule|decision|pitfall|note> --text <内容> --summary <当时在讨论什么>
@@ -3063,8 +3066,8 @@ const USAGE = `用法:
                                     默认页：最多 8 个主题各给一句最贴的总结或原句，没归主题的再列最多 4 条原句；带 --kind 或 --archived 时列条目（前 8 条完整，第 9–16 名截断）；背景用 ab get <id>，原话加 --expand
                                     在已登记项目目录里还会多出一段「其他项目里相近的」（相似度 ≥0.65 的前 3 条）
   ab search --scene <design,code,test,review> [--kind <种类>]
-                                    不带 --kind：只列当前范围内用户确认的规则原句（全局在前、当前项目其次、其他项目最后），
-                                    按需规则全部进触发器行（编号 + 开头几个字）；其余种类报条数，用 --kind 或关键词查；不再列主题
+                                    不带 --kind：只列当前范围内用户确认的规则原句（全局在前、当前项目其次、其他项目最后；每个项目最多 1000 字），
+                                    按需的和放不下的规则全部进触发器行（编号 + 一句线索）；其余种类报条数，用 --kind 或关键词查；不再列主题
                                     带 --kind：列出该场景该种类的全部条目（含未确认；不和关键词、--archived 同用）
   ab get <id 前缀>… [--expand]      默认给原句、触发/场景、详情正文、可信状态与警示和用前核对；--expand 再展开为什么、否掉的方案、全部原话（带角色和时间）、归属/依据/锚点/代码证据、所属主题、双向关联、向量近邻和当时对话；
                                     编号可混用条目与主题（id 以 th 开头，列标题、范围和总结句，--expand 给全部句子和成员原句）；

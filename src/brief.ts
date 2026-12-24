@@ -17,14 +17,12 @@ export const BRIEF_SCENE_REST_MAX_CHARS = 3000;
 /** 其余条目每个场景被动注入的条数上限（Progressive Disclosure）。 */
 export const BRIEF_SCENE_MAX_RULES = 8;
 export const BRIEF_WORKER_GLOBAL_MAX_RULES = 8;
+/** 每个项目在一个阶段里最多给这么多字的规则全文；放不下的在按需触发器行留一句线索。 */
+const STAGE_PROJECT_RULES_MAX_CHARS = 1000;
+/** 按需线索的字数上限：要写到不打开也知道讲什么。 */
+const CUE_MAX_CHARS = 40;
 
 const SCENE_LABEL: Record<Scene, string> = { design: "设计", code: "开发", test: "测试", review: "review" };
-export const SCENE_TRIGGERS: Record<Scene, string> = {
-  design: "按需触发器：改表/DDL/MySQL索引→ab search \"767 字节索引\"；幂等/长事务→ab search \"短事务提交状态\"；模式准入→ab search \"三条全过\"。",
-  code: "按需触发器：跨层DTO/对象转换→ab search \"对象转换 MapStruct\"；用户报错文案→ab search \"报错说人话\"；连败两次→ab search \"连续两次修复\"；MySQL索引→ab search \"767 字节索引\"。",
-  test: "按需触发器：本地起实例防串流→ab search \"关闭服务注册\"；连测试环境配套跑真实E2E→ab search \"测试环境 配套\"；修失败测试→ab search \"放宽断言\"。",
-  review: "按需触发器：复核GPT系意见→ab search \"叠甲\"；事务/幂等边界→ab search \"短事务提交状态\"；检索可见性→ab search \"可见性最小单位\"。",
-};
 /** 场景段标题与“放不下”提示的预留字符（只在有场景规则时从通用段预算里扣）。 */
 const SCENE_OVERHEAD_RESERVE = 80;
 /** 规则段落较多时至少保留的基础字符预算，避免高信号待拍板展开把规则段挤死。 */
@@ -197,12 +195,38 @@ export function trustLegend(rows: readonly Proposition[]): string | null {
   return `没标注的条目是用户确认过的${code ? "；标（代码核验）的由模型核对代码后转正，没有人确认过" : ""}${corr ? "；标（跨会话印证）的是用户在多个会话里说过" : ""}${adopt ? "；标（实盘采纳）的是多次检索或注入后被实际采纳转正" : ""}。`;
 }
 
+/**
+ * 超出项目全文预算的用户规则（交给触发器行）。通用规则写在阶段技能里，ab 这边只留项目规则，每个项目单独算预算；
+ * 场景少的、新的优先给全文。全局规则和红线照给全文，不占预算。
+ */
+export function overflowStageRules(rows: readonly Proposition[]): Proposition[] {
+  const room = new Map<string, number>();
+  const overflow: Proposition[] = [];
+  const projectRules = rows
+    .filter((p) => isUserRule(p) && p.project_id !== null && !p.redline)
+    .sort((a, b) => a.scenes.length - b.scenes.length || b.seq - a.seq);
+
+  for (const p of projectRules) {
+    const left = room.get(p.project_id!) ?? STAGE_PROJECT_RULES_MAX_CHARS;
+    if (p.text.length > left) overflow.push(p);
+    else room.set(p.project_id!, left - p.text.length);
+  }
+  return overflow;
+}
+
+/** 一条按需条目的线索：触发词，没有就用原句的第一句。 */
+function cueOf(p: Proposition, trigger: string): string {
+  const cleaned = trigger.replace(/\s+/g, " ").replace(/^当/, "").replace(/时[。.]?$/, "").trim();
+  const chars = [...(cleaned || p.text.replace(/\s+/g, " ").trim().split(/[。；]/)[0])];
+  return chars.length > CUE_MAX_CHARS ? chars.slice(0, CUE_MAX_CHARS).join("") + "…" : chars.join("");
+}
+
 /** 触发行里别的按需条目最多补到几条。 */
 const SCENE_TRIGGER_FILL = 6;
 
 /**
- * 当前范围的按需（on_demand）场景条目拼成一行触发器。用户确认的规则排在前面、全列，没有触发词就用原句开头当线索；
- * 其余只列带触发词的，补到 6 条。一条都没有时回退默认提示。
+ * 当前范围的按需（on_demand）和放不下全文的场景条目拼成一行触发器。用户确认的规则排在前面、全列，没有触发词就用原句第一句当线索；
+ * 其余只列带触发词的，补到 6 条。一条都没有时返回空串。
  */
 export function buildSceneTriggerLine(onDemandInScope: readonly Proposition[], scenes: readonly Scene[]): string {
   const triggerOf = (p: Proposition): string => p.trigger ?? p.value?.scenario ?? "";
@@ -211,14 +235,8 @@ export function buildSceneTriggerLine(onDemandInScope: readonly Proposition[], s
     .sort((a, b) => (a.scenes.length - b.scenes.length) || (b.seq - a.seq));
   const userRules = matched.filter(isUserRule);
   const fill = matched.filter((p) => !isUserRule(p) && triggerOf(p)).slice(0, Math.max(0, SCENE_TRIGGER_FILL - userRules.length));
-  if (userRules.length + fill.length > 0) {
-    const cues = [...userRules, ...fill].map((p) => {
-      const raw = triggerOf(p).replace(/\s+/g, " ").replace(/^当/, "").replace(/时[。.]?$/, "").trim() || p.text.replace(/\s+/g, " ").trim();
-      return `[${short(p.id)}] ${[...raw].slice(0, 22).join("")}`;
-    });
-    return `按需触发器（命中场景先 ab get <id>）：${cues.join("；")}。`;
-  }
-  return [...new Set(scenes)].map((s) => SCENE_TRIGGERS[s]).filter(Boolean).join("\n");
+  const cues = [...userRules, ...fill].map((p) => `[${short(p.id)}] ${cueOf(p, triggerOf(p))}`);
+  return cues.length ? `按需触发器（命中场景先 ab get <id>）：${cues.join("；")}。` : "";
 }
 
 /** 冲突汇总（§8.13.7）：只数与本次 brief 范围（全局 + 当前项目）有关的冲突对，
@@ -413,9 +431,11 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
   // 带场景的条目改走场景段，各通用段只留不分场景的（§11.10，2026-12-01 起坑也能带场景）
   const generalRows = (s: Section): Proposition[] => s.rows.filter((p) => !p.scenes.length);
   const sceneTitle = scenes.length ? `场景规则与坑（${scenes.map((s) => SCENE_LABEL[s]).join("、")}）：` : "";
-  const sceneRows = scenes.length
+  const allSceneRows = scenes.length
     ? sections.flatMap((s) => s.rows.filter((p) => s.kinds.includes(p.kind) && p.scenes.some((x) => scenes.includes(x))))
     : [];
+  const overflow = overflowStageRules(allSceneRows);
+  const sceneRows = allSceneRows.filter((p) => !overflow.includes(p));
   if (scenes.length) head = head.slice(0, -1) + ` scene="${scenes.join(",")}">`;
   else {
     // 没给场景时只多一行索引（同一范围、全部种类计数；0 条的场景不列）
@@ -480,17 +500,15 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
     if (got.text) body.push(s.title + "\n" + got.text.trimEnd());
   });
   let sceneNote = "";
-  let sceneTrigger = "";
+  const sceneTrigger = scenes.length ? buildSceneTriggerLine([...onDemandInScope, ...overflow], scenes) : "";
   if (sceneRows.length) {
-    const rawTrigger = buildSceneTriggerLine(onDemandInScope, scenes);
-    const got = buildSceneSection(sceneRows, sceneTitle, scenes, rawTrigger, pointsFor[sections.length], used);
+    const got = buildSceneSection(sceneRows, sceneTitle, scenes, sceneTrigger, pointsFor[sections.length], used);
     if (got.text) body.push(got.text);
     sceneNote = got.note;
-    if (rawTrigger) sceneTrigger = rawTrigger;
   }
   const note = hidden ? noteFor(hidden) : "";
   const parts = [head, ...before, ...body, ...after, ...(note ? [note] : []), ...(sceneNote ? [sceneNote] : []), ...(sceneTrigger ? [sceneTrigger] : []), ...tails, ...(sceneScopeHint ? [sceneScopeHint] : [])];
-  const max = BRIEF_MAX_CHARS + (sceneRows.length ? BRIEF_SCENE_MAX_CHARS : 0);
+  const max = BRIEF_MAX_CHARS + (sceneRows.length || sceneTrigger ? BRIEF_SCENE_MAX_CHARS : 0);
   let out = parts.filter(Boolean).join("\n") + CLOSE;
   if (out.length > max) out = out.slice(0, max - 40) + "\n…已截断，用 ab search 查。\n</agentbrain>\n";
   // markUsed / inject_log 只记最终真出现的条目（硬截断兜底时可能丢掉尾部几条）

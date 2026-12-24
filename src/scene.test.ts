@@ -329,6 +329,57 @@ test("用户标成按需的规则：没有触发词也进触发行，全列且�
   }
 });
 
+test("本项目规则全文最多 1000 字：放不下的留一行线索，一条不丢；全局规则不占这个预算", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    const ap = s.ensureProject("alpha");
+    const global = [0, 1, 2, 3].map((i) => s.remember(null, "s", false, { kind: "rule", text: `全局长规则 ${i} ${"全".repeat(400)}`, confirmed: true, scenes: ["code"], source: src }));
+    const mine = [0, 1, 2, 3].map((i) => s.remember(ap, "s", false, { kind: "rule", text: `项目长规则 ${i}：${"细".repeat(400)}`, confirmed: true, scenes: ["code"], source: src }));
+    const used: string[] = [];
+    const out = brief(s, alpha, undefined, false, used, ["code"]);
+    const full = (id: string): boolean => out.includes(`- [${id.slice(0, 8)}] `);
+    for (const id of global) assert.ok(full(id), "全局规则照给全文");
+    assert.deepEqual(mine.map(full), [false, false, true, true], "新的两条给全文，再加一条就超 1000 字");
+    const cues = out.split("\n").find((l) => l.startsWith("按需触发器")) ?? "";
+    for (const id of mine.slice(0, 2)) assert.ok(cues.includes(`[${id.slice(0, 8)}] 项目长规则`), "放不下的进触发器行");
+    assert.ok(!used.includes(mine[0]) && used.includes(mine[3]), "只记给了全文的");
+  } finally {
+    s.close();
+  }
+});
+
+test("这个阶段只有按需的或放不下的规则时，线索行照样出现", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    const ap = s.ensureProject("alpha");
+    const onDemand = s.remember(null, "s", false, { kind: "rule", text: "只标了按需的规则", confirmed: true, for_workers: true, scenes: ["code"], on_demand: true, source: src });
+    const huge = s.remember(ap, "s", false, { kind: "rule", text: `一条就超预算：${"细".repeat(1200)}`, confirmed: true, scenes: ["test"], source: src });
+    for (const worker of [false, true]) {
+      assert.ok(brief(s, alpha, undefined, worker, [], ["code"]).includes(`[${onDemand.slice(0, 8)}] 只标了按需的规则`));
+      assert.ok(brief(s, alpha, undefined, worker, [], ["test"]).includes(`[${huge.slice(0, 8)}] 一条就超预算`));
+      assert.doesNotMatch(brief(s, alpha, undefined, worker, [], ["review"]), /按需触发器/);
+    }
+  } finally {
+    s.close();
+  }
+});
+
+test("按需线索写到看得懂：取第一句，最多 40 字，截断的带省略号", () => {
+  const s = new Store(":memory:", ":memory:");
+  try {
+    const add = (text: string): string => s.remember(null, "s", false, { kind: "rule", text, confirmed: true, scenes: ["code"], on_demand: true, source: src }).slice(0, 8);
+    const short = add("不再需要的 worktree（含子代理留下的）要及时删，连同临时分支。干净且已合入的直接删");
+    const long = add(`一句话没有标点${"长".repeat(60)}`);
+    s.remember(null, "s", false, { kind: "rule", text: "常驻规则", confirmed: true, scenes: ["code"], source: src });
+    const cues = brief(s, alpha, undefined, false, [], ["code"]).split("\n").find((l) => l.startsWith("按需触发器")) ?? "";
+    assert.ok(cues.includes(`[${short}] 不再需要的 worktree（含子代理留下的）要及时删，连同临时分支`), cues);
+    assert.ok(cues.includes(`[${long}] 一句话没有标点${"长".repeat(33)}…`), cues);
+    assert.doesNotMatch(cues, /干净且已合入/);
+  } finally {
+    s.close();
+  }
+});
+
 test("只有用户确认的规则不受上限；代码核验转正的规则和坑一样按 8 条补位", () => {
   const s = new Store(":memory:", ":memory:");
   try {
