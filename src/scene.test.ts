@@ -371,12 +371,14 @@ test("按需线索写到看得懂：取第一句，最多 40 字，截断的带�
     const short = add("不再需要的 worktree（含子代理留下的）要及时删，连同临时分支。干净且已合入的直接删");
     const bang = add("禁止直接操作生产库！需要验证时用测试库");
     const long = add(`一句话没有标点${"长".repeat(60)}`);
+    const dot = add("改 src/cli.ts 前先跑测试. Run checks first");
     s.remember(null, "s", false, { kind: "rule", text: "常驻规则", confirmed: true, scenes: ["code"], source: src });
     const cues = brief(s, alpha, undefined, false, [], ["code"]).split("\n").find((l) => l.startsWith("按需触发器")) ?? "";
     assert.ok(cues.includes(`[${short}] 不再需要的 worktree（含子代理留下的）要及时删，连同临时分支`), cues);
     assert.ok(cues.includes(`[${long}] 一句话没有标点${"长".repeat(33)}…`), cues);
     assert.ok(cues.includes(`[${bang}] 禁止直接操作生产库；`) || cues.includes(`[${bang}] 禁止直接操作生产库。`), cues);
-    assert.doesNotMatch(cues, /干净且已合入|需要验证时/);
+    assert.ok(cues.includes(`[${dot}] 改 src/cli.ts 前先跑测试`), cues);
+    assert.doesNotMatch(cues, /干净且已合入|需要验证时|Run checks/);
   } finally {
     s.close();
   }
