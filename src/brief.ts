@@ -219,7 +219,7 @@ export function overflowStageRules(rows: readonly Proposition[]): Proposition[] 
 /** 一条按需条目的线索：触发词，没有就用原句的第一句。 */
 function cueOf(p: Proposition, trigger: string): string {
   const cleaned = trigger.replace(/\s+/g, " ").replace(/^当/, "").replace(/时[。.]?$/, "").trim();
-  const chars = [...(cleaned || p.text.replace(/\s+/g, " ").trim().split(/[。！？!?]/)[0])];
+  const chars = [...(cleaned || p.text.replace(/\s+/g, " ").trim().split(/[。！？!?]|\.(?=\s|$)/)[0])];
   return chars.length > CUE_MAX_CHARS ? chars.slice(0, CUE_MAX_CHARS).join("") + "…" : chars.join("");
 }
 
