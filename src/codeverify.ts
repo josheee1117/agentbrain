@@ -236,6 +236,11 @@ verified、holds 和 contradicted 必须给证据：文件证据写 {"path":"仓
 
 最后只输出一个 JSON 对象：{"verdict":"verified|holds|contradicted|not_verifiable|inconclusive","evidence":[…]}`;
 
+/** 查了一长串代码之后，模型常忘了开头的格式要求，自己编一套字段，整条作废；收尾时再写一遍。 */
+const FINAL_ASK = `工具额度已用完，不能再查。根据已经查到的内容，现在只输出一个 JSON 对象，字段名和取值照抄，不要换成别的字段：
+{"verdict":"verified|holds|contradicted|not_verifiable|inconclusive","evidence":[{"path":"仓库内相对路径","line_start":行号,"line_end":行号,"quote":"逐字照抄的 4 到 200 字"}]}
+verdict 只能是这五个英文词之一；查到的不够下结论就写 inconclusive，evidence 写 []。`;
+
 export const VERIFY_PROMPT_VERSION = promptVersion(SYSTEM);
 
 export interface VerifyResult {
@@ -262,7 +267,7 @@ export async function verifyProposition(chat: Chat, tools: RepoTools, prop: Prop
   let final: ChatMessage | null = null;
   for (let round = 0; round <= MAX_TOOL_CALLS; round++) {
     const exhausted = calls >= MAX_TOOL_CALLS || total >= MAX_TOTAL_TOOL_CHARS;
-    if (exhausted) messages.push({ role: "user", content: "工具额度已用完，现在只输出结论 JSON。" });
+    if (exhausted) messages.push({ role: "user", content: FINAL_ASK });
     const r = await chat(messages, exhausted ? { json: true } : { tools: TOOLS });
     rounds++;
     tokens += r.tokens;

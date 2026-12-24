@@ -19,7 +19,7 @@ import { CITE_CHECK_BUDGET_MS, citationStates } from "./citecheck.ts";
 import { ancestors, detectHost, locateTranscript, pickHost } from "./host.ts";
 import type { Detection } from "./host.ts";
 import { isRegistryHome, loadRegistry, registryDir, resolveProject, type RegistryEntry } from "./registry.ts";
-import { chatChain, chatClient, loadChatConfig, WorkFailure, type Chat } from "./llm.ts";
+import { chatChain, chatClient, hasVerifyConfig, loadChatConfig, loadVerifyConfig, WorkFailure, type Chat, type ChatConfig } from "./llm.ts";
 import { GitRefRepoTools, RepoTools, verifyProposition, VERIFY_PROMPT_VERSION } from "./codeverify.ts";
 import { allowedTranscript } from "./transcript-file.ts";
 import { formatBackfill, runRelateBackfill } from "./relate-backfill.ts";
@@ -1489,7 +1489,7 @@ async function runVerifyChanged(store: Store, project: string, values: VerifyFla
   let holder: string | null = null;
   try {
     const deps = values.run ? workDeps(store) : null;
-    if (deps && "error" in deps.chat) throw new Error(`核验模型不可用：${deps.chat.message}`);
+    if (deps?.verifyChat && "error" in deps.verifyChat) throw new Error(`核验模型不可用：${deps.verifyChat.message}`);
     holder = values.run ? intake.acquireLease(store.workDb, new Date()) : null;
     if (values.run && !holder) throw new Error("后台 work 正在运行，租约忙，请稍后重试");
     result = scanChangedProject(store, entry, { ref: values.ref, dryRun: !!values["dry-run"], now: new Date() });
@@ -1518,9 +1518,9 @@ async function runVerifyChanged(store: Store, project: string, values: VerifyFla
   else kickIfPending(store);
 }
 
-/** 核验模型底链：读 <home>/extract.json 和钥匙串。 */
+/** 核验模型底链：读 <home>/verify.json（没有就用 extract.json）和钥匙串。 */
 function verifyChatBase(): { chat: Chat; model: string } {
-  const cfg = loadChatConfig(home());
+  const cfg = loadVerifyConfig(home());
   if ("error" in cfg) die(`核验模型配置不可用：${cfg.error}`);
   const base = chatChain(cfg, readKey, (c, k) => chatClient(c, k, undefined));
   if ("error" in base) die(`核验模型不可用：${base.message}`);
@@ -1538,7 +1538,7 @@ function trackingVerifyChat(base: Chat, initialModel: string): { chat: Chat; mod
   return { chat, model: () => model };
 }
 
-/** 核验模型客户端：读 <home>/extract.json 和钥匙串，返回 chat 与最近一次回话的模型名。 */
+/** 核验模型客户端：返回 chat 与最近一次回话的模型名。 */
 function verifyChatClient(): { chat: Chat; model: () => string } {
   const base = verifyChatBase();
   return trackingVerifyChat(base.chat, base.model);
@@ -2683,14 +2683,17 @@ function titlerDeps(): Pick<WorkDeps, "titler" | "titlerError"> {
   return t === null ? {} : "error" in t ? { titlerError: t.error } : { titler: t };
 }
 
+/** 主渠道与备用渠道串成一条链；备用渠道读不到 key 就跳过它（chatChain 负责）。 */
+function connectChat(cfg: ChatConfig | { error: string }): WorkDeps["chat"] {
+  return "error" in cfg ? { error: "no_config", message: cfg.error } : chatChain(cfg, readKey, (c, k) => chatClient(c, k, undefined));
+}
+
 function workDeps(store: Store, afterRelease?: () => void): WorkDeps {
-  const cfg = loadChatConfig(home());
-  // 主渠道与备用渠道串成一条链；备用渠道读不到 key 就跳过它（chatChain 负责）
-  const chat: WorkDeps["chat"] = "error" in cfg ? { error: "no_config", message: cfg.error } : chatChain(cfg, readKey, (c, k) => chatClient(c, k, undefined));
   return {
     store,
     now: () => new Date(),
-    chat,
+    chat: connectChat(loadChatConfig(home())),
+    verifyChat: connectChat(loadVerifyConfig(home())),
     embedder: createEmbedder().embedder,
     registry: loadRegistry(),
     registryDir: registryDir(),
@@ -3017,6 +3020,7 @@ function cmdStatus(argv: string[] = []): void {
       embedder,
       embedReason: reason,
       chatConfig: loadChatConfig(home()),
+      ...(hasVerifyConfig(home()) ? { verifyConfig: loadVerifyConfig(home()) } : {}),
       now: new Date(),
       code: codeVersion(),
     }));

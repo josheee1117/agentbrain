@@ -7,7 +7,7 @@
  */
 import { sanitize } from "./sanitize.ts";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { KEYCHAIN_SERVICE, loadEmbedConfig } from "./embed.ts";
 
@@ -93,8 +93,15 @@ export function parseRetryAfterMs(header: string | null, body: string | undefine
   return Math.round(Number(m[1]) * mult);
 }
 
-export function loadChatConfig(home: string): ChatConfig | { error: string } {
-  const path = join(home, "extract.json");
+/** 核对代码用的模型：有 verify.json 就只看它（写坏了报错，不退回），没有才沿用 extract.json。 */
+export function loadVerifyConfig(home: string): ChatConfig | { error: string } {
+  return hasVerifyConfig(home) ? loadChatConfig(home, "verify.json") : loadChatConfig(home);
+}
+
+export const hasVerifyConfig = (home: string): boolean => existsSync(join(home, "verify.json"));
+
+export function loadChatConfig(home: string, file = "extract.json"): ChatConfig | { error: string } {
+  const path = join(home, file);
   let o: { model?: unknown; baseUrl?: unknown; keyService?: unknown; extraBody?: unknown; fallbacks?: unknown };
   try {
     o = JSON.parse(readFileSync(path, "utf8")) as typeof o;

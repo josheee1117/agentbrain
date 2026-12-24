@@ -122,6 +122,8 @@ export interface StatusContext {
   embedder: Embedder | null;
   embedReason: string | null;
   chatConfig: ChatConfig | { error: string };
+  /** 核对代码单独配了模型（verify.json）时才有。 */
+  verifyConfig?: ChatConfig | { error: string };
   now: Date;
   /** 当前这份代码的提交与未提交改动（cli 给；拿不到为 null）。 */
   code?: CodeVersion | null;
@@ -155,7 +157,7 @@ function chatLine(cfg: StatusContext["chatConfig"]): string {
   return `${chain}（key: 钥匙串 ${cfg.keyService}）`;
 }
 
-function sedimentLines(store: Store, cfg: StatusContext["chatConfig"], now: Date): string[] {
+function sedimentLines(store: Store, { chatConfig: cfg, verifyConfig, now }: StatusContext): string[] {
   const st = intake.stats(store.workDb, now);
   const props = [...store.project().props.values()];
   const auto = props.filter((p) => p.origin === "extract");
@@ -171,6 +173,7 @@ function sedimentLines(store: Store, cfg: StatusContext["chatConfig"], now: Date
     `  到期待复审: ${reviewList(props, store.used(), now, sourceClock()).length}（ab review 查看，ab view 里标"到期待复审"；不会自动归档）`,
     `  关系未判定积压（§9.4.4）: ${props.filter((p) => p.unreconciled && p.state === "active").length}`,
     `  抽取模型: ${chatLine(cfg)}；上次运行 ${st.lastRun ?? "从未"}，上次成功 ${st.lastSuccess ?? "从未"}；租约被接管 ${st.leaseTakeovers} 次`,
+    ...(verifyConfig ? [`  核验模型: ${chatLine(verifyConfig)}`] : []),
   ];
 }
 
@@ -292,6 +295,7 @@ export function statusReport(store: Store, ctx: StatusContext): string {
       schema.readOnly ? `库版本 ${schema.version} 比代码支持的 ${schema.supported} 新：这份代码只能读不能写，先更新 ab 的代码` : "",
       proj.unknown ? `库里有 ${proj.unknown} 条这份代码不认识的事件，它们没有生效：更新 ab 的代码` : "",
       "error" in ctx.chatConfig ? `抽取模型不可用（${ctx.chatConfig.error}）：后台不会从新会话里抽取记忆` : "",
+      ctx.verifyConfig && "error" in ctx.verifyConfig ? `核验模型不可用（${ctx.verifyConfig.error}）：记忆不会和代码核对` : "",
       recentFailed ? `近 7 天有 ${recentFailed} 个窗口抽取失败，这些对话没有抽取：原因看下面"失败窗口"` : "",
       !last ? "还没有备份：ab backup" : ctx.now.getTime() - last.at.getTime() > BACKUP_STALE_MS ? `最近一次备份是 ${ago(last.at, ctx.now)}：ab backup（ab work --sweep 每天会自动做，没做说明巡检没在跑）` : "",
       code?.dirty ? `代码有 ${code.dirty} 个文件没提交：后台任务和钩子跑的就是这份没提交的代码` : "",
@@ -325,7 +329,7 @@ export function statusReport(store: Store, ctx: StatusContext): string {
         `知识标题: 近 7 天改标题 ${titling.changed} 次，标题失败 ${titling.failed} 次`,
         `主题总结: 应有 ${summary.should} 个，已有 ${summary.have} 个；近 30 天给出 ${summary.delivered} 次，之后打开原条目 ${summary.openedPct}%，引用 ${summary.citedPct}%；抽查 ${summary.checked} 条：够用 ${summary.enough} / 要打开 ${summary.dive} / 看不出 ${summary.miss} / 说错 ${summary.wrong}`,
         ...(summary.wrongThemes.length ? [`说错的主题: ${summary.wrongThemes.join("、")}`] : []),
-        ...sedimentLines(store, ctx.chatConfig, ctx.now),
+        ...sedimentLines(store, ctx),
         ...probLines,
         ...orphanLines,
         `store: ${ctx.storeHome}`,

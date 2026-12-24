@@ -173,6 +173,16 @@ test("not_verifiable 原样返回；工具额度用完后强制收尾", async ()
   assert.equal(r.verdict, "inconclusive");
 });
 
+test("工具额度用完后的最后一问重新写明输出格式：结论五选一、证据字段", async () => {
+  let last = "";
+  const chat: Chat = async (msgs, opts) => {
+    if (!opts?.tools) { last = msgs.at(-1)!.content ?? ""; return { message: { role: "assistant", content: '{"verdict":"inconclusive","evidence":[]}' }, tokens: 1 }; }
+    return { message: { role: "assistant", content: null, tool_calls: [{ id: "c", type: "function", function: { name: "list_dir", arguments: "{}" } }] }, tokens: 1 };
+  };
+  await verifyProposition(chat, tools, { id: "x", kind: "pitfall", text: "t" } as Proposition);
+  for (const w of ["verdict", "verified", "holds", "contradicted", "not_verifiable", "inconclusive", "evidence", "line_start", "quote"]) assert.ok(last.includes(w), `最后一问缺 ${w}：${last}`);
+});
+
 test("§8.11.3 note 核验：body 送检，模型能对 body 里的断言给证据", async () => {
   const withBody = { ...prop, kind: "note", text: "向量门槛与存储位置", body: "VEC_MIN_SIM 定义在 store.ts，值是 0.45。" } as unknown as Proposition;
   const chat = scripted([

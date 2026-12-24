@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Store, type Embedder } from "./store.ts";
-import type { Chat, ChatMessage } from "./llm.ts";
+import { WorkFailure, type Chat, type ChatMessage } from "./llm.ts";
 import { relateInput, type MemberBody, type RememberBody } from "./l2.ts";
 import { knowledgeTodo, publishKnowledge } from "./knowledge.ts";
 import * as intake from "./intake.ts";
@@ -327,6 +327,35 @@ test("关系判到一半撞墙钟：还有没判的草稿，巡检不归档任�
   e.store.close();
 });
 
+test("核对代码单独配了模型：核验只问它、事件记它的名字，关系和主题仍用抽取模型", async () => {
+  const e = env();
+  const { ids } = await e.primed(1);
+  e.enqueue(ids);
+  const main = fakeChat(CONTRADICTED), verify = fakeChat(CONTRADICTED);
+  e.put("新草稿 VEC_MIN_SIM");
+  await runWorkDrain({ ...e.deps(main), verifyChat: { chat: verify, model: "verify-llm" } }, SWEEP);
+  assert.equal(main.verifyCalls, 0);
+  assert.ok(verify.verifyCalls >= 1);
+  assert.equal(verify.otherCalls, 0);
+  assert.ok(main.otherCalls >= 1);
+  assert.deepEqual([...new Set(e.events("verify").map((x) => x.body.model))], ["verify-llm"]);
+  e.store.close();
+});
+
+test("核对代码的渠道登录失效（401）：第一条就停，不逐条空报；归档和其余步骤照做", async () => {
+  const e = env();
+  const { ids } = await e.primed(4);
+  e.enqueue(ids);
+  let calls = 0;
+  const dead: Chat = async () => { calls++; const f = new WorkFailure("http_error", "模型接口 HTTP 401: 登录失效"); f.status = 401; throw f; };
+  const r = await runWorkDrain({ ...e.deps(fakeChat(CONTRADICTED)), verifyChat: { chat: dead, model: "dead" } }, SWEEP);
+  assert.equal(calls, 1);
+  assert.equal(r.verify.errors, 1);
+  assert.equal(intake.queuedReverify(e.store.workDb).size, 4, "都留在队里，登录恢复后再核");
+  assert.ok(r.lifecycle);
+  e.store.close();
+});
+
 test("关系排空干净做完：巡检照常跑生命周期（满 30 天零采纳的草稿归档）", async () => {
   const e = env();
   e.put("一条无关紧要的草稿 VEC_MIN_SIM");
@@ -545,4 +574,24 @@ test("ab verify <id> 写下结论后 work_requested_seq 前进；没写事件（
   assert.equal(r.code, 0, r.err);
   assert.ok(c.requestedWork() > before, "写下核验结论后登记有活");
   await c.settled();
+});
+
+test("有 verify.json 时 ab verify <id> 用它的模型；写坏了直接报错，不悄悄退回 extract.json", async () => {
+  const c = cliEnv();
+  const { a } = c.seeded();
+  const file = join(c.home, "verify.json");
+  writeFileSync(file, JSON.stringify({ baseUrl: `http://127.0.0.1:${port}/v1`, model: "verify-llm" }));
+  c.changeCode();
+  verdictOf = () => CONTRADICTED_CLI;
+  const r = await c.ab(["verify", a]);
+  assert.equal(r.code, 0, r.err);
+  const models = c.peek((s) => (s.workDb.prepare("SELECT body FROM events WHERE kind='verify' ORDER BY seq").all() as { body: string }[]).map((x) => JSON.parse(x.body).model));
+  assert.equal(models.at(-1), "verify-llm");
+  assert.match((await c.ab(["status"])).out, /核验模型: verify-llm @ 127\.0\.0\.1/);
+
+  writeFileSync(file, "{");
+  const bad = await c.ab(["verify", a]);
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.err, /verify\.json/);
+  assert.match((await c.ab(["status"])).out, /核验模型不可用/);
 });

@@ -43,7 +43,7 @@
 ## Gotchas
 - 手工写命令现在会在后台拉 `ab work --drain`：在隔离环境里跑 `ab remember` 等命令后，要等 `work_meta` 的 `work_requested_seq` 追平 `work_done_seq` 且租约放掉，再数行或拷库（模型没配时这个进程立即退出，标记留着）
 - 会话一律写成 `host:<session_id>`，首个冒号之后整段都算 session id（子代理 id 带冒号也能用）；`capture` / `work --session` / `remember --from-worker` 各自的报错文案不同，都不接受未知宿主或空 id
-- 真实的抽取沉淀和代码核验依赖远程大模型 API key（`~/.agentbrain/extract.json`）
+- 真实的抽取沉淀依赖远程大模型 API key（`~/.agentbrain/extract.json`）；代码核验有 `verify.json` 就只用它（写法同 extract.json，写坏了报错、不退回），没有才用 `extract.json`；核验渠道登录失效（401/403）或限流时本轮停在第一条，条目留队
 - 本地无真实 key 时真实模型调用受限，通过 `--dry-run` 验证调度与积压扫描逻辑。429 封顶、被越过的延后行退出、Codex 换文件后续切，都用 `src/work.test.ts` 覆盖。真实额度恢复未在本技能里跑
 - 自动抽取和 agent 自记都直接写成有效的未确认条目（不再进候选区），代码核验转正或用户 confirm 才变已确认
 - `.jsonl.zst` 只在 Codex 会话目录里被放行（§7.6）；Claude、Pi 的压缩文件照旧拒绝。全文解压上限 256 MB；开头只读压缩文件前 256 KB，与全文共用 256 MB 解压上限，按字节截取。坏文件不阻断扫描，缺失文件报 source_unavailable，进度不动。`--dry-run` 不写库，处理和来源展开不改登记路径。回归测试在 `src/transcript-file.test.ts` 和 `src/work.test.ts`。

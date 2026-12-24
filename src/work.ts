@@ -79,6 +79,8 @@ export interface WorkDeps {
   now: () => Date;
   /** 模型不可用时为 { error }，worker 把窗口延后，不当成"没有可记的"。 */
   chat: { chat: Chat; model: string } | { error: WorkError; message: string };
+  /** 核对代码单独用的模型；不给就用 chat。 */
+  verifyChat?: WorkDeps["chat"];
   embedder: Embedder | null;
   registry: RegistryEntry[];
   registryDir: string;
@@ -1860,7 +1862,7 @@ function seenVerify(db: DatabaseSync, id: string): boolean {
   return !!last && !last.outcome.startsWith("error:");
 }
 
-export type VerifyDeps = Pick<WorkDeps, "store" | "chat" | "now">;
+export type VerifyDeps = Pick<WorkDeps, "store" | "chat" | "verifyChat" | "now">;
 export type VerifyRunResult = WorkReport["verify"] & { problems: string[] };
 const queueEligible = (p: Proposition) =>
   p.state === "active" &&
@@ -1880,8 +1882,8 @@ type VerifyLimits = { limit?: number; deadline?: Date };
  */
 async function verifyCandidates(deps: VerifyDeps, report: Pick<WorkReport, "verify" | "problems">, holder: string, todo: Proposition[], toolsFor: (p: Proposition) => GitRefRepoTools | null, limits: VerifyLimits = {}): Promise<VerifyRun> {
   const out: VerifyRun = { wrote: false };
-  if ("error" in deps.chat) return out;
-  const baseChat = deps.chat;
+  const baseChat = deps.verifyChat ?? deps.chat;
+  if ("error" in baseChat) return out;
   const db = deps.store.workDb;
   const queued = intake.queuedReverify(db);
   let tried = 0;
@@ -1915,7 +1917,7 @@ async function verifyCandidates(deps: VerifyDeps, report: Pick<WorkReport, "veri
       intake.recordVerify(db, p.id, head, `error:${e instanceof WorkFailure ? e.code : "network"}`, deps.now());
       report.verify.errors++;
       problem(report, "代码核验", `[${p.id.slice(0, 8)}] ${e instanceof WorkFailure ? e.code : "network"}: ${failureDetail(e)}`);
-      if (e instanceof WorkFailure && e.code === "http_429") break;
+      if (e instanceof WorkFailure && (e.code === "http_429" || authFailed(e))) break;
       continue;
     }
     intake.spend(db, deps.now(), result.rounds, result.tokens);
@@ -1950,7 +1952,7 @@ export async function verifyQueuedForProject(deps: VerifyDeps, entry: RegistryEn
 
 /** 巡检的核验：入队项优先；首次未确认核验含未核出代码证据的坑、事实和决定（决定不自动转正）。一次最多 MAX_VERIFY_PER_RUN 条。 */
 async function verifyPass(deps: WorkDeps, report: WorkReport, holder: string, opts: VerifyLimits = {}): Promise<VerifyRun> {
-  if ("error" in deps.chat) return { wrote: false };
+  if ("error" in (deps.verifyChat ?? deps.chat)) return { wrote: false };
   const db = deps.store.workDb;
   const names = new Map(deps.store.listProjects().map(p => [p.id, p.name]));
   const queued = intake.queuedReverify(db);
