@@ -369,12 +369,14 @@ test("按需线索写到看得懂：取第一句，最多 40 字，截断的带�
   try {
     const add = (text: string): string => s.remember(null, "s", false, { kind: "rule", text, confirmed: true, scenes: ["code"], on_demand: true, source: src }).slice(0, 8);
     const short = add("不再需要的 worktree（含子代理留下的）要及时删，连同临时分支。干净且已合入的直接删");
+    const bang = add("禁止直接操作生产库！需要验证时用测试库");
     const long = add(`一句话没有标点${"长".repeat(60)}`);
     s.remember(null, "s", false, { kind: "rule", text: "常驻规则", confirmed: true, scenes: ["code"], source: src });
     const cues = brief(s, alpha, undefined, false, [], ["code"]).split("\n").find((l) => l.startsWith("按需触发器")) ?? "";
     assert.ok(cues.includes(`[${short}] 不再需要的 worktree（含子代理留下的）要及时删，连同临时分支`), cues);
     assert.ok(cues.includes(`[${long}] 一句话没有标点${"长".repeat(33)}…`), cues);
-    assert.doesNotMatch(cues, /干净且已合入/);
+    assert.ok(cues.includes(`[${bang}] 禁止直接操作生产库；`) || cues.includes(`[${bang}] 禁止直接操作生产库。`), cues);
+    assert.doesNotMatch(cues, /干净且已合入|需要验证时/);
   } finally {
     s.close();
   }
@@ -398,19 +400,19 @@ test("只有用户确认的规则不受上限；代码核验转正的规则和�
   }
 });
 
-test("场景段硬上限 7000 字：用户确认规则太多也截，并写明少了几条", () => {
+test("场景段全文上限 7000 字：放不下的用户规则改成线索，一条都不能只剩个数", () => {
   const s = new Store(":memory:", ":memory:");
   try {
     for (let i = 0; i < 30; i++) {
       s.remember(null, "s", false, { kind: "rule", text: `长规则 ${i} ${"细".repeat(300)}`, confirmed: true, scenes: ["code"], source: src });
     }
     const out = brief(s, alpha, undefined, false, [], ["code"]);
-    assert.ok(out.length <= BRIEF_MAX_CHARS + BRIEF_SCENE_MAX_CHARS, `总长 ${out.length}`);
-    const note = /场景还有 (\d+) 条放不下，用 ab search --scene code 查。/.exec(out);
-    assert.ok(note, out.slice(-300));
+    const cues = out.split("\n").find((l) => l.startsWith("按需触发器")) ?? "";
+    assert.ok(out.length <= BRIEF_MAX_CHARS + BRIEF_SCENE_MAX_CHARS + cues.length, `总长 ${out.length}`);
     const shown = (out.match(/^- \[[0-9a-f]{8}\]/gm) ?? []).length;
     assert.ok(shown > 0 && shown < 30, `shown=${shown}`);
-    assert.equal(shown + Number(note![1]), 30);
+    assert.equal(shown + (cues.match(/\[[0-9a-f]{8}\]/g) ?? []).length, 30, "全文加线索正好是全部 30 条");
+    assert.doesNotMatch(out, /条放不下|已截断/);
   } finally {
     s.close();
   }

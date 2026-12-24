@@ -140,7 +140,7 @@ export function unlistedProjectsLine(rows: readonly Proposition[], projectNames:
   return per.length ? `各项目自己的规则没列：${per.join("、")}；${how}` : "";
 }
 
-/** 场景段：先全列用户确认的规则（不受 8 条上限），再用原 8 条 / 3000 字预算补其余条目；整段硬上限 7000 字。 */
+/** 场景段：先列用户确认的规则（不受 8 条上限），再用原 8 条 / 3000 字预算补其余条目；整段硬上限 7000 字，放不下的用户规则从 dropped 交回去写成线索。 */
 function buildSceneSection(
   sceneRows: Proposition[],
   sceneTitle: string,
@@ -148,33 +148,34 @@ function buildSceneSection(
   rawTrigger: string,
   points: PointRow[],
   used: string[],
-): { text: string; note: string } {
+): { text: string; note: string; dropped: Proposition[] } {
   const triggerCost = rawTrigger ? rawTrigger.length + 2 : 0;
   const hardBudget = Math.max(0, BRIEF_SCENE_MAX_CHARS - sceneTitle.length - 1 - triggerCost - SCENE_OVERHEAD_RESERVE);
-  const userRuleIds = new Set(sceneRows.filter(isUserRule).map((p) => p.id));
-  const userRules = sceneRows.filter((p) => userRuleIds.has(p.id)).map(rowCandidate).sort(byCandidateOrder(true));
+  const userRules = sceneRows.filter(isUserRule);
+  const userRuleIds = new Set(userRules.map((p) => p.id));
   const restRows = sceneRows.filter((p) => !userRuleIds.has(p.id));
   const scenePoints = points.filter((r) => !r.cites.some((c) => userRuleIds.has(c.id)));
   const sceneCovered = new Set(scenePoints.flatMap((r) => r.cites.map((c) => c.id)));
   let text = "";
   let usedLen = 0;
-  let hidden = 0;
-  for (const c of userRules) {
-    if (usedLen + c.line.length > hardBudget) { hidden++; continue; }
+  const shown = new Set<string>();
+  for (const c of userRules.map(rowCandidate).sort(byCandidateOrder(true))) {
+    if (usedLen + c.line.length > hardBudget) continue;
     text += c.line;
     usedLen += c.line.length;
-    used.push(...c.ids);
+    c.ids.forEach((id) => shown.add(id));
   }
+  used.push(...shown);
   const restBudget = Math.min(
     Math.max(0, BRIEF_SCENE_REST_MAX_CHARS - sceneTitle.length - 1 - SCENE_OVERHEAD_RESERVE - triggerCost),
     Math.max(0, hardBudget - usedLen),
   );
   const got = lines(restRows, ["rule", "pitfall"], restBudget, used, BRIEF_SCENE_MAX_RULES, true, scenePoints, sceneCovered);
-  hidden += got.hidden;
   text += got.text;
   return {
     text: text ? sceneTitle + "\n" + text.trimEnd() : "",
-    note: hidden ? `场景还有 ${hidden} 条放不下，用 ab search --scene ${scenes.join(",")} 查。` : "",
+    note: got.hidden ? `场景还有 ${got.hidden} 条放不下，用 ab search --scene ${scenes.join(",")} 查。` : "",
+    dropped: userRules.filter((p) => !shown.has(p.id)),
   };
 }
 
@@ -196,7 +197,7 @@ export function trustLegend(rows: readonly Proposition[]): string | null {
 }
 
 /**
- * 超出项目全文预算的用户规则（交给触发器行）。通用规则写在阶段技能里，ab 这边只留项目规则，每个项目单独算预算；
+ * 超出项目全文预算的用户规则（交给触发器行）。预算按规则原文算，不含编号和标记。通用规则写在阶段技能里，ab 这边只留项目规则，每个项目单独算预算；
  * 场景少的、新的优先给全文。全局规则和红线照给全文，不占预算。
  */
 export function overflowStageRules(rows: readonly Proposition[]): Proposition[] {
@@ -217,7 +218,7 @@ export function overflowStageRules(rows: readonly Proposition[]): Proposition[] 
 /** 一条按需条目的线索：触发词，没有就用原句的第一句。 */
 function cueOf(p: Proposition, trigger: string): string {
   const cleaned = trigger.replace(/\s+/g, " ").replace(/^当/, "").replace(/时[。.]?$/, "").trim();
-  const chars = [...(cleaned || p.text.replace(/\s+/g, " ").trim().split(/[。；]/)[0])];
+  const chars = [...(cleaned || p.text.replace(/\s+/g, " ").trim().split(/[。！？!?]/)[0])];
   return chars.length > CUE_MAX_CHARS ? chars.slice(0, CUE_MAX_CHARS).join("") + "…" : chars.join("");
 }
 
@@ -500,15 +501,21 @@ export function brief(store: Store, cwd: string, projectName: string | undefined
     if (got.text) body.push(s.title + "\n" + got.text.trimEnd());
   });
   let sceneNote = "";
-  const sceneTrigger = scenes.length ? buildSceneTriggerLine([...onDemandInScope, ...overflow], scenes) : "";
+  let max = BRIEF_MAX_CHARS + (scenes.length ? BRIEF_SCENE_MAX_CHARS : 0);
+  const cueRows = [...onDemandInScope, ...overflow];
+  let sceneTrigger = scenes.length ? buildSceneTriggerLine(cueRows, scenes) : "";
   if (sceneRows.length) {
     const got = buildSceneSection(sceneRows, sceneTitle, scenes, sceneTrigger, pointsFor[sections.length], used);
     if (got.text) body.push(got.text);
     sceneNote = got.note;
+
+    if (got.dropped.length) {
+      sceneTrigger = buildSceneTriggerLine([...cueRows, ...got.dropped], scenes);
+      max += sceneTrigger.length; // 线索不能被末尾截断吃掉
+    }
   }
   const note = hidden ? noteFor(hidden) : "";
   const parts = [head, ...before, ...body, ...after, ...(note ? [note] : []), ...(sceneNote ? [sceneNote] : []), ...(sceneTrigger ? [sceneTrigger] : []), ...tails, ...(sceneScopeHint ? [sceneScopeHint] : [])];
-  const max = BRIEF_MAX_CHARS + (sceneRows.length || sceneTrigger ? BRIEF_SCENE_MAX_CHARS : 0);
   let out = parts.filter(Boolean).join("\n") + CLOSE;
   if (out.length > max) out = out.slice(0, max - 40) + "\n…已截断，用 ab search 查。\n</agentbrain>\n";
   // markUsed / inject_log 只记最终真出现的条目（硬截断兜底时可能丢掉尾部几条）
