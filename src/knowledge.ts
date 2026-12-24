@@ -217,11 +217,16 @@ export function titleWork(proj: Projection, themeId: string): { title: string; m
  * 带 `title`（标题模型的结果，调用在事务之外）时，事务里重新算一遍草稿，basis 和 groups 和 `snapshot` 一致才写，
  * 不一致返回 outcome "stale"、什么都不写（主题保持脏，下一轮再来）。
  */
-export function publishKnowledge(store: Store, themeId: string, opts: { fence: (tx: DatabaseSync) => void; run?: string; title?: { change: TitleChange; snapshot: DraftSnapshot }; summary?: { change: SummaryChange; snapshot: DraftSnapshot } }): KnowledgeResult {
+export function publishKnowledge(store: Store, themeId: string, opts: { fence: (tx: DatabaseSync) => void; run?: string; title?: { change: TitleChange; snapshot: DraftSnapshot }; summary?: { change: SummaryChange; snapshot: DraftSnapshot }; titleMinMembers?: number }): KnowledgeResult {
   let result: KnowledgeResult = { outcome: "clean", points: 0, missing: [] };
   const snapshots = [opts.title?.snapshot, opts.summary?.snapshot].filter((s): s is DraftSnapshot => s !== undefined);
   store.commitFrom((proj) => {
     const planned = planOne(proj, themeId, opts.run, opts.title?.change, snapshots, opts.summary?.change);
+    if (!opts.title && opts.titleMinMembers !== undefined && planned.result.outcome === "version" &&
+        (proj.themes.get(themeId)?.members.length ?? 0) >= opts.titleMinMembers) {
+      result = { outcome: "stale", points: 0, missing: [] };
+      return [];
+    }
     result = planned.result;
     return planned.append ? [planned.append] : [];
   }, (tx) => opts.fence(tx));

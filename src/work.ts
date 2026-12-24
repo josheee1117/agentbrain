@@ -15,10 +15,11 @@ import { VEC_MIN_SIM, inProjectScope, vectorTextOf, type Store, type Embedder, t
 import type { Basis, ConfirmBody, EvidenceBody, Host, Proposition, RememberBody, SourcePointer, TopicProvenance, VerifyBody } from "./l2.ts";
 import type { FailureGate } from "./backfill-guard.ts";
 import { applyVerdicts, buildRelateMessages, confirmCostly, isCostly, modelRelatedAmong, parseRelate, settleQuestion, shownIds, type RelateItem, type RelateOutcome, type RelateVerdict } from "./relate.ts";
-import { backgroundKnowledgeTodo, publishKnowledge, titleWork, type DraftSnapshot, type KnowledgeResult, type SummaryChange, type TitleChange } from "./knowledge.ts";
+import { backgroundKnowledgeTodo, publishKnowledge, titleWork, type KnowledgeResult, type TitleChange } from "./knowledge.ts";
 import { memberOf } from "./consolidate.ts";
 import { summarizableMembers, SUMMARY_MIN_MEMBERS } from "./summary.ts";
 import type { Titler } from "./retitle.ts";
+import { runOrdered } from "./ordered-pool.ts";
 import { ISOLATED_MODEL, ISOLATED_VERDICT, THEME_BATCH, backgroundThemeTodo, buildThemeItem, buildThemeMessages, obviouslyIsolated, parseThemes, planThemeAppends, relateWontCome, takeThemeBatch, themeVectors, themeViewChanged, type ThemeItem } from "./themes.ts";
 import { WorkFailure, parseJsonLoose, type Chat, type WorkError, authFailed, failureDetail } from "./llm.ts";
 import { addHits, sanitize, secretKinds } from "./sanitize.ts";
@@ -57,6 +58,9 @@ const REGISTRY_MAX_CHARS = 3000;
 const CONFIRMED_MAX_CHARS = 3000;
 /** 一次巡检最多核验的条数：积压不能霸占租约，剩下的留给下一次巡检；写死，不做配置键。 */
 export const MAX_VERIFY_PER_RUN = 10;
+const MAX_VERIFY_PER_DAY = 100;
+const VERIFY_MAX_MS = 8 * 60_000;
+const SWEEP_MAX_MS = 28 * 60_000;
 /** 手动 ab verify --changed --run 一次最多当场核验的条数。 */
 export const MAX_MANUAL_VERIFY_PER_RUN = 3;
 export const AUTO_CHANGE_SCAN_ENABLED = true;
@@ -1739,33 +1743,19 @@ async function themePass(deps: WorkDeps, report: WorkReport, holder: string, dea
   return result;
 }
 
-/**
- * 知识版本（B2，设计 §5.7"知识版本（原句）"）：主题归属判完之后，给每个脏主题重算原句知识，按主题逐个短事务，
- * 每个事务里验租、事务前后各续一次租（失租抛 LeaseLostError，旧进程什么都不再写），主题之间查墙钟上限。
- * 批量运行建立、从没有过知识的存量主题不在这里做（backgroundKnowledgeTodo），留给 ab knowledge --build。
- * 配了标题模型（deps.titler，单 63）时：一个脏主题算出来要出**新版**才调一次它（只写核对事件的不调），调用在写事务外面——
- * 先读投影快照、调模型，再进写事务重新算草稿，basis 和 groups 和快照一致才写；不一致丢掉这次结果、主题保持脏、下一轮再来。
- * 模型失败或解析不过照常写原句新版（标题沿用，计一次失败）；剩余时间不够跑完一次调用就不发起、也不写这个主题（保持脏，
- * 否则写了不带新标题的版，要点以后不再变，标题就永远旧了），其余主题照常。
- * 返回的 judged 恒为 0：知识版本不产生新的关系或归属待判，不触发下一轮。校验不过的主题算 errored（原句方式下是 bug，留标记不空转）。
- */
-async function titleAndSummary(
-  store: WorkDeps["store"],
-  titler: Titler,
-  work: NonNullable<ReturnType<typeof titleWork>>,
-  holder: string,
-  now: () => Date,
-): Promise<{ title: { change: TitleChange; snapshot: DraftSnapshot }; summary?: { change: SummaryChange; snapshot: DraftSnapshot } }> {
-  const stats0 = { ...titler.stats };
+async function titleAndSummary(titler: Titler, work: NonNullable<ReturnType<typeof titleWork>>) {
   const eligible = summarizableMembers(work.members);
-  const [titled, summarized] = await Promise.all([
-    titler.title(work.title, work.members.map(memberOf)),
-    eligible.length >= SUMMARY_MIN_MEMBERS ? titler.summarize(work.title, eligible.map(memberOf)) : Promise.resolve(null),
-  ]);
-  intake.spend(store.workDb, now(), titler.stats.calls - stats0.calls, titler.stats.tokens - stats0.tokens); // 只记录，不拦截
-  holdsLease(store.workDb, holder, now());
-  const title = { change: titled.ok ? { value: titled.value, by: titler.by } : ({ failed: true } as const), snapshot: work.snapshot };
-  return { title, ...(summarized?.ok ? { summary: { change: { lines: summarized.value, by: titler.summaryBy }, snapshot: work.snapshot } } : {}) };
+  const title = () => titler.title(work.title, work.members.map(memberOf));
+  const summary = () => eligible.length >= SUMMARY_MIN_MEMBERS
+    ? titler.summarize(work.title, eligible.map(memberOf)) : Promise.resolve(null);
+  const [titled, summarized] = titler.concurrency === 1
+    ? [await title(), await summary()]
+    : await Promise.all([title(), summary()]);
+  const change: TitleChange = titled.ok ? { value: titled.value, by: titler.by } : { failed: true };
+  return {
+    title: { change, snapshot: work.snapshot },
+    ...(summarized?.ok ? { summary: { change: { lines: summarized.value, by: titler.summaryBy }, snapshot: work.snapshot } } : {}),
+  };
 }
 
 function recordKnowledgeResult(report: WorkReport, themeId: string, published: KnowledgeResult, title?: { change: TitleChange }): boolean {
@@ -1780,46 +1770,50 @@ function recordKnowledgeResult(report: WorkReport, themeId: string, published: K
   return true;
 }
 
+/** 模型在事务外并行，结果按主题 id 写。来不及调模型的主题留到下次。 */
 async function knowledgePass(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): Promise<RelatePassResult> {
   const result: RelatePassResult = { judged: 0, errored: false, capped: false };
-  const titler = deps.titler ?? null;
+  const titler = deps.titler;
   if (deps.titlerError) problem(report, "知识版本", `标题和总结模型不可用，这次不改标题也不写总结: ${deps.titlerError}`);
-  for (const theme of backgroundKnowledgeTodo(deps.store.project())) {
-    if (deadline && deps.now() >= deadline) {
-      result.capped = true;
-      break;
-    }
-    // 每次提交前后各续一次租：提交前被接管就不写；提交（和计数）之后被接管，下一个主题不再写，旧进程停手
-    holdsLease(deps.store.workDb, holder, deps.now());
-    let title: { change: TitleChange; snapshot: DraftSnapshot } | undefined;
-    let summary: { change: SummaryChange; snapshot: DraftSnapshot } | undefined;
-    const work = titler ? titleWork(deps.store.project(), theme.id) : null;
-    if (titler && work) {
+  const stats0 = titler && { ...titler.stats };
+  const todo = backgroundKnowledgeTodo(deps.store.project()).values();
+  const db = deps.store.workDb;
+  const concurrency = titler ? Math.max(1, Math.floor(titler.concurrency / 2)) : 1;
+  await runOrdered<{ id: string } & Partial<Awaited<ReturnType<typeof titleAndSummary>>>>(concurrency, () => {
+    for (const theme of todo) {
+      if (deadline && deps.now() >= deadline) {
+        result.capped = true;
+        return null;
+      }
+      holdsLease(db, holder, deps.now());
+      const work = titler ? titleWork(deps.store.project(), theme.id) : null;
+      if (!titler || !work || work.members.length < SUMMARY_MIN_MEMBERS) return async () => ({ id: theme.id });
       if (deadline && deadline.getTime() - deps.now().getTime() < titler.timeoutMs) {
         result.capped = true;
         continue;
       }
-      const changes = await titleAndSummary(deps.store, titler, work, holder, deps.now);
-      title = changes.title;
-      summary = changes.summary;
+      return async () => ({ id: theme.id, ...await titleAndSummary(titler, work) });
     }
-    const published = publishKnowledge(deps.store, theme.id, {
-      fence: (tx) => holdsLease(tx, holder, deps.now()),
-      ...(title ? { title } : {}),
-      ...(summary ? { summary } : {}),
+    return null;
+  }, ({ id, title, summary }) => {
+    const published = publishKnowledge(deps.store, id, {
+      fence: (tx) => holdsLease(tx, holder, deps.now()), title, summary, titleMinMembers: titler ? SUMMARY_MIN_MEMBERS : undefined,
     });
-    if (recordKnowledgeResult(report, theme.id, published, title)) result.errored = true;
-    holdsLease(deps.store.workDb, holder, deps.now());
+    if (recordKnowledgeResult(report, id, published, title)) result.errored = true;
+  });
+  if (titler && stats0 && titler.stats.calls !== stats0.calls) {
+    holdsLease(db, holder, deps.now());
+    intake.spend(db, deps.now(), titler.stats.calls - stats0.calls, titler.stats.tokens - stats0.tokens);
   }
   return result;
 }
 
-/** 关系判定接主题归属再接知识版本：前一步这一轮还有新判的、出错或撞上限，就先不进下一步（下一步读的是前一步完整的结果）。 */
-async function relateThenThemes(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): Promise<RelatePassResult> {
+/** 判关系和归主题先做完。手动排空接着整理，巡检把整理留在维护的最后。 */
+async function relateThenThemes(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date | undefined, organize: boolean): Promise<RelatePassResult> {
   const related = await relatePass(deps, report, holder, deadline);
   if (related.judged > 0 || related.errored || related.capped) return related;
   const themed = await themePass(deps, report, holder, deadline);
-  if (themed.judged > 0 || themed.errored || themed.capped) return themed;
+  if (!organize || themed.judged > 0 || themed.errored || themed.capped) return themed;
   return knowledgePass(deps, report, holder, deadline);
 }
 
@@ -1871,23 +1865,25 @@ const queueEligible = (p: Proposition) =>
   !p.superseded_draft &&
   (p.project_id !== null || p.anchors.some(a => parseAnchor(a).repo !== null));
 
-/** 一次核验有没有写下 verify 事件（写了才需要补判知识）。出错的条目留在队里等下一次。 */
-type VerifyRun = { wrote: boolean };
-/** limit：最多核几条，默认 MAX_VERIFY_PER_RUN；deadline：墙钟上限，到点不再开新的核验。 */
-type VerifyLimits = { limit?: number; deadline?: Date };
+/** 手动核对只限本轮条数，巡检还受独立时限和当日总数限制。 */
+type VerifyLimits = { limit: number } | { sweepUntil: Date };
+
+const verifyDayKey = (now: Date): string => `sweep_verified:${intake.localDay(now)}`;
 
 /**
  * CLI 和 sweep 共用核验、退避、记账及出队逻辑。每条核完先看租约还在不在：被接管就抛 LeaseLostError（失租优先于模型报错），
  * 提交事务里再验一次，被接管的旧进程不写 verify、不出队。
  */
-async function verifyCandidates(deps: VerifyDeps, report: Pick<WorkReport, "verify" | "problems">, holder: string, todo: Proposition[], toolsFor: (p: Proposition) => GitRefRepoTools | null, limits: VerifyLimits = {}): Promise<VerifyRun> {
-  const out: VerifyRun = { wrote: false };
+async function verifyCandidates(deps: VerifyDeps, report: Pick<WorkReport, "verify" | "problems">, holder: string, todo: Proposition[], toolsFor: (p: Proposition) => GitRefRepoTools | null, limits: VerifyLimits): Promise<void> {
   const baseChat = deps.verifyChat ?? deps.chat;
-  if ("error" in baseChat) return out;
+  if ("error" in baseChat) return;
   const db = deps.store.workDb;
   const queued = intake.queuedReverify(db);
   let tried = 0;
   for (const p of todo) {
+    const now = deps.now();
+    if (tried >= ("limit" in limits ? limits.limit : MAX_VERIFY_PER_RUN)) break;
+    if ("sweepUntil" in limits && (now >= limits.sweepUntil || Number(intake.meta(db, verifyDayKey(now)) ?? 0) >= MAX_VERIFY_PER_DAY)) break;
     let tools: GitRefRepoTools | null;
     try { tools = toolsFor(p); } catch (e) { problem(report, "代码核验", `[${p.id.slice(0, 8)}] ${failureDetail(e)}`); continue; }
     if (!tools) continue;
@@ -1896,13 +1892,13 @@ async function verifyCandidates(deps: VerifyDeps, report: Pick<WorkReport, "veri
     if (queued.has(p.id)) {
       if (skipQueuedVerify(last, head, deps.now())) { intake.dequeueReverify(db, p.id); continue; }
     } else if (skipVerify(last, head, deps.now())) continue;
-    if (tried >= (limits.limit ?? MAX_VERIFY_PER_RUN) || (limits.deadline && deps.now() >= limits.deadline)) break;
     tried++;
     let result: Awaited<ReturnType<typeof verifyProposition>> | undefined;
     let failure: unknown;
     let usedModel = baseChat.model;
     const chatOf: Chat = async (messages, opts) => {
       const r = await baseChat.chat(messages, opts);
+      holdsLease(db, holder, deps.now());
       if (r.model) usedModel = r.model;
       return r;
     };
@@ -1925,15 +1921,14 @@ async function verifyCandidates(deps: VerifyDeps, report: Pick<WorkReport, "veri
     const appends = result.verdict === "verified" || result.verdict === "holds" || result.verdict === "contradicted"
       ? [{ kind: "verify" as const, project_id: p.project_id, session_id: null, target_id: p.id, body: { outcome: result.verdict, head, refs: result.refs, model: usedModel, prompt_version: VERIFY_PROMPT_VERSION } satisfies VerifyBody }]
       : [];
-    const verdict = result;
     deps.store.commit(appends, tx => {
-      holdsLease(tx, holder, deps.now());
-      intake.recordVerify(tx, p.id, head, nextVerifyOutcome(last?.outcome, verdict.verdict), deps.now());
+      const now = deps.now();
+      holdsLease(tx, holder, now);
+      intake.recordVerify(tx, p.id, head, nextVerifyOutcome(last?.outcome, result.verdict), now);
       intake.dequeueReverify(tx, p.id);
+      if ("sweepUntil" in limits) intake.bumpMeta(tx, verifyDayKey(now));
     });
-    if (appends.length > 0) out.wrote = true;
   }
-  return out;
 }
 
 export async function verifyQueuedForProject(deps: VerifyDeps, entry: RegistryEntry, head: string, holder: string): Promise<VerifyRunResult> {
@@ -1951,8 +1946,8 @@ export async function verifyQueuedForProject(deps: VerifyDeps, entry: RegistryEn
 }
 
 /** 巡检的核验：入队项优先；首次未确认核验含未核出代码证据的坑、事实和决定（决定不自动转正）。一次最多 MAX_VERIFY_PER_RUN 条。 */
-async function verifyPass(deps: WorkDeps, report: WorkReport, holder: string, opts: VerifyLimits = {}): Promise<VerifyRun> {
-  if ("error" in (deps.verifyChat ?? deps.chat)) return { wrote: false };
+async function verifyPass(deps: WorkDeps, report: WorkReport, holder: string, sweepUntil: Date): Promise<void> {
+  if ("error" in (deps.verifyChat ?? deps.chat)) return;
   const db = deps.store.workDb;
   const names = new Map(deps.store.listProjects().map(p => [p.id, p.name]));
   const queued = intake.queuedReverify(db);
@@ -1998,7 +1993,7 @@ async function verifyPass(deps: WorkDeps, report: WorkReport, holder: string, op
       if (tools) return tools;
     }
     return null;
-  }, opts);
+  }, { sweepUntil });
 }
 
 // ---------- 后台判定排空（A4，设计 §5.7"依赖实时维护"） ----------
@@ -2068,10 +2063,10 @@ function markDone(deps: WorkDeps, holder: string, seen: number): void {
  * 持租约做关系→主题→知识判定。向量续租、模型续租、提交围栏任一处发现租约被接管就抛 LeaseLostError，在这里统一记下并返回 "lost"：
  * 调用方必须马上收手，不能再写任何 L1（核验、生命周期、last_run 都不写）。普通的模型失败不走这里，照旧留待下轮。
  */
-async function relateHoldingLease(deps: WorkDeps, report: WorkReport, holder: string, drainDeadline?: Date): Promise<"done" | "lost"> {
+async function relateHoldingLease(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date | undefined, organize: boolean): Promise<"done" | "lost"> {
   try {
-    if (drainDeadline) await drainRelate(deps, report, holder, drainDeadline);
-    else await relateThenThemes(deps, report, holder);
+    if (deadline) await drainRelate(deps, report, holder, deadline, organize);
+    else await relateThenThemes(deps, report, holder, undefined, organize);
     return "done";
   } catch (e) {
     if (!(e instanceof LeaseLostError)) throw e;
@@ -2083,23 +2078,23 @@ async function relateHoldingLease(deps: WorkDeps, report: WorkReport, holder: st
 }
 
 /** 一直判到没有待判，结果记在 report.drain.outcome。每一轮开始先记下标记，判空后把它记为已处理，再看标记有没有被抬高，抬高了就再来。 */
-async function drainRelate(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date): Promise<void> {
+async function drainRelate(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date, organize: boolean): Promise<void> {
   const db = deps.store.workDb;
   const drain = (report.drain ??= { outcome: "empty", rounds: 0 });
   for (;;) {
     const seen = metaSeq(db, WORK_REQUESTED_KEY);
     drain.rounds++;
-    drain.outcome = await relateUntilEmpty(deps, report, holder, deadline);
+    drain.outcome = await relateUntilEmpty(deps, report, holder, deadline, organize);
     if (drain.outcome !== "empty") return;
     if (seen > 0) markDone(deps, holder, seen);
     if (metaSeq(db, WORK_REQUESTED_KEY) <= seen) return;
   }
 }
 
-async function relateUntilEmpty(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date): Promise<DrainOutcome> {
+async function relateUntilEmpty(deps: WorkDeps, report: WorkReport, holder: string, deadline: Date, organize: boolean): Promise<DrainOutcome> {
   for (;;) {
     if (deps.now() >= deadline) return "capped";
-    const pass = await relateThenThemes(deps, report, holder, deadline);
+    const pass = await relateThenThemes(deps, report, holder, deadline, organize);
     if (pass.errored) return "errors";
     if (pass.capped) return "capped";
     if (pass.judged === 0) return "empty";
@@ -2126,7 +2121,7 @@ export async function runWorkDrain(deps: WorkDeps, opts: WorkOptions): Promise<W
     const holder = intake.acquireLease(db, deps.now());
     if (!holder) break;
     try {
-      if (await relateHoldingLease(deps, report, holder, deadline) === "lost") break;
+      if (await relateHoldingLease(deps, report, holder, deadline, !opts.session && !opts.sweep) === "lost") break;
     } finally {
       releaseHeld(deps, holder);
     }
@@ -2134,10 +2129,6 @@ export async function runWorkDrain(deps: WorkDeps, opts: WorkOptions): Promise<W
   // 释放后再查时已经到上限、标记还高于已处理：没判完，不能报"没有待判了"
   if (report.drain?.outcome === "empty" && workPending(db)) report.drain.outcome = "capped";
   return report;
-}
-
-function lifecycleChanged(r: LifecycleReport): boolean {
-  return r.promotedCorroboration.length + r.promotedAdoption.length + r.warmTieredCode.length + r.demotedToOnDemand.length + r.archivedDrafts.length > 0;
 }
 
 /** 变更扫描：每个登记项目每个本地日扫一次，把锚点代码变了的条目入核验队列。扫描失败记进 problems，不影响别的项目。 */
@@ -2153,25 +2144,20 @@ function scanRegistryChanges(deps: WorkDeps, report: WorkReport): void {
   }
 }
 
-/**
- * 巡检维护（单 56：代码变更核验只在这里和手动 ab verify --run 里做，后台排空不碰核验队列）：
- * 变更扫描 → 核验（一次，最多 MAX_VERIFY_PER_RUN 条，到 deadline 为止）→ 引文刷新 → 生命周期 → prune；
- * 关系待判没判完（report.relationsDone 不为真）时跳过生命周期，待判草稿不能在判关系前被归档，扫描和核验照做；
- * 核验或生命周期真写了事件，再补跑一次关系→主题→知识，让同一次巡检写下的标记当轮重算。失租立刻收手。
- */
-async function sweepMaintenance(deps: WorkDeps, report: WorkReport, holder: string, opts: WorkOptions, run: { drainDeadline?: Date; deadline: Date }): Promise<"done" | "lost"> {
+/** 关系待判没判完时跳过归档，但核对仍有独立时限。整理在维护的最后。 */
+async function sweepMaintenance(deps: WorkDeps, report: WorkReport, holder: string, opts: WorkOptions, deadline: Date): Promise<"done" | "lost"> {
   const db = deps.store.workDb;
   try {
+    holdsLease(db, holder, deps.now());
     if (opts.changeScan ?? AUTO_CHANGE_SCAN_ENABLED) scanRegistryChanges(deps, report);
-    const verified = await verifyPass(deps, report, holder, { deadline: run.deadline });
+    await verifyPass(deps, report, holder, new Date(deps.now().getTime() + VERIFY_MAX_MS));
     const now = deps.now();
     refreshCitations(deps.store, now);
-    if (report.relationsDone) report.lifecycle = runLifecyclePass(deps.store, { now, fence: (tx: DatabaseSync) => holdsLease(tx, holder, deps.now()) });
+    if (report.relationsDone) report.lifecycle = runLifecyclePass(deps.store, { now, fence: (tx) => holdsLease(tx, holder, deps.now()) });
     else problem(report, "巡检", "关系判定没做完，本轮跳过生命周期（待判草稿不能在判关系前被归档）");
     intake.prune(db, deps.now());
     pruneTopicMarks(db, deps.now());
-    const wrote = verified.wrote || (report.lifecycle !== undefined && lifecycleChanged(report.lifecycle));
-    if (wrote && await relateHoldingLease(deps, report, holder, run.drainDeadline) === "lost") return "lost";
+    await knowledgePass(deps, report, holder, deadline);
     return "done";
   } catch (e) {
     if (!(e instanceof LeaseLostError)) throw e;
@@ -2201,6 +2187,8 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
     ...(deps.topic ? { topic: { run: deps.topic.run, at: deps.now().toISOString(), windows: [] } } : {}),
   };
   const db = deps.store.workDb;
+  const started = drainDeadline ? drainDeadline.getTime() - DRAIN_MAX_MS : deps.now().getTime();
+  const prepareUntil = drainDeadline ?? (opts.sweep ? new Date(started + DRAIN_MAX_MS) : undefined);
   const holder = opts.dryRun ? "dry-run" : intake.acquireLease(db, deps.now());
   if (!holder) {
     report.busy = true;
@@ -2236,9 +2224,8 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
       if (s.host === "agy" && conflictIds.has(s.session_id)) continue;
       await processSession(deps, s, opts, report, holder, backlog);
     }
-    // 先判关系→主题→知识：未判关系的草稿要在生命周期归档它之前判完（跨会话印证、替代已确认条目的保护都靠这一步）
-    if (!opts.dryRun && await relateHoldingLease(deps, report, holder, drainDeadline) === "lost") return report;
-    if (opts.sweep && !opts.dryRun && await sweepMaintenance(deps, report, holder, opts, { drainDeadline, deadline: drainDeadline ?? new Date(deps.now().getTime() + DRAIN_MAX_MS) }) === "lost") return report;
+    if (!opts.dryRun && await relateHoldingLease(deps, report, holder, prepareUntil, !opts.session && !opts.sweep) === "lost") return report;
+    if (opts.sweep && !opts.dryRun && await sweepMaintenance(deps, report, holder, opts, new Date(started + SWEEP_MAX_MS)) === "lost") return report;
     if (!opts.dryRun) {
       pruneTelemetry(db, deps.now());
       intake.setMeta(db, "last_run", deps.now().toISOString());

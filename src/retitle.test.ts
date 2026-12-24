@@ -156,7 +156,7 @@ test("② 出新版时标题换成模型给的；③ 只写核对事件时不调
   e.store.close();
 });
 
-test("② 成员变了出新版再调一次；模型给出和现标题相同的标题也记在版本上（title_by 是凭证），计一次", async () => {
+test("② 两条成员沿用标题写原句，恢复到三条时重新调用模型并记凭证", async () => {
   const e = env();
   const ids = e.mailbox(["e6", "0e", "8c"]);
   const t = fakeTitler({ name: (c) => (c.startsWith("新·") ? c : `新·${c}`) });
@@ -165,9 +165,15 @@ test("② 成员变了出新版再调一次；模型给出和现标题相同的�
   e.store.lifecycle("archive", ids.get("8c")!, null, {});
   const report = await runWorkDrain(e.deps(t.titler), DRAIN);
   assert.equal(e.store.project().themes.get(mail.id)!.title, `新·${MAIL}`);
+  assert.equal(report.knowledge.retitled, 0);
+  assert.equal(t.calls.length, 1);
+  const two = e.derives().at(-1)!;
+  assert.ok(two.points !== null && !("title" in two));
+  e.store.lifecycle("reactivate", ids.get("8c")!, null, {});
+  await runWorkDrain(e.deps(t.titler), DRAIN);
+  assert.equal(t.calls.length, 2);
   const last = e.derives().at(-1)!;
   assert.ok(last.points !== null && last.title === `新·${MAIL}` && last.title_by?.model === "fake-title");
-  assert.ok(report.knowledge.retitled >= 1);
   e.store.close();
 });
 
@@ -178,7 +184,8 @@ test("④ 模型调用期间成员变了：写前复核丢掉这次结果，没�
   const ids = e.mailbox();
   await runWorkDrain(e.deps(null), DRAIN); // 先出原句版
   const mail = e.byTitle(MAIL);
-  e.store.lifecycle("archive", ids.get("0e")!, null, {}); // 只有 MAIL 的要点变了：这一轮只会调一次标题模型
+  const added = e.put("只加入邮件主题的成员");
+  e.member(added, mail.id, "join"); // 只有 MAIL 的要点变了
   const before = e.derives().length;
   const t = fakeTitler({ hook: () => { e.store.lifecycle("archive", ids.get("8c")!, null, {}); } }); // 调用期间 MAIL 又少了一个成员
   const report = await runWorkDrain(e.deps(t.titler), DRAIN);
@@ -192,7 +199,7 @@ test("④ 模型调用期间成员变了：写前复核丢掉这次结果，没�
   // 下一轮再来：两个主题（8c 同时在两个主题里）都按现在的成员带新标题出新版
   const t2 = fakeTitler();
   await runWorkDrain(e.deps(t2.titler), DRAIN);
-  assert.equal(t2.calls.length, 2);
+  assert.equal(t2.calls.length, 1);
   assert.equal([...e.store.project().themes.values()].filter((x) => x.dirty).length, 0);
   assert.equal(e.title(mail.id), `新·${MAIL}`);
   e.store.close();
@@ -220,10 +227,10 @@ for (const fail of ["throw", "garbage"] as const) {
 
 test("⑤ 失败的版本沿用更早版本的标题，不回到建主题时的旧标题", async () => {
   const e = env();
-  const ids = e.mailbox(["e6", "0e", "8c"]);
+  e.mailbox(["e6", "0e", "8c"]);
   await runWorkDrain(e.deps(fakeTitler().titler), DRAIN);
-  assert.ok(e.byTitle(`新·${MAIL}`));
-  e.store.lifecycle("archive", ids.get("8c")!, null, {});
+  const mail = e.byTitle(`新·${MAIL}`);
+  e.member(e.put("邮件主题另一条原句"), mail.id, "join");
   const report = await runWorkDrain(e.deps(fakeTitler({ fail: "throw" }).titler), DRAIN);
   assert.equal(report.knowledge.titleFailed, 1);
   assert.ok(e.byTitle(`新·${MAIL}`), "标题沿用上一版");
