@@ -279,6 +279,54 @@ test("B1 关系排空撞墙钟（capped）：巡检同样不归档待判草稿",
   e.store.close();
 });
 
+/** 主题归属题发出去时先跑 before：可推进假时钟（撞墙钟）或抛错（主题模型失败）；关系题和核验题照常。 */
+const onThemeCall = (inner: FakeChat, before: () => void): Chat => (async (msgs, opts) => {
+  if (!opts?.tools && (msgs[0].content ?? "").includes("new_themes")) before();
+  return inner(msgs, opts);
+}) as Chat;
+
+test("关系判完、后面的主题归属撞墙钟：到期草稿照常归档，不等主题做完", async () => {
+  const e = env();
+  const d = agedDraft(e);
+  let themeCalls = 0;
+  const r = await runWorkDrain(e.deps(onThemeCall(fakeChat(CONTRADICTED), () => { if (++themeCalls === 1) e.clock.t += 21 * MIN; })), SWEEP);
+  assert.equal(themeCalls, 1, "确实走到了主题归属");
+  assert.equal(r.drain?.outcome, "capped", "主题没做完，标记照旧留着");
+  assert.ok(e.store.project().props.get(d)!.judged, "草稿的关系已经判过");
+  assert.ok(r.lifecycle, "关系判完就跑生命周期");
+  assert.equal(expiredArchive(e, d), true);
+  assert.ok(!r.problems.some((x) => x.includes("生命周期")), r.problems.join("|"));
+  e.store.close();
+});
+
+test("关系判完、主题模型出错：到期草稿照常归档", async () => {
+  const e = env();
+  const d = agedDraft(e);
+  const r = await runWorkDrain(e.deps(onThemeCall(fakeChat(CONTRADICTED), () => { throw new Error("主题模型 500"); })), SWEEP);
+  assert.ok(r.theme.errors > 0, "主题确实出错了");
+  assert.equal(expiredArchive(e, d), true);
+  e.store.close();
+});
+
+test("关系判到一半撞墙钟：还有没判的草稿，巡检不归档任何到期草稿", async () => {
+  const e = env();
+  const old = agedDraft(e);
+  const extra = Array.from({ length: 8 }, (_, i) => e.put(`后写入的草稿 ${i} VEC_MIN_SIM`));
+  const inner = fakeChat(CONTRADICTED);
+  let first = true;
+  const chat: Chat = (async (msgs, opts) => {
+    if (first && !opts?.tools) { first = false; e.clock.t += 21 * MIN; } // 第一批关系题期间过了截止时间
+    return inner(msgs, opts);
+  }) as Chat;
+  const r = await runWorkDrain(e.deps(chat), SWEEP);
+  const judged = [old, ...extra].filter((id) => e.store.project().props.get(id)!.judged).length;
+  assert.ok(judged > 0 && judged < 9, `只判了一部分：${judged}`);
+  assert.equal(r.lifecycle, undefined);
+  assert.equal(e.events("archive").filter((x) => x.body.reason === "expired").length, 0);
+  assert.ok(r.problems.some((x) => x.includes("生命周期")), r.problems.join("|"));
+  e.store.close();
+});
+
 test("关系排空干净做完：巡检照常跑生命周期（满 30 天零采纳的草稿归档）", async () => {
   const e = env();
   e.put("一条无关紧要的草稿 VEC_MIN_SIM");

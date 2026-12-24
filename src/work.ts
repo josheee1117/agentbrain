@@ -130,6 +130,8 @@ export interface WorkReport {
   relate: Record<RelateOutcome | "corroborated" | "errors", number>;
   /** 关系 duplicate / supersedes 的单对复核：复核次数、维持批量结论、改判（含复核失败降为 unsure）。 */
   recheck: RecheckStats;
+  /** 最近一轮关系判定把待判都判完了（没出错、没撞上限）。生命周期只看它：主题和知识没做完不挡归档。 */
+  relationsDone?: boolean;
   /** 主题归属判定（B1）：判过的条目数、新建的主题数、join / leave 事件数（含邻居顺带 join）、模型或回复出错数。 */
   theme: { judged: number; created: number; joined: number; left: number; errors: number };
   /**
@@ -1586,6 +1588,7 @@ function commitBatch(deps: WorkDeps, report: WorkReport, holder: string, batch: 
 /** 关系判定第 2 层：重复（两端都未确认才并）→ 来源并入旧条目并归档本条（可 reactivate 撤销）；补充 / 无关 → 解除关系未判定；冲突 → 待确认纠正；拿不准 → 照旧。 */
 async function relatePass(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): Promise<RelatePassResult> {
   const { chat, embedder } = deps;
+  report.relationsDone = false;
   // 模型或 embedding 不可用时待判留着：排空模式要把它当"出错"，不能当"判完了"去清标记；原因写进 problems
   if ("error" in chat || !embedder) {
     report.relate.errors++;
@@ -1600,7 +1603,8 @@ async function relatePass(deps: WorkDeps, report: WorkReport, holder: string, de
 
   const todo = relateTodo(deps.store);
   const result: RelatePassResult = { judged: 0, errored: false, capped: false };
-  for (let i = 0, calls = 0; i < todo.length && calls < MAX_RELATE_CALLS_PER_RUN; i += RELATE_BATCH, calls++) {
+  let i = 0;
+  for (let calls = 0; i < todo.length && calls < MAX_RELATE_CALLS_PER_RUN; i += RELATE_BATCH, calls++) {
     if (deadline && deps.now() >= deadline) {
       result.capped = true;
       break;
@@ -1616,6 +1620,7 @@ async function relatePass(deps: WorkDeps, report: WorkReport, holder: string, de
     result.judged += committed.judged;
     if (committed.errored) result.errored = true;
   }
+  report.relationsDone = i >= todo.length && !result.errored && !result.capped;
   return result;
 }
 
@@ -2060,16 +2065,12 @@ function markDone(deps: WorkDeps, holder: string, seen: number): void {
 /**
  * 持租约做关系→主题→知识判定。向量续租、模型续租、提交围栏任一处发现租约被接管就抛 LeaseLostError，在这里统一记下并返回 "lost"：
  * 调用方必须马上收手，不能再写任何 L1（核验、生命周期、last_run 都不写）。普通的模型失败不走这里，照旧留待下轮。
- * 没丢租约时返回这次有没有干净做完（"clean"；出错或撞上限是 "unclean"）：依赖关系结论的步骤（生命周期归档待判草稿）只在 "clean" 时做。
  */
-async function relateHoldingLease(deps: WorkDeps, report: WorkReport, holder: string, drainDeadline?: Date): Promise<"clean" | "unclean" | "lost"> {
+async function relateHoldingLease(deps: WorkDeps, report: WorkReport, holder: string, drainDeadline?: Date): Promise<"done" | "lost"> {
   try {
-    if (drainDeadline) {
-      await drainRelate(deps, report, holder, drainDeadline);
-      return report.drain?.outcome === "empty" ? "clean" : "unclean";
-    }
-    const pass = await relateThenThemes(deps, report, holder);
-    return pass.errored || pass.capped ? "unclean" : "clean";
+    if (drainDeadline) await drainRelate(deps, report, holder, drainDeadline);
+    else await relateThenThemes(deps, report, holder);
+    return "done";
   } catch (e) {
     if (!(e instanceof LeaseLostError)) throw e;
     report.relate.errors++;
@@ -2153,17 +2154,17 @@ function scanRegistryChanges(deps: WorkDeps, report: WorkReport): void {
 /**
  * 巡检维护（单 56：代码变更核验只在这里和手动 ab verify --run 里做，后台排空不碰核验队列）：
  * 变更扫描 → 核验（一次，最多 MAX_VERIFY_PER_RUN 条，到 deadline 为止）→ 引文刷新 → 生命周期 → prune；
- * 前面的关系判定没有干净做完（relation 是 "unclean"）时跳过生命周期，待判草稿不能在判关系前被归档，扫描和核验照做；
+ * 关系待判没判完（report.relationsDone 不为真）时跳过生命周期，待判草稿不能在判关系前被归档，扫描和核验照做；
  * 核验或生命周期真写了事件，再补跑一次关系→主题→知识，让同一次巡检写下的标记当轮重算。失租立刻收手。
  */
-async function sweepMaintenance(deps: WorkDeps, report: WorkReport, holder: string, opts: WorkOptions, run: { relation: "clean" | "unclean"; drainDeadline?: Date; deadline: Date }): Promise<"done" | "lost"> {
+async function sweepMaintenance(deps: WorkDeps, report: WorkReport, holder: string, opts: WorkOptions, run: { drainDeadline?: Date; deadline: Date }): Promise<"done" | "lost"> {
   const db = deps.store.workDb;
   try {
     if (opts.changeScan ?? AUTO_CHANGE_SCAN_ENABLED) scanRegistryChanges(deps, report);
     const verified = await verifyPass(deps, report, holder, { deadline: run.deadline });
     const now = deps.now();
     refreshCitations(deps.store, now);
-    if (run.relation === "clean") report.lifecycle = runLifecyclePass(deps.store, { now, fence: (tx: DatabaseSync) => holdsLease(tx, holder, deps.now()) });
+    if (report.relationsDone) report.lifecycle = runLifecyclePass(deps.store, { now, fence: (tx: DatabaseSync) => holdsLease(tx, holder, deps.now()) });
     else problem(report, "巡检", "关系判定没做完，本轮跳过生命周期（待判草稿不能在判关系前被归档）");
     intake.prune(db, deps.now());
     pruneTopicMarks(db, deps.now());
@@ -2234,9 +2235,8 @@ export async function runWork(deps: WorkDeps, opts: WorkOptions, drainDeadline?:
       await processSession(deps, s, opts, report, holder, backlog);
     }
     // 先判关系→主题→知识：未判关系的草稿要在生命周期归档它之前判完（跨会话印证、替代已确认条目的保护都靠这一步）
-    const relation = opts.dryRun ? "clean" : await relateHoldingLease(deps, report, holder, drainDeadline);
-    if (relation === "lost") return report;
-    if (opts.sweep && !opts.dryRun && await sweepMaintenance(deps, report, holder, opts, { relation, drainDeadline, deadline: drainDeadline ?? new Date(deps.now().getTime() + DRAIN_MAX_MS) }) === "lost") return report;
+    if (!opts.dryRun && await relateHoldingLease(deps, report, holder, drainDeadline) === "lost") return report;
+    if (opts.sweep && !opts.dryRun && await sweepMaintenance(deps, report, holder, opts, { drainDeadline, deadline: drainDeadline ?? new Date(deps.now().getTime() + DRAIN_MAX_MS) }) === "lost") return report;
     if (!opts.dryRun) {
       pruneTelemetry(db, deps.now());
       intake.setMeta(db, "last_run", deps.now().toISOString());
