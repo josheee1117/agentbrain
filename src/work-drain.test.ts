@@ -392,8 +392,18 @@ test("端到端：批量命令不拉后台；手工 ab remember 拉起 ab work -
     if (state.todo === 0 && !state.pending && !state.held) break;
   }
   assert.deepEqual(state, { todo: 0, pending: false, held: false });
-  assert.match(readFileSync(join(abHome, "work.log"), "utf8"), /ab work --drain/);
+  assert.match(await drainLog(abHome), /ab work --drain/);
 });
+
+/** 后台进程先放开租约、再写日志，所以要等日志写出来再读。 */
+async function drainLog(home: string): Promise<string> {
+  let text = "";
+  for (let i = 0; i < 50 && !text.includes("ab work --drain"); i++) {
+    if (i) await sleep(200);
+    text = readFileSync(join(home, "work.log"), "utf8");
+  }
+  return text;
+}
 
 /** 另起一个隔离库，配置同一个本机假服务；种子条目写在覆盖水位之前（回填才会判），再写几条水位之后的。 */
 function freshHome(name: string, before: string[], after: string[]): string {
@@ -436,7 +446,7 @@ for (const [label, args, before, after] of [
     assert.equal(duringChat, null, "模型请求时钩子已跑过（命令此刻持着租约）");
     const state = await settle(home);
     assert.deepEqual(state, { todo: 0, pending: false, held: false });
-    assert.match(readFileSync(join(home, "work.log"), "utf8"), /ab work --drain/);
+    assert.match(await drainLog(home), /ab work --drain/);
     const props = peek((s) => [...s.project().props.values()].filter((p) => p.text.includes("期间写入")), home);
     assert.equal(props.length, 1);
     assert.notEqual(props[0].judged, null, "期间写入的条目被判了");
