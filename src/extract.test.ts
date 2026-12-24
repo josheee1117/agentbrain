@@ -172,7 +172,7 @@ test("prompt 要求逐字照抄、≤80 字，并给出锚点正反例", () => {
 
 test("prompt 排除本项目代码里修好就失效的具体缺陷（2026-10-13 质量抽查）", () => {
   const sys = buildMessages({ turns: [], context: [] }, { name: null, docs: "", registry: "", confirmed: "" } as any, [])[0].content!;
-  assert.match(sys, /本项目代码里刚发现的具体缺陷/);
+  assert.match(sys, /某个具体缺陷修好了/);
 });
 
 test("decision/rule 没有背景的 why 一律丢弃，pitfall 不受影响", () => {
@@ -251,8 +251,8 @@ test("synthetic 用户轮（宿主合成的首条消息）的证据以 worker_pr
 
 test("prompt 讲明一次性授权与贴进来的内容不能记", () => {
   const sys = buildMessages(win, { name: "p", docs: "", registry: "", confirmed: "" }, [])[0].content!;
-  assert.match(sys, /一次性的执行授权/);
-  assert.match(sys, /贴进来的东西/);
+  assert.match(sys, /一次性授权/);
+  assert.match(sys, /用户贴进来的代码、文件、网页、工具输出/);
 });
 
 // ---------- 独立评估（eval-40-42）指出的误杀/漏拦 ----------
