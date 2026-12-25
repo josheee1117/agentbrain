@@ -136,8 +136,6 @@ export interface WorkReport {
   relate: Record<RelateOutcome | "corroborated" | "errors", number>;
   /** 关系 duplicate / supersedes 的单对复核：复核次数、维持批量结论、改判（含复核失败降为 unsure）。 */
   recheck: RecheckStats;
-  /** 最近一轮关系判定把待判都判完了（没出错、没撞上限）。生命周期只看它：主题和知识没做完不挡归档。 */
-  relationsDone?: boolean;
   /** 主题归属判定（B1）：判过的条目数、新建的主题数、join / leave 事件数（含邻居顺带 join）、模型或回复出错数。 */
   theme: { judged: number; created: number; joined: number; left: number; errors: number };
   /**
@@ -1364,6 +1362,11 @@ export function ensureRelateWatermark(store: Store): void {
  * `projectId` 只限制主语所在的项目，近邻规则不变。
  */
 export function relateTodo(store: Store, backfill?: { projectId?: string }): RelateItem[] {
+  return scanRelate(store, backfill).items;
+}
+
+/** items 是现在能判的；noVector 是该判、但向量还没算好所以找不到近邻的条目 id。 */
+function scanRelate(store: Store, backfill?: { projectId?: string }): { items: RelateItem[]; noVector: string[] } {
   const watermark = backfill ? -Infinity : Number(intake.meta(store.workDb, RELATE_WATERMARK_KEY) ?? Infinity);
   const proj = store.project();
   const userPairs = new Set(proj.relations.filter((r) => r.source === "user").map((r) => pairKey(r.ids[0], r.ids[1])));
@@ -1378,10 +1381,15 @@ export function relateTodo(store: Store, backfill?: { projectId?: string }): Rel
     }
   }
   const items: RelateItem[] = [];
+  const noVector: string[] = [];
   for (const p of [...proj.props.values()].filter((x) => why.has(x.id)).sort((a, b) => a.seq - b.seq)) {
     if (backfill?.projectId !== undefined && p.project_id !== backfill.projectId) continue;
     const ns = store.neighbors(p.id);
-    if (!ns) continue;
+    if (!ns) {
+      noVector.push(p.id);
+      continue;
+    }
+
     const near = ns.filter((n) => {
       if (n.similarity < RELATE_SIM || userPairs.has(pairKey(p.id, n.prop.id))) return false;
       // 后来者看得到本条才会来判它：后写入的全局条目看不到项目条目，这一对只能由本条判
@@ -1390,7 +1398,13 @@ export function relateTodo(store: Store, backfill?: { projectId?: string }): Rel
     });
     if (near.length) items.push({ prop: p, neighbors: near.slice(0, RELATE_TOP).map((n) => n.prop) });
   }
-  return items;
+  return { items, noVector };
+}
+
+/** 还没判完关系的条目，连同它们要比对的旧条目：旧的先归档了，就认不出是同一件事又被提到。 */
+function awaitingRelation(store: Store): Set<string> {
+  const { items, noVector } = scanRelate(store);
+  return new Set([...noVector, ...items.flatMap((x) => [x.prop.id, ...x.neighbors.map((n) => n.id)])]);
 }
 
 interface RelatePassResult {
@@ -1594,7 +1608,6 @@ function commitBatch(deps: WorkDeps, report: WorkReport, holder: string, batch: 
 /** 关系判定第 2 层：重复（两端都未确认才并）→ 来源并入旧条目并归档本条（可 reactivate 撤销）；补充 / 无关 → 解除关系未判定；冲突 → 待确认纠正；拿不准 → 照旧。 */
 async function relatePass(deps: WorkDeps, report: WorkReport, holder: string, deadline?: Date): Promise<RelatePassResult> {
   const { chat, embedder } = deps;
-  report.relationsDone = false;
   // 模型或 embedding 不可用时待判留着：排空模式要把它当"出错"，不能当"判完了"去清标记；原因写进 problems
   if ("error" in chat || !embedder) {
     report.relate.errors++;
@@ -1626,7 +1639,6 @@ async function relatePass(deps: WorkDeps, report: WorkReport, holder: string, de
     result.judged += committed.judged;
     if (committed.errored) result.errored = true;
   }
-  report.relationsDone = i >= todo.length && !result.errored && !result.capped;
   return result;
 }
 
@@ -2144,7 +2156,7 @@ function scanRegistryChanges(deps: WorkDeps, report: WorkReport): void {
   }
 }
 
-/** 关系待判没判完时跳过归档，但核对仍有独立时限。整理在维护的最后。 */
+/** 归档只留住还在等关系判定的条目，其余照常；核对有独立时限。整理在维护的最后。 */
 async function sweepMaintenance(deps: WorkDeps, report: WorkReport, holder: string, opts: WorkOptions, deadline: Date): Promise<"done" | "lost"> {
   const db = deps.store.workDb;
   try {
@@ -2153,8 +2165,7 @@ async function sweepMaintenance(deps: WorkDeps, report: WorkReport, holder: stri
     await verifyPass(deps, report, holder, new Date(deps.now().getTime() + VERIFY_MAX_MS));
     const now = deps.now();
     refreshCitations(deps.store, now);
-    if (report.relationsDone) report.lifecycle = runLifecyclePass(deps.store, { now, fence: (tx) => holdsLease(tx, holder, deps.now()) });
-    else problem(report, "巡检", "关系判定没做完，本轮跳过生命周期（待判草稿不能在判关系前被归档）");
+    report.lifecycle = runLifecyclePass(deps.store, { now, hold: awaitingRelation(deps.store), fence: (tx) => holdsLease(tx, holder, deps.now()) });
     intake.prune(db, deps.now());
     pruneTopicMarks(db, deps.now());
     await knowledgePass(deps, report, holder, deadline);

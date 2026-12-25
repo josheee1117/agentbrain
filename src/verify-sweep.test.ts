@@ -236,46 +236,65 @@ test("巡检的核验尊重截止时间：到点后不再开新的核验", async
   e.store.close();
 });
 
-/** 一条已确认旧条目和一条满 30 天、关系还没判的草稿；返回草稿 id。 */
-function agedDraft(e: ReturnType<typeof env>): string {
+/** 按正文分两类向量：带"无关"的和别的条目不相近，待判条目不会拿它比对。 */
+const splitEmbed: Embedder = Object.assign(
+  async (texts: string[]) => texts.map((t) => Float32Array.from(t.includes("无关") ? [0, 1, 0] : [1, 0, 0])),
+  { model: "fake-embed" },
+);
+
+/** 一条已确认旧条目和一条满 30 天、关系还没判的草稿；返回草稿 id。settled 里的草稿写在覆盖水位之前，不用再判关系。 */
+function agedDraft(e: ReturnType<typeof env>, settled: string[] = []): string {
   const c = e.put("已确认的旧规则 VEC_MIN_SIM", "pitfall");
   e.store.lifecycle("confirm", c, null);
+  settled.forEach((text) => e.put(text));
   ensureRelateWatermark(e.store);
   const d = e.put("满 30 天还没判关系的草稿 VEC_MIN_SIM");
   e.clock.t += 30 * DAY;
   return d;
 }
 const expiredArchive = (e: ReturnType<typeof env>, id: string) => e.events("archive").some((x) => x.target_id === id && x.body.reason === "expired");
+const archivedByText = (e: ReturnType<typeof env>, text: string) => expiredArchive(e, [...e.store.project().props.values()].find((p) => p.text.includes(text))!.id);
 
-test("B1 关系判定出错：巡检不归档满 30 天的待判草稿，跳过生命周期；变更扫描之后的核验照做", async () => {
+test("B1 关系判定出错：没判完的草稿和它要比对的旧草稿先留着，无关的到期草稿照样归档；核验照做", async () => {
   const e = env();
-  const d = agedDraft(e);
+  const d = agedDraft(e, ["同一件事的旧草稿 VEC_MIN_SIM", "无关的到期草稿"]);
   const [queuedItem] = e.items(1);
   e.enqueue([queuedItem]);
   const chat = fakeChat(INCONCLUSIVE, { failOther: true });
-  const r = await runWork(e.deps(chat), SWEEP);
+  const r = await runWork({ ...e.deps(chat), embedder: splitEmbed }, SWEEP);
   assert.ok(r.relate.errors > 0, "关系判定确实出错了");
   assert.equal(expiredArchive(e, d), false, "待判草稿没被归档");
   assert.equal(e.store.project().props.get(d)!.state, "active");
-  assert.equal(r.lifecycle, undefined, "关系没做完，跳过生命周期");
-  assert.ok(r.problems.some((x) => x.includes("生命周期")), r.problems.join("|"));
+  assert.equal(archivedByText(e, "同一件事的旧草稿"), false, "待判草稿要拿它比对，先不归档");
+  assert.equal(archivedByText(e, "无关的到期草稿"), true, "不等关系的到期草稿照样归档");
   assert.ok(chat.verifyCalls >= 1, "核验独立于关系结果照做");
   e.store.close();
 });
 
-test("B1 关系排空撞墙钟（capped）：巡检同样不归档待判草稿", async () => {
+test("B1 关系排空撞墙钟（capped）：待判草稿留着，不等关系的到期草稿照样归档", async () => {
   const e = env();
-  const d = agedDraft(e);
+  const d = agedDraft(e, ["无关的到期草稿"]);
   let late = false;
   const embed: Embedder = Object.assign(async (texts: string[]) => {
     if (!late) { late = true; e.clock.t += 21 * MIN; } // 向量同步期间过了排空截止时间
-    return texts.map(() => Float32Array.from([1, 0, 0]));
+    return splitEmbed(texts);
   }, { model: "fake-embed" });
   const r = await runWorkDrain({ ...e.deps(fakeChat(CONTRADICTED)), embedder: embed }, SWEEP);
   assert.ok(late);
   assert.equal(r.drain?.outcome, "capped");
   assert.equal(expiredArchive(e, d), false, "待判草稿没被归档");
-  assert.equal(r.lifecycle, undefined);
+  assert.equal(archivedByText(e, "无关的到期草稿"), true, "不等关系的到期草稿照样归档");
+  e.store.close();
+});
+
+test("向量服务出错：还没有向量的新草稿找不到近邻，也算没判完，先不归档；不等关系的照样归档", async () => {
+  const e = env();
+  const d = agedDraft(e, ["无关的到期草稿"]);
+  const embed: Embedder = Object.assign(async () => { throw new WorkFailure("embed_unavailable", "向量服务 500"); }, { model: "fake-embed" });
+  const r = await runWork({ ...e.deps(fakeChat(INCONCLUSIVE)), embedder: embed }, SWEEP);
+  assert.ok(r.relate.errors > 0, "向量确实没算成");
+  assert.equal(expiredArchive(e, d), false, "没有向量的待判草稿没被归档");
+  assert.equal(archivedByText(e, "无关的到期草稿"), true, "不等关系的到期草稿照样归档");
   e.store.close();
 });
 
@@ -308,22 +327,22 @@ test("关系判完、主题模型出错：到期草稿照常归档", async () =>
   e.store.close();
 });
 
-test("关系判到一半撞墙钟：还有没判的草稿，巡检不归档任何到期草稿", async () => {
+test("关系判到一半撞墙钟：没判到的到期草稿都留着，不等关系的到期草稿照样归档", async () => {
   const e = env();
-  const old = agedDraft(e);
+  const old = agedDraft(e, ["无关的到期草稿"]);
   const extra = Array.from({ length: 8 }, (_, i) => e.put(`后写入的草稿 ${i} VEC_MIN_SIM`));
+  e.clock.t += 30 * DAY;
   const inner = fakeChat(CONTRADICTED);
   let first = true;
   const chat: Chat = (async (msgs, opts) => {
     if (first && !opts?.tools) { first = false; e.clock.t += 21 * MIN; } // 第一批关系题期间过了截止时间
     return inner(msgs, opts);
   }) as Chat;
-  const r = await runWorkDrain(e.deps(chat), SWEEP);
-  const judged = [old, ...extra].filter((id) => e.store.project().props.get(id)!.judged).length;
-  assert.ok(judged > 0 && judged < 9, `只判了一部分：${judged}`);
-  assert.equal(r.lifecycle, undefined);
-  assert.equal(e.events("archive").filter((x) => x.body.reason === "expired").length, 0);
-  assert.ok(r.problems.some((x) => x.includes("生命周期")), r.problems.join("|"));
+  await runWorkDrain({ ...e.deps(chat), embedder: splitEmbed }, SWEEP);
+  const unjudged = [old, ...extra].filter((id) => !e.store.project().props.get(id)!.judged);
+  assert.ok(unjudged.length > 0 && unjudged.length < 9, `只判了一部分：剩 ${unjudged.length}`);
+  assert.deepEqual(unjudged.filter((id) => expiredArchive(e, id)), [], "没判到的一条都没归档");
+  assert.equal(archivedByText(e, "无关的到期草稿"), true, "不等关系的到期草稿照样归档");
   e.store.close();
 });
 

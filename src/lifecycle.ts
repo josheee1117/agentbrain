@@ -172,8 +172,14 @@ export function countActiveRedlines(props: Iterable<Proposition>): number {
   return n;
 }
 
-/** fence：写事务里验租（同 publishKnowledge），被接管的旧进程抛错、整笔回滚，不写 archive / confirm / tag。 */
-export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: boolean; fence?: (tx: DatabaseSync) => void } = {}): LifecycleReport {
+/**
+ * hold：这一轮不动的条目（还在等关系判定的）。
+ * fence：写事务里验租（同 publishKnowledge），被接管的旧进程抛错、整笔回滚，不写 archive / confirm / tag。
+ */
+export function runLifecyclePass(
+  store: Store,
+  opts: { now?: Date; dryRun?: boolean; hold?: ReadonlySet<string>; fence?: (tx: DatabaseSync) => void } = {},
+): LifecycleReport {
   const now = opts.now ?? new Date();
   const dryRun = opts.dryRun === true;
   const proj = store.project();
@@ -201,6 +207,7 @@ export function runLifecyclePass(store: Store, opts: { now?: Date; dryRun?: bool
 
   for (const p of activeList) {
     if (p.redline) continue; // 红线档永久豁免自动降级与归档
+    if (opts.hold?.has(p.id)) continue;
 
     const tel = telemetry.get(p.id);
     const sessions = distinctSessionKeys(p);
